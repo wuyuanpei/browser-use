@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import re
+from base64 import b64encode
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, fields
@@ -21,6 +22,7 @@ from browser_use.agent.jev.views import (
 	VISIBLE_TEXT_LIMIT,
 	Candidate,
 	CandidateOmission,
+	CheckMode,
 	JevSettings,
 	Observation,
 	OmissionReason,
@@ -274,9 +276,7 @@ def _alignment_attempt(attempt: int, before: dict, after: dict, summary_url: str
 			(components if name == 'regions.scroll' else ignored).append(name)
 	removed = added = 0
 	if 'text' in components:
-		diff = SequenceMatcher(
-			None, before.get('text', '').splitlines(keepends=True), after.get('text', '').splitlines(keepends=True)
-		)
+		diff = SequenceMatcher(None, before.get('text', '').splitlines(), after.get('text', '').splitlines())
 		for operation, i, j, k, end in diff.get_opcodes():
 			if operation != 'equal':
 				removed += j - i
@@ -289,21 +289,58 @@ def _alignment_attempt(attempt: int, before: dict, after: dict, summary_url: str
 	}
 
 
+def _minor_alignment_drift(before: dict, after: dict, comparison: dict) -> bool:
+	if not before.get('target_id') or before.get('document') is None:
+		return False
+	if set(comparison['components']) - {'links', 'text', 'scroll', 'regions.identity', 'regions.scroll'}:
+		return False
+	for old, new in zip(before.get('scroll', (0, 0)), after.get('scroll', (0, 0)), strict=True):
+		if abs(old - new) > 100:
+			return False
+	old_positions = {r['backendNodeId']: r['scrollTop'] for r in before.get('regions', []) if r.get('backendNodeId')}
+	if any(
+		abs(r['scrollTop'] - old_positions[r['backendNodeId']]) > 100
+		for r in after.get('regions', [])
+		if r.get('backendNodeId') in old_positions
+	):
+		return False
+	old_line_count = len(before.get('text', '').splitlines())
+	line_limit = max(10, int(0.2 * old_line_count))
+	return max(comparison['text'].values()) <= line_limit
+
+
 async def capture_aligned_state(
-	browser: BrowserSession, *, include_recent_events: bool, include_regions: bool = True
+	browser: BrowserSession,
+	*,
+	include_recent_events: bool,
+	include_regions: bool = True,
+	include_screenshot: bool = True,
+	alignment_mode: CheckMode = 'enforce',
 ) -> BrowserStateSummary:
 	"""Bracket the native DOM capture with viewport reads to catch navigation and delayed content."""
 	read = read_visible_text if include_regions else partial(read_visible_text, include_regions=False)
 	before = await read(browser)
-	rejected: list[tuple[dict, dict, str]] = []
-	for _ in range(2):
-		summary = await browser.get_browser_state_summary(include_screenshot=True, include_recent_events=include_recent_events)
+	rejected: list[dict[str, Any]] = []
+	for attempt in range(1, 3):
+		summary = await browser.get_browser_state_summary(
+			include_screenshot=include_screenshot, include_recent_events=include_recent_events
+		)
 		after = await read(browser)
 		matches_url = not summary.url or summary.url == after['url']
+		summary.jev_alignment_drift = None
+		summary.jev_screenshot_deferred = not include_screenshot
 		if matches_url and after['url'] and _alignment(before) == _alignment(after):
 			summary.jev_viewport = after
 			return summary
-		rejected.append((before, after, summary.url))
+		comparison = _alignment_attempt(attempt, before, after, summary.url)
+		if alignment_mode != 'enforce' and _minor_alignment_drift(before, after, comparison):
+			summary.jev_viewport = after
+			summary.jev_alignment_drift = comparison
+			if set(comparison['components']) - {'links'}:
+				summary.screenshot = None
+				summary.jev_screenshot_deferred = True
+			return summary
+		rejected.append(comparison)
 		before = after
 
 	# These selectors must not survive a capture made across two versions of the page.
@@ -317,10 +354,27 @@ async def capture_aligned_state(
 		title=after['title'] or summary.title,
 		state_error=summary.state_error or detail,
 		jev_viewport=None,
+		jev_screenshot_deferred=False,
 	)
-	return UnalignedState(
-		**data, alignment_attempts=[_alignment_attempt(index, old, new, url) for index, (old, new, url) in enumerate(rejected, 1)]
-	)
+	return UnalignedState(**data, alignment_attempts=rejected)
+
+
+async def capture_deferred_screenshot(
+	browser: BrowserSession, summary: BrowserStateSummary, *, include_regions: bool
+) -> str | None:
+	viewport = summary.jev_viewport
+	if viewport is None or summary.state_error or not viewport.get('target_id'):
+		return None
+	if viewport['target_id'] != browser.agent_focus_target_id:
+		return None
+	before = await read_visible_text(browser, include_regions=include_regions)
+	if _alignment(before) != _alignment(viewport):
+		return None
+	image = await browser.take_screenshot()
+	after = await read_visible_text(browser, include_regions=include_regions)
+	if _alignment(after) != _alignment(viewport):
+		return None
+	return b64encode(image).decode('ascii')
 
 
 def captured_document(summary: BrowserStateSummary | None) -> tuple[str, float, str] | None:
@@ -417,6 +471,20 @@ async def typed_target_value(browser: BrowserSession, node: EnhancedDOMTreeNode)
 		"""function() {
 			if (!this.isConnected) return null;
 			return typeof this.value === 'string' ? this.value : this.innerText;
+		}""",
+	)
+
+
+async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode) -> str | None:
+	return await _read_node_value(
+		browser,
+		node,
+		r"""function() {
+			if (!this.isConnected) return null;
+			const labels = (this.getAttribute('aria-labelledby') || '').split(/\s+/)
+				.map(id => this.ownerDocument.getElementById(id)?.textContent || '').join(' ').trim();
+			return labels || this.getAttribute('aria-label') || this.getAttribute('placeholder') ||
+				this.getAttribute('title') || this.getAttribute('alt') || this.innerText || this.value || '';
 		}""",
 	)
 
@@ -1043,6 +1111,28 @@ def fingerprint(obs: Observation) -> str:
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def progress_lines(text: str) -> list[str]:
+	return [re.sub(r'\d+', '#', line) for line in rules.content_lines(text)]
+
+
+def meaningful_fingerprint(obs: Observation) -> str:
+	"""Compare task progress without treating changing counters or DOM IDs as activity."""
+	controls = {
+		json.dumps([c.role, re.sub(r'\d+', '#', c.name), c.href, c.value, _result_states(c)], sort_keys=True)
+		for items in obs.candidates.values()
+		for c in items
+	}
+	payload = [
+		rules.document_key(obs.url),
+		obs.title,
+		obs.scroll['y'] // 10,
+		sorted(t['url'] for t in obs.tabs),
+		progress_lines(obs.visible_text),
+		sorted(controls),
+	]
+	return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
 def evidence_key(obs: Observation) -> str:
 	"""Identify observed evidence across equivalent DOM rebuilds and reloads."""
 	controls = {
@@ -1244,6 +1334,11 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 			candidates['SCROLL_UP'].append(candidate)
 		if record.scroll_top + record.client_height < record.scroll_height:
 			candidates['SCROLL_DOWN'].append(candidate)
+	if suppress_page and not indexed_scrollables and not regions:
+		if above > 0:
+			candidates['SCROLL_UP'].append(page)
+		if below > 0:
+			candidates['SCROLL_DOWN'].append(page)
 	# Off preserves the PR5 candidate list when the page adds no region.
 	keep_legacy_scrolls = pipeline == 'pr5' or (pipeline == 'pr5_with_regions' and not regions)
 	unselectable = 0

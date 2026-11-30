@@ -69,6 +69,9 @@ class RunSettings(BaseModel):
 	jev: ModelEndpoint | None = None
 	min_operation_probability: float | None = Field(default=None, ge=0, le=1)
 	min_target_probability: float | None = Field(default=None, ge=0, le=1)
+	confidence_check: Literal['enforce', 'record'] | None = None
+	poc_mode: bool = False
+	vision_escalation_in_record: bool = False
 	execution: ExecutionModel
 	evaluation: EvaluationModel
 	headless: bool
@@ -245,6 +248,12 @@ def runtime_settings(
 		screenshot_policy=policy,
 		candidate_pipeline=candidate_pipeline,
 		vision_escalation=vision_escalation,
+		confidence_check=(os.getenv('BROWSER_USE_BENCHMARK_JEV_CONFIDENCE_CHECK', '').strip().lower() or None) if jev else None,
+		poc_mode=jev is not None and os.getenv('BROWSER_USE_BENCHMARK_JEV_POC_MODE', '').strip().lower() in {'1', 'true'},
+		vision_escalation_in_record=(
+			jev is not None
+			and os.getenv('BROWSER_USE_BENCHMARK_JEV_VISION_ESCALATION_IN_RECORD', '').strip().lower() in {'1', 'true'}
+		),
 		jev=jev,
 		execution=ExecutionModel(
 			model=endpoint.model, base_url=endpoint.base_url, api_key=endpoint.api_key, timeout=timeout, max_tokens=max_tokens

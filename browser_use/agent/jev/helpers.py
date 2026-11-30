@@ -26,7 +26,7 @@ from browser_use.llm.messages import SystemMessage, UserMessage
 
 class TextReply(BaseModel):
 	model_config = ConfigDict(extra='forbid')
-	text: str | None = Field(min_length=1, max_length=TEXT_VALUE_LIMIT)
+	text: str | None = Field(default=None, max_length=TEXT_VALUE_LIMIT)
 
 
 class SummaryReply(BaseModel):
@@ -111,7 +111,14 @@ class ModelHelpers:
 		response = await asyncio.wait_for(
 			self._call('text', self.settings.text_prompt or prompts.TEXT_PROMPT, payload, TextReply), self.timeout
 		)
-		return response.text if response.text and response.text.strip() else None
+		if response.text is None:
+			return None
+		text = response.text.strip()
+		if text:
+			return text
+		if run.params.text_mode == 'replace' and (field.value or '').strip():
+			return ''
+		return None
 
 	async def summary(self, page: dict, *, original_goal: str = '') -> str:
 		payload = {'page': page}

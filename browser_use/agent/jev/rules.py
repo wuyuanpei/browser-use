@@ -27,6 +27,13 @@ _EFFECT_LABELS = {
 }
 _SETTING_NAME = re.compile(r'(?:(?:启用|开启|停用|禁用).+功能|(?:enable|disable) .+)')
 SEND_EFFECTS = frozenset({'send', 'publish', 'share'})
+_SITE_FAMILIES = (
+	frozenset({'taobao.com', 'tmall.com'}),
+	frozenset({'jd.com', '3.cn', 'jd.hk'}),
+	frozenset({'weibo.com', 'weibo.cn'}),
+	frozenset({'163.com', '126.com', 'yeah.net'}),
+	frozenset({'qq.com', 'weixin.qq.com'}),
+)
 
 
 def http_url(value: object) -> bool:
@@ -80,6 +87,10 @@ def registrable_domain(host: str) -> str:
 
 def site_of(url: str) -> str | None:
 	return registrable_domain(urlsplit(url).hostname or '') if http_url(url) else None
+
+
+def same_site_family(a: str | None, b: str | None) -> bool:
+	return a == b or (a is not None and b is not None and any(a in group and b in group for group in _SITE_FAMILIES))
 
 
 def is_ordinary_submit(tag: str, input_type: str | None, button_type: str | None, in_form: bool) -> bool:

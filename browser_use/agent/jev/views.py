@@ -51,7 +51,7 @@ class JevModel(BaseModel):
 
 
 CheckMode = Literal['enforce', 'record', 'off']
-CheckName = Literal['risky_action', 'submit', 'completion', 'confidence', 'scope']
+CheckName = Literal['risky_action', 'submit', 'completion', 'confidence', 'scope', 'snapshot_alignment']
 
 
 class JevChecks(JevModel):
@@ -61,6 +61,7 @@ class JevChecks(JevModel):
 	completion: CheckMode | None = None
 	confidence: CheckMode | None = None
 	scope: CheckMode | None = None
+	snapshot_alignment: CheckMode | None = None
 
 	def mode(self, name: CheckName) -> CheckMode:
 		value = getattr(self, name)
@@ -93,6 +94,7 @@ class JevSettings(JevModel):
 	candidate_pipeline: CandidatePipeline | None = None
 	pruning_budget_ms: float = Field(default=300, ge=0, allow_inf_nan=False)
 	vision_escalation: bool = True
+	vision_escalation_in_record: bool = False
 	vision_max_side: int = Field(default=1600, ge=320, le=4096)
 	vision_jpeg_quality: int = Field(default=72, ge=30, le=95)
 	# LLM backend
@@ -121,6 +123,7 @@ class JevSettings(JevModel):
 	capture_dir: str | Path | None = None
 	# programmatic checks
 	verify_typed_text: bool = True
+	poc_mode: bool = False
 	checks: Annotated[JevChecks, BeforeValidator(_parse_checks)] = Field(default_factory=JevChecks)
 	risky_action_labels: list[str] | None = None
 
@@ -151,6 +154,11 @@ class JevSettings(JevModel):
 			raise ValueError('system1_llm is required for the LLM backend')
 		if self.system1_llm_two_stage and self.system1 != 'llm':
 			raise ValueError('system1_llm_two_stage requires the LLM backend')
+		if self.poc_mode and 'default' not in self.checks.model_fields_set:
+			poc_checks = ('risky_action', 'submit', 'scope', 'snapshot_alignment', 'completion')
+			self.checks = self.checks.model_copy(
+				update={name: 'record' for name in poc_checks if getattr(self.checks, name) is None}
+			)
 		return self
 
 
@@ -163,7 +171,7 @@ class DelegateSubgoalParams(JevModel):
 	)
 	completion: str = Field(description='A condition directly visible on the page when this stage is done.')
 	reason: str = Field(
-		description='Why this subgoal now. After a handback, first state your verification of the previous stage: what was achieved, the evidence, and what is missing. Use the language of the task.'
+		description='Why this subgoal now. After a handback, first state your verification of the previous stage: what was achieved, the evidence, and what is missing. Use the language of the task.',
 	)
 	inputs: str | None = Field(
 		default=None, description='Values System1 must enter, e.g. "From=Zurich; To=London". Omit if nothing needs typing.'
@@ -192,6 +200,18 @@ class DelegateSubgoalParams(JevModel):
 		default=None,
 		description='Required when you re-delegate the same objective and completion after rejecting STEP_DONE: what is still missing and why the stage is not done.',
 	)
+
+	@model_validator(mode='before')
+	@classmethod
+	def _recover_missing_reason(cls, data: Any) -> Any:
+		# The Planner contract still asks for a reason. A missing reason need not invalidate the objective.
+		if isinstance(data, dict) and (
+			data.get('reason') is None or isinstance(data['reason'], str) and not data['reason'].strip()
+		):
+			fallback = data.get('screenshot_reason') or data.get('objective')
+			if isinstance(fallback, str):
+				return {**data, 'reason': fallback[:200]}
+		return data
 
 
 class DelegateSubgoalParamsSmart(DelegateSubgoalParams):
@@ -263,7 +283,9 @@ class ScrollEffect(JevModel):
 
 	@property
 	def page_changed(self) -> bool | None:
-		if self.url_changed or any((self.root_delta_y, self.center_delta_y, self.target_delta_y)):
+		if self.url_changed or any(
+			delta is not None and abs(delta) >= 5 for delta in (self.root_delta_y, self.center_delta_y, self.target_delta_y)
+		):
 			return True
 		return False if self.measurable else None
 
@@ -326,6 +348,8 @@ class ActionRecord(JevModel):
 	error: str | None = None
 	verified: bool | None = None  # SELECT only: the chosen option was selected in the next observation (5.8)
 	page_changed: bool | None = None
+	field_value_changed: bool | None = Field(default=None, exclude=True)
+	stalled_click: bool = Field(default=False, exclude=True)
 	scroll_effect: ScrollEffect | None = None
 	url_after: str | None = None
 	applied: bool = False  # counts as an actual change (D15), set when status becomes executed_ok

@@ -39,7 +39,8 @@ DOCUMENT_READY_POLL = 0.05
 OBSERVATION_RETRIES = 3
 OBSERVATION_RETRY_DELAY = 1.0
 OBSERVATION_FAILURE_LIMIT = 5
-OBSERVATION_RECOVERY_TIMEOUT = 20.0
+OBSERVATION_RECOVERY_TIMEOUT = 35.0
+PREVIEW_TIMEOUT = 2.5
 VIEWPORT = {'width': 1366, 'height': 780}
 BrowserMode = Literal['isolated', 'attached_chrome']
 _Result = TypeVar('_Result')
@@ -226,7 +227,13 @@ class _BoundBrowser:
 			except RuntimeError as error:
 				message = str(error).casefold()
 				if not isinstance(error, EnvironmentBlocked) and any(
-					text in message for text in ('execution context was destroyed', 'cannot find context with specified id')
+					text in message
+					for text in (
+						'execution context was destroyed',
+						'cannot find context with specified id',
+						'inspected target navigated or closed',
+						'navigation is commitment pending',
+					)
 				):
 					return None
 				raise
@@ -262,7 +269,7 @@ class _BoundBrowser:
 		page['dom_fingerprint'] = page['fingerprint'] = fingerprint(page)
 		return page
 
-	def screenshot(self, timeout: int = 20) -> str:
+	def screenshot(self, timeout: float = 20) -> str:
 		return self.call(
 			'Page.captureScreenshot', format='jpeg', quality=72, captureBeyondViewport=False, _response_timeout=timeout
 		)['data']
@@ -488,8 +495,13 @@ class BrowserUseRun:
 		from browser_use.llm.exceptions import ModelOutputFormatError
 
 		self._check_cancelled()
+		upload_fixtures = []
 		if self._chrome is not None:
-			browser = await self._chrome.begin_case()
+			if settings.poc_mode:
+				browser = await self._chrome.begin_case(allow_fixture_upload=True)
+				upload_fixtures = self._chrome.upload_fixtures()
+			else:
+				browser = await self._chrome.begin_case()
 			mode = settings.execution_mode if settings.jev is not None and self._jev_dir is not None else 'direct'
 			tools = _attached_tools(self._chrome.excluded_tools, mode)
 		else:
@@ -555,8 +567,11 @@ class BrowserUseRun:
 			jev_config['jev'] = JevSettings.model_validate(
 				{
 					'mode': settings.execution_mode,
+					'poc_mode': settings.poc_mode,
+					'checks': {'confidence': settings.confidence_check},
 					'screenshot_policy': settings.screenshot_policy,
 					'vision_escalation': settings.vision_escalation is not False,
+					'vision_escalation_in_record': settings.vision_escalation_in_record,
 					'candidate_pipeline': settings.candidate_pipeline,
 					'min_read_operation_probability': settings.min_read_operation_probability,
 					'jev_base_url': settings.jev.base_url,
@@ -578,6 +593,7 @@ class BrowserUseRun:
 			enable_signal_handler=False,
 			register_external_agent_status_raise_error_callback=check_stop,
 			use_vision=False,
+			available_file_paths=upload_fixtures,
 			max_actions_per_step=1,
 			enable_planning=False,
 			file_system_path=str(Path(self._temp.name) / 'agent-files'),
@@ -675,6 +691,9 @@ class BrowserUseRun:
 		)
 
 	def _sample_with_retries(self, phase: str, cancel: Callable[[], str | None] | None):
+		if phase == 'final':
+			self._observe_failed_since = None
+			self._observe_failures = 0
 		started = self._observe_failed_since if self._observe_failed_since is not None else time.monotonic()
 		deadline = started + OBSERVATION_RECOVERY_TIMEOUT
 		for retry in range(OBSERVATION_RETRIES + 1):
@@ -702,7 +721,7 @@ class BrowserUseRun:
 				return page, sample
 		raise AssertionError('Observation retry loop must return a sample or raise its last error')
 
-	def observe(self, phase: str = 'step', reason: str | None = None):
+	def observe(self, phase: str = 'step', reason: str | None = None, *, include_preview: bool = True):
 		cancel = self._should_cancel if phase != 'final' and self._state['status'] == 'ready' else None
 		page, sample = self._sample_with_retries(phase, cancel)
 		self._state.pop('observation_error', None)
@@ -711,14 +730,17 @@ class BrowserUseRun:
 		self._state['observation_index'] += 1
 		if self._on_event:
 			try:
-				preview = Preview(self._browser.screenshot(timeout=15), None, sample)
+				preview = Preview(self._browser.screenshot(timeout=PREVIEW_TIMEOUT) if include_preview else None, None, sample)
 			except Exception as error:
 				preview = Preview(None, str(error), sample)
 			self._emit('observation', preview=preview, phase=phase, **metadata)
 			return
 
-		image = self._browser.screenshot()
-		page['screenshot'] = image
+		if include_preview:
+			try:
+				page['screenshot'] = self._browser.screenshot(timeout=PREVIEW_TIMEOUT)
+			except (TimeoutError, RuntimeError):
+				pass
 		self._state.setdefault('observations', []).append(
 			dict(
 				page=page,
@@ -730,7 +752,7 @@ class BrowserUseRun:
 			)
 		)
 		self._emit('observation', phase=phase, **metadata)
-		if self._record_dir:
+		if self._record_dir and (image := page.get('screenshot')):
 			self._record_dir.mkdir(parents=True, exist_ok=True)
 			if phase == 'initial':
 				self._record_started = time.monotonic()
@@ -836,9 +858,12 @@ class BrowserUseRun:
 			self._state['elapsed_ms'] = round((time.monotonic() - self._started) * 1000)
 		return self.snapshot()
 
-	def _observe_after_change(self, phase: str, reason: str | None = None):
+	def _observe_after_change(self, phase: str, reason: str | None = None, *, include_preview: bool = True):
 		try:
-			self.observe(phase, reason)
+			if include_preview:
+				self.observe(phase, reason)
+			else:
+				self.observe(phase, reason, include_preview=False)
 		except (PageObservationUnavailable, BrowserUnavailable) as error:
 			if isinstance(error, BrowserUnavailable) and self._state['status'] == 'ready':
 				raise
@@ -993,7 +1018,7 @@ class BrowserUseRun:
 		self._emit('action_result', action=action, result=results)
 		if result.get('is_done'):
 			self.finish_execution()
-		self._observe_after_change('step')
+		self._observe_after_change('step', include_preview=operation != 'delegate_subgoal')
 
 	def close(self):
 		if self._closed:

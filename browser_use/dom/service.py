@@ -31,9 +31,8 @@ if TYPE_CHECKING:
 
 # Note: iframe limits are now configurable via BrowserProfile.max_iframes and BrowserProfile.max_iframe_depth
 
-_MAX_JS_CLICK_LISTENER_ELEMENTS = 100
+_MAX_JS_CLICK_LISTENER_ELEMENTS = 150
 _DESCRIBE_NODE_BATCH_SIZE = 20
-_JS_CLICK_LISTENER_OVERFLOW = '__browser_use_too_many_click_listeners__'
 _MIN_CROSS_ORIGIN_IFRAME_EDGE = 10
 
 
@@ -453,11 +452,7 @@ class DomService:
 			self.logger.debug(f'Failed to get iframe scroll positions: {e}')
 		iframe_scroll_ms = (time.time() - start_iframe_scroll) * 1000
 
-		# Detect elements with JavaScript click event listeners (without mutating DOM).
-		# Bounding only the total DOM size is insufficient: framework-heavy pages can attach
-		# hundreds of listeners to fewer than 10k elements. Resolving every listener with an
-		# unbounded gather floods remote CDP connections and can make the whole session appear stale.
-		# Elements are still detected via the accessibility tree and ClickableElementDetector.
+		# Supplement native DOM and accessibility controls with visible SPA click targets.
 		start_js_listener_detection = time.time()
 		js_click_listener_backend_ids: set[int] = set()
 		try:
@@ -466,49 +461,53 @@ class DomService:
 				params={
 					'expression': """
 					(() => {
-						// getEventListeners is only available in DevTools context via includeCommandLineAPI
-						if (typeof getEventListeners !== 'function') {
-							return null;
-						}
-
-						const allElements = document.querySelectorAll('*');
-
-						// Skip on heavy pages — listener detection is too expensive
-						if (allElements.length > 10000) {
-							return null;
-						}
-
-						const elementsWithListeners = [];
-
-						for (const el of allElements) {
+						const vw = innerWidth, vh = innerHeight;
+						const native = 'a,button,input,select,textarea,summary,option,label';
+						const roles = /^(button|link|tab|menuitem|checkbox|radio|switch|option|combobox|textbox)$/;
+						const events = ['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup'];
+						const explicit = [], inferred = [];
+						for (const el of document.querySelectorAll('*')) {
 							try {
-								const listeners = getEventListeners(el);
-								// Check for click-related event listeners
-								if (listeners.click || listeners.mousedown || listeners.mouseup || listeners.pointerdown || listeners.pointerup) {
-									elementsWithListeners.push(el);
-									if (elementsWithListeners.length > %d) {
-										return %r;
-									}
+								if (el.matches(native) || roles.test(el.getAttribute('role') || '') ||
+									el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+								const r = el.getBoundingClientRect();
+								if (r.width < 16 || r.height < 16 || r.width * r.height >= 0.35 * vw * vh ||
+									Math.min(vw, r.right) - Math.max(0, r.left) < 8 ||
+									Math.min(vh, r.bottom) - Math.max(0, r.top) < 8) continue;
+								const style = getComputedStyle(el);
+								if (style.visibility !== 'visible' || style.pointerEvents === 'none') continue;
+								const listeners = typeof getEventListeners === 'function' ? getEventListeners(el) : {};
+								const direct = typeof el.onclick === 'function' || events.some(event => listeners[event]?.length);
+								// An explicit listener may own a nested placeholder link or other native child.
+								if (!direct && el.querySelector('button,a[href],input,select,textarea')) continue;
+								const text = (el.innerText || el.getAttribute('aria-label') || '').trim();
+								if (!(text.length >= 1 && text.length <= 40) && !el.querySelector('svg,img,i,[class*="icon"]')) continue;
+								const react = Object.keys(el).find(k => k.startsWith('__reactProps$') || k.startsWith('__reactEventHandlers$'));
+								const props = react && el[react];
+								if (direct ||
+									['onClick', 'onMouseDown', 'onPointerDown'].some(k => typeof props?.[k] === 'function') ||
+									Object.getOwnPropertySymbols(el).some(s => s.description === '_vei' &&
+										(el[s]?.onClick || el[s]?.onMousedown)) || el._vei?.onClick || el._vei?.onMousedown) {
+									explicit.push(el);
+									if (explicit.length === %d) break;
+								} else if (inferred.length < %d && style.cursor === 'pointer' && el.children.length <= 3 &&
+									el.parentElement && getComputedStyle(el.parentElement).cursor !== 'pointer') {
+									inferred.push(el);
 								}
 							} catch (e) {
 								// Ignore errors for individual elements (e.g., cross-origin)
 							}
 						}
 
-						return elementsWithListeners;
+						return explicit.concat(inferred).slice(0, %d);
 					})()
 					"""
-					% (_MAX_JS_CLICK_LISTENER_ELEMENTS, _JS_CLICK_LISTENER_OVERFLOW),
+					% ((_MAX_JS_CLICK_LISTENER_ELEMENTS,) * 3),
 					'includeCommandLineAPI': True,  # enables getEventListeners()
 					'returnByValue': False,  # Return object references, not values
 				},
 				session_id=cdp_session.session_id,
 			)
-
-			if js_listener_result.get('result', {}).get('value') == _JS_CLICK_LISTENER_OVERFLOW:
-				self.logger.debug(
-					f'Skipping JS listener resolution: more than {_MAX_JS_CLICK_LISTENER_ELEMENTS} elements have click listeners'
-				)
 
 			result_object_id = js_listener_result.get('result', {}).get('objectId')
 			if result_object_id:

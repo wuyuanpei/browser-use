@@ -645,7 +645,28 @@ class Tools(Generic[Context]):
 					try:
 						switch_event = browser_session.event_bus.dispatch(SwitchTabEvent(target_id=new_tab.target_id))
 						await switch_event
-						await switch_event.event_result(raise_if_any=False, raise_if_none=False)
+						await switch_event.event_result(raise_if_any=True, raise_if_none=False)
+						try:
+							async with asyncio.timeout(8):
+								cdp = await browser_session.get_or_create_cdp_session(new_tab.target_id, focus=False)
+								while browser_session.agent_focus_target_id == new_tab.target_id:
+									try:
+										result = await cdp.cdp_client.send.Runtime.evaluate(
+											params={
+												'expression': "location.href !== 'about:blank' && document.readyState !== 'loading' && !!document.body",
+												'returnByValue': True,
+											},
+											session_id=cdp.session_id,
+										)
+										if result.get('result', {}).get('value') is True:
+											break
+									except RuntimeError as error:
+										message = str(error).casefold()
+										if 'context' not in message and 'navigat' not in message:
+											raise
+									await asyncio.sleep(0.15)
+						except (TimeoutError, RuntimeError):
+							logger.debug('New tab did not report a ready document within the click action.')
 						return f'. Automatically switched to new tab (tab_id: {new_tab_id}).'
 					except Exception:
 						return f'. Note: This opened a new tab (tab_id: {new_tab_id}) - switch to it if you need to interact with the new page.'

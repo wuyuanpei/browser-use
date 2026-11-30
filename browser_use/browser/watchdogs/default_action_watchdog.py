@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from contextlib import suppress
 from typing import Literal
 
 from cdp_use.cdp.input.commands import DispatchKeyEventParameters
@@ -704,6 +705,155 @@ class DefaultActionWatchdog(BaseWatchdog):
 			self.logger.debug(f'Occlusion check failed: {e}, assuming not occluded')
 			return False
 
+	async def _main_frame_click_geometry(self, cdp_session, backend_node_id: int, x: float, y: float) -> dict | None:
+		"""Find a visible point or report a modal before any click fallback."""
+		send, session_id = cdp_session.cdp_client.send, cdp_session.session_id
+		object_id = None
+		try:
+			resolved = await send.DOM.resolveNode(params={'backendNodeId': backend_node_id}, session_id=session_id)
+			object_id = resolved.get('object', {}).get('objectId')
+			if not object_id:
+				return None
+			result = await send.Runtime.callFunctionOn(
+				params={
+					'objectId': object_id,
+					'functionDeclaration': """function(x, y) {
+						if (this.ownerDocument.defaultView !== window.top || this.getRootNode() !== document) return null;
+						const target = this;
+						const vw = innerWidth, vh = innerHeight;
+						const hitAt = ([x, y]) => document.elementFromPoint(x, y);
+						const matches = hit => hit && (target.contains(hit) || hit.closest('label')?.control === target);
+						const layers = function*(hit) {
+							for (let el = hit; el && !el.contains(target); el = el.parentElement) yield el;
+						};
+						const sample = (rect, center) => {
+							const left = Math.max(0, rect.left), right = Math.min(vw, rect.right);
+							const top = Math.max(0, rect.top), bottom = Math.min(vh, rect.bottom);
+							const points = [];
+							if (left < right && top < bottom) {
+								points.push(center || [(left + right) / 2, (top + bottom) / 2]);
+								for (const a of [.25, .75]) for (const b of [.25, .75])
+									points.push([left + a * (right - left), top + b * (bottom - top)]);
+							}
+							return {points, hits: points.map(hitAt)};
+						};
+						let samples = sample(target.getBoundingClientRect(), [x, y]);
+						let hitIndex = samples.hits.findIndex(matches);
+						if (hitIndex >= 0) return {point: samples.points[hitIndex]};
+						for (const el of layers(samples.hits[0])) {
+							const r = el.getBoundingClientRect();
+							const style = getComputedStyle(el);
+							if (!['fixed', 'sticky'].includes(style.position) || r.height >= 0.22 * vh ||
+								!samples.hits.every(hit => hit && el.contains(hit))) continue;
+							const rect = target.getBoundingClientRect();
+							const delta = r.top <= 10 ? Math.min(0, rect.top - r.bottom - 4) :
+								r.bottom >= vh - 10 ? Math.max(0, rect.bottom - r.top + 4) : 0;
+							if (!delta) continue;
+							window.scrollBy({top: delta, behavior: 'instant'});
+							samples = sample(target.getBoundingClientRect());
+							hitIndex = samples.hits.findIndex(matches);
+							if (hitIndex >= 0) return {point: samples.points[hitIndex]};
+							break;
+						}
+						let modal = null;
+						for (const el of layers(samples.hits[0])) {
+							const r = el.getBoundingClientRect(), style = getComputedStyle(el);
+							const area = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)) *
+								Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+							const floating = ['fixed', 'absolute'].includes(style.position);
+							const z = Number(style.zIndex);
+							if (el.matches('[aria-modal="true"],[role="dialog"],[role="alertdialog"],dialog[open]') ||
+								(floating && z > 0 && area >= .4 * vw * vh) ||
+								(floating && z >= 10 && area >= .12 * vw * vh &&
+									/(modal|dialog|msgbox|popup|drawer|layer)/i.test(`${el.id} ${el.className}`))) {
+								modal = (el.getAttribute('aria-label') || el.innerText || '').trim().slice(0, 40);
+								break;
+							}
+						}
+						return {point: null, modal};
+					}""",
+					'arguments': [{'value': x}, {'value': y}],
+					'returnByValue': True,
+				},
+				session_id=session_id,
+			)
+			return result.get('result', {}).get('value')
+		except Exception as exc:
+			self.logger.debug('Could not sample click points: %s', type(exc).__name__)
+			return None
+		finally:
+			if object_id:
+				with suppress(Exception):
+					await send.Runtime.releaseObject(params={'objectId': object_id}, session_id=session_id)
+
+	async def _calibrate_main_frame_mouse_point(
+		self, cdp_session, x: float, y: float, width: float, height: float
+	) -> tuple[float, float, bool]:
+		"""Compensate only for a measured scaling error on an attached Chrome tab."""
+		send, session_id = cdp_session.cdp_client.send, cdp_session.session_id
+		probe = await send.Runtime.evaluate(
+			params={
+				'expression': """(() => {
+				if (window !== top) return null;
+				const sample = {};
+				const listener = e => { if (e.isTrusted) sample.point = [e.clientX, e.clientY]; };
+				window.addEventListener('mousemove', listener, true);
+				sample.dispose = () => window.removeEventListener('mousemove', listener, true);
+				return sample;
+			})()"""
+			},
+			session_id=session_id,
+		)
+		object_id = probe.get('result', {}).get('objectId')
+		if not object_id:
+			return x, y, False
+
+		async def move(px: float, py: float):
+			await send.Input.dispatchMouseEvent(params={'type': 'mouseMoved', 'x': px, 'y': py}, session_id=session_id)
+			result = await send.Runtime.callFunctionOn(
+				params={
+					'objectId': object_id,
+					'functionDeclaration': 'function() { const point = this.point; this.point = null; return point; }',
+					'returnByValue': True,
+				},
+				session_id=session_id,
+			)
+			return result.get('result', {}).get('value')
+
+		def matches(point, px: float, py: float, margin: float = 2) -> bool:
+			return bool(point and abs(point[0] - px) <= margin and abs(point[1] - py) <= margin)
+
+		try:
+			first = await move(x, y)
+			if matches(first, x, y):
+				return x, y, True
+			px, py = min(120, width / 5), min(120, height / 5)
+			if min(px, py) < 10:
+				return x, y, True
+			await move(px * (5 / 6), py * (5 / 6))
+			sample = await move(px, py)
+			if sample:
+				sx, sy = sample[0] / px, sample[1] / py
+				if matches(sample, px, py):
+					if matches(await move(x, y), x, y):
+						return x, y, True
+				elif 0.25 <= sx <= 4 and 0.25 <= sy <= 4 and abs(sx - sy) < 0.08:
+					adjusted_x, adjusted_y = round(x / sx, 2), round(y / sy, 2)
+					if (
+						0 <= adjusted_x < width
+						and 0 <= adjusted_y < height
+						and matches(await move(adjusted_x, adjusted_y), x, y, 3.5)
+					):
+						return adjusted_x, adjusted_y, True
+			return x, y, False
+		finally:
+			with suppress(Exception):
+				await send.Runtime.callFunctionOn(
+					params={'objectId': object_id, 'functionDeclaration': 'function() { this.dispose(); }'}, session_id=session_id
+				)
+			with suppress(Exception):
+				await send.Runtime.releaseObject(params={'objectId': object_id}, session_id=session_id)
+
 	async def _click_element_node_impl(self, element_node) -> dict | None:
 		"""
 		Click an element using pure CDP with multiple fallback methods for getting element geometry.
@@ -765,8 +915,9 @@ class DefaultActionWatchdog(BaseWatchdog):
 
 			# Get viewport dimensions for visibility checks
 			layout_metrics = await cdp_session.cdp_client.send.Page.getLayoutMetrics(session_id=session_id)
-			viewport_width = layout_metrics['layoutViewport']['clientWidth']
-			viewport_height = layout_metrics['layoutViewport']['clientHeight']
+			viewport = layout_metrics.get('cssLayoutViewport') or layout_metrics['layoutViewport']
+			viewport_width = viewport['clientWidth']
+			viewport_height = viewport['clientHeight']
 
 			# Scroll element into view FIRST before getting coordinates
 			try:
@@ -878,7 +1029,17 @@ class DefaultActionWatchdog(BaseWatchdog):
 			center_y = max(0, min(viewport_height - 1, center_y))
 
 			# Check for occlusion before attempting CDP click
-			is_occluded = await self._check_element_occlusion(backend_node_id, center_x, center_y, cdp_session)
+			geometry = await self._main_frame_click_geometry(cdp_session, backend_node_id, center_x, center_y)
+			if geometry is None:
+				is_occluded = await self._check_element_occlusion(backend_node_id, center_x, center_y, cdp_session)
+			else:
+				if geometry.get('modal') is not None:
+					label = geometry['modal'] or 'unnamed overlay'
+					raise BrowserError(f'Element is blocked by an active modal/overlay ("{label}"); handle the overlay first.')
+				point = geometry.get('point')
+				is_occluded = point is None
+				if point is not None:
+					center_x, center_y = point
 
 			if is_occluded:
 				self.logger.debug('🚫 Element is occluded, falling back to JavaScript click')
@@ -905,18 +1066,20 @@ class DefaultActionWatchdog(BaseWatchdog):
 					self.logger.error(f'JavaScript click fallback failed: {js_e}')
 					raise Exception(f'Failed to click occluded element: {js_e}')
 
+			css_x, css_y = center_x, center_y
+			already_moved = False
+			if self.browser_session._verify_pointer_coordinates and geometry is not None:
+				center_x, center_y, already_moved = await self._calibrate_main_frame_mouse_point(
+					cdp_session, center_x, center_y, viewport_width, viewport_height
+				)
 			# Perform the click using CDP (element is not occluded)
 			try:
 				self.logger.debug(f'👆 Dragging mouse over element before clicking x: {center_x}px y: {center_y}px ...')
 				# Move mouse to element
-				await cdp_session.cdp_client.send.Input.dispatchMouseEvent(
-					params={
-						'type': 'mouseMoved',
-						'x': center_x,
-						'y': center_y,
-					},
-					session_id=session_id,
-				)
+				if not already_moved:
+					await cdp_session.cdp_client.send.Input.dispatchMouseEvent(
+						params={'type': 'mouseMoved', 'x': center_x, 'y': center_y}, session_id=session_id
+					)
 				await asyncio.sleep(0.05)
 
 				# Mouse down
@@ -993,12 +1156,12 @@ class DefaultActionWatchdog(BaseWatchdog):
 							)
 							post_click_checked = final_res.get('result', {}).get('value')
 						self.logger.debug(f'Checkbox post-click state: checked={post_click_checked}')
-						return {'click_x': center_x, 'click_y': center_y, 'checked': post_click_checked}
+						return {'click_x': css_x, 'click_y': css_y, 'checked': post_click_checked}
 					except Exception as e:
 						self.logger.debug(f'Checkbox state verification failed (non-critical): {e}')
 
 				# Return coordinates as dict for metadata
-				return {'click_x': center_x, 'click_y': center_y}
+				return {'click_x': css_x, 'click_y': css_y}
 
 			except Exception as e:
 				self.logger.warning(f'CDP click failed: {type(e).__name__}: {e}')
@@ -1623,6 +1786,12 @@ class DefaultActionWatchdog(BaseWatchdog):
 			try:
 				click_x = input_coordinates['input_x']
 				click_y = input_coordinates['input_y']
+				if self.browser_session._verify_pointer_coordinates:
+					metrics = await cdp_session.cdp_client.send.Page.getLayoutMetrics(session_id=cdp_session.session_id)
+					viewport = metrics.get('cssLayoutViewport') or metrics['layoutViewport']
+					click_x, click_y, _ = await self._calibrate_main_frame_mouse_point(
+						cdp_session, click_x, click_y, viewport['clientWidth'], viewport['clientHeight']
+					)
 
 				self.logger.debug(f'🎯 Attempting click-to-focus at ({click_x:.1f}, {click_y:.1f})')
 
@@ -1651,6 +1820,8 @@ class DefaultActionWatchdog(BaseWatchdog):
 				self.logger.debug('✅ Element focused using click method')
 				return True
 
+			except BrowserError:
+				raise
 			except Exception as e:
 				self.logger.debug(f'Click focus failed: {e}')
 
@@ -1797,6 +1968,57 @@ class DefaultActionWatchdog(BaseWatchdog):
 			self.logger.error(f'❌ Failed to set value directly: {e}')
 			raise
 
+	async def _insert_rich_text(self, object_id: str, cdp_session, text: str) -> bool:
+		"""Write into the selected editable node. Allow key-event fallback only before any edit."""
+		send, session_id = cdp_session.cdp_client.send, cdp_session.session_id
+
+		async def editor_state(*, restore: bool) -> dict:
+			result = await send.Runtime.callFunctionOn(
+				params={
+					'objectId': object_id,
+					'functionDeclaration': """function(restore) {
+						if (!this.isConnected || !this.isContentEditable) return {};
+						const doc = this.ownerDocument;
+						const selection = doc.getSelection();
+						let host = this;
+						while (host.parentElement?.isContentEditable) host = host.parentElement;
+						if (restore && selection) {
+							if (!host.contains(doc.activeElement)) host.focus({preventScroll: true});
+							if (!this.contains(selection.anchorNode) || !this.contains(selection.focusNode))
+								selection.collapse(this, this.childNodes.length);
+						}
+						return {text: [this.textContent, this.innerText], focused: !!selection && host.contains(doc.activeElement) &&
+							this.contains(selection.anchorNode) && this.contains(selection.focusNode)};
+					}""",
+					'arguments': [{'value': restore}],
+					'returnByValue': True,
+				},
+				session_id=session_id,
+			)
+			return result.get('result', {}).get('value', {})
+
+		for i, segment in enumerate(text.split('\n')):
+			before = await editor_state(restore=True)
+			if not before.get('focused'):
+				raise BrowserError('Could not place the selection inside the editable target.')
+			if i:
+				await self._dispatch_key_event(cdp_session, 'keyDown', 'Enter')
+				await send.Input.dispatchKeyEvent(params={'type': 'char', 'key': 'Enter', 'text': '\r'}, session_id=session_id)
+				await self._dispatch_key_event(cdp_session, 'keyUp', 'Enter')
+				before = await editor_state(restore=True)
+				if not before.get('focused'):
+					raise BrowserError('The editable target lost the selection after Enter.')
+			if segment:
+				await send.Input.insertText(params={'text': segment}, session_id=session_id)
+				after = await editor_state(restore=False)
+				if after.get('text') == before.get('text'):
+					if not i and segment.strip() and after.get('focused'):
+						return False
+					raise BrowserError('The editable target did not keep the inserted text.')
+				if 'text' not in after:
+					raise BrowserError('The editable target changed during input.')
+		return True
+
 	async def _input_text_element_node_impl(
 		self, element_node: EnhancedDOMTreeNode, text: str, clear: bool = True, is_sensitive: bool = False
 	) -> dict | None:
@@ -1890,14 +2112,31 @@ class DefaultActionWatchdog(BaseWatchdog):
 				# Return input coordinates for metadata
 				return input_coordinates
 
+			is_rich_editable = False
+			if element_node.tag_name not in ('input', 'textarea'):
+				editable = await cdp_session.cdp_client.send.Runtime.callFunctionOn(
+					params={
+						'objectId': object_id,
+						'functionDeclaration': 'function() { return this.isContentEditable === true; }',
+						'returnByValue': True,
+					},
+					session_id=cdp_session.session_id,
+				)
+				is_rich_editable = editable.get('result', {}).get('value') is True
+
 			# Step 3: Clear existing text if requested (only for regular inputs that support typing)
 			if clear:
 				cleared_successfully = await self._clear_text_field(object_id=object_id, cdp_session=cdp_session)
 				if not cleared_successfully:
+					if is_rich_editable:
+						raise BrowserError('Could not clear the editable target.')
 					self.logger.warning('⚠️ Text field clearing failed, typing may append to existing text')
 
-			elif not await self._move_caret_to_end(object_id, cdp_session):
+			elif not await self._move_caret_to_end(object_id, cdp_session) and not is_rich_editable:
 				raise RuntimeError('Could not place the caret at the end of the editable field')
+
+			if is_rich_editable and await self._insert_rich_text(object_id, cdp_session, text):
+				return input_coordinates
 
 			# Step 4: Type the text character by character using proper human-like key events
 			# This emulates exactly how a human would type, which modern websites expect
@@ -2290,41 +2529,79 @@ class DefaultActionWatchdog(BaseWatchdog):
 			cdp_client = cdp_session.cdp_client
 			session_id = cdp_session.session_id
 
-			# Get viewport dimensions from cached value if available
-			if self.browser_session._original_viewport_size:
-				viewport_width, viewport_height = self.browser_session._original_viewport_size
-			else:
-				# Fallback: query layout metrics
-				layout_metrics = await cdp_client.send.Page.getLayoutMetrics(session_id=session_id)
-				viewport_width = layout_metrics['layoutViewport']['clientWidth']
-				viewport_height = layout_metrics['layoutViewport']['clientHeight']
-
-			# Calculate center of viewport
-			center_x = viewport_width / 2
-			center_y = viewport_height / 2
-
-			# For scroll gesture, positive yDistance scrolls up, negative scrolls down
-			# (opposite of mouseWheel deltaY convention)
-			y_distance = -pixels
-
-			# Synthesize scroll gesture - use very high speed for near-instant scrolling
-			await cdp_client.send.Input.synthesizeScrollGesture(
+			metrics = await cdp_client.send.Page.getLayoutMetrics(session_id=session_id)
+			viewport = metrics.get('cssLayoutViewport') or metrics['layoutViewport']
+			center = (viewport['clientWidth'] / 2, viewport['clientHeight'] / 2)
+			x, y = center
+			# Keep references to the same elements across the gesture, even if the center hit changes.
+			before = await cdp_client.send.Runtime.evaluate(
 				params={
-					'x': center_x,
-					'y': center_y,
-					'xDistance': 0,
-					'yDistance': y_distance,
-					'speed': 50000,  # pixels per second (high = near-instant scroll)
+					'expression': f"""(() => {{
+						const root = document.scrollingElement || document.documentElement;
+							const hit = document.elementFromPoint({x}, {y});
+							const frame = hit instanceof HTMLIFrameElement;
+							const frameRoot = frame ? hit.contentDocument?.scrollingElement : null;
+							let inner = hit;
+						while (inner && inner !== root && !(
+							inner.scrollHeight > inner.clientHeight + 2 &&
+							/^(auto|scroll|overlay)$/.test(getComputedStyle(inner).overflowY)
+						)) inner = inner.parentElement || inner.getRootNode().host;
+						if (inner === root) inner = null;
+							return {{root, inner, frame, frameRoot, rootY: root.scrollTop,
+								innerY: inner?.scrollTop ?? 0, frameY: frameRoot?.scrollTop ?? 0}};
+					}})()"""
 				},
 				session_id=session_id,
 			)
-
-			self.logger.debug(f'📄 Scrolled via CDP gesture: {pixels}px')
-			return True
+			object_id = before.get('result', {}).get('objectId')
+			try:
+				acknowledged = False
+				try:
+					async with asyncio.timeout(3):
+						await cdp_client.send.Input.synthesizeScrollGesture(
+							params={'x': x, 'y': y, 'xDistance': 0, 'yDistance': -pixels, 'speed': 50000},
+							session_id=session_id,
+						)
+					acknowledged = True
+				except TimeoutError:
+					self.logger.debug('Native scroll timed out. Checking whether the page moved.')
+				except Exception as exc:
+					self.logger.debug('CDP scroll gesture was rejected: %s', type(exc).__name__)
+				if not object_id:
+					return acknowledged
+				result = await cdp_client.send.Runtime.callFunctionOn(
+					params={
+						'objectId': object_id,
+						'functionDeclaration': """function(dy, acknowledged) {
+							const moved = (el, initial) => el?.isConnected && Math.abs(el.scrollTop - initial) >= 5;
+							if (moved(this.root, this.rootY) || moved(this.inner, this.innerY)) return true;
+							// A center hit inside a frame may scroll its own document. Never replay it on the outer page.
+							if (this.frame) return moved(this.frameRoot, this.frameY) || acknowledged;
+							if (!this.root.isConnected || (this.inner && !this.inner.isConnected)) return false;
+							if (this.inner) {
+								this.inner.scrollBy({top: dy, behavior: 'instant'});
+								if (moved(this.inner, this.innerY)) return true;
+							}
+							// Programmatic scrolling can move a root that the page intentionally locked for input.
+							if (/^(hidden|clip)$/.test(getComputedStyle(this.root).overflowY)) return acknowledged;
+							this.root.scrollBy({top: dy, behavior: 'instant'});
+							return moved(this.root, this.rootY) ||
+								(dy > 0 ? this.root.scrollTop + this.root.clientHeight >= this.root.scrollHeight - 1 :
+									this.root.scrollTop <= 1);
+						}""",
+						'arguments': [{'value': pixels}, {'value': acknowledged}],
+						'returnByValue': True,
+					},
+					session_id=session_id,
+				)
+				return result.get('result', {}).get('value') is True
+			finally:
+				if object_id:
+					with suppress(Exception):
+						await cdp_client.send.Runtime.releaseObject(params={'objectId': object_id}, session_id=session_id)
 
 		except Exception as e:
-			# Not critical - JavaScript fallback will handle scrolling
-			self.logger.debug(f'CDP gesture scroll failed ({type(e).__name__}: {e}), falling back to JS')
+			self.logger.debug(f'Could not confirm scroll completion ({type(e).__name__}: {e})')
 			return False
 
 	async def _scroll_element_container(self, element_node, pixels: int) -> bool:

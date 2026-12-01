@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SkipValidation, field_validator, model_validator
 
+from browser_use.dom.views import EnhancedDOMTreeNode
 from browser_use.llm.base import BaseChatModel
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,7 @@ class JevSettings(JevModel):
 	jev_model: str = 'jev-latest'
 	jev_api_key: str | None = Field(default=None, repr=False, exclude=True)
 	jev_timeout: float = Field(default=10, gt=0, le=120)
+	record_target_offered: bool = True
 	screenshot_policy: Literal['off', 'always', 'smart'] = 'off'
 	candidate_pipeline: CandidatePipeline | None = None
 	pruning_budget_ms: float = Field(default=300, ge=0, allow_inf_nan=False)
@@ -476,6 +478,12 @@ class CandidateOmission(JevModel):
 	reason: OmissionReason
 
 
+class DiagnosticOmission(CandidateOmission):
+	rect: dict[str, float] | None = None
+	direction: Literal['above', 'below', 'left', 'right'] | None = None
+	node: SkipValidation[EnhancedDOMTreeNode | None] = Field(default=None, exclude=True)
+
+
 class Observation(JevModel):
 	step: int  # agent.state.n_steps when observed
 	url: str
@@ -484,6 +492,7 @@ class Observation(JevModel):
 	scroll_regions: list[ScrollRegion] = Field(default_factory=list)
 	scroll_observation: ScrollObservation | None = Field(default=None, exclude=True)
 	audit: list[CandidateOmission] = Field(default_factory=list, exclude=True)
+	diagnostic_omissions: list[DiagnosticOmission] | None = Field(default=None, exclude=True)
 	viewport_width: int = 0
 	viewport_height: int = 0
 	visible_text: str  # full visible text, appendix F, at most 50,000 characters

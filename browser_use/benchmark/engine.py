@@ -9,6 +9,7 @@ import os
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -187,7 +188,79 @@ class _BoundBrowser:
 	def __init__(self, bridge):
 		self.bridge = bridge
 		self.native: BrowserSession | None = None
+		self._known_tab_ids: set[str] = set()
+		self.tab_events: deque[dict[str, Any]] = deque(maxlen=128)
+		self.tab_handlers: list[tuple[str, Callable[..., Any]]] = []
 		self.bound: CDPSession | None = None
+
+	def register_tab_observers(self, browser: BrowserSession) -> None:
+		from browser_use.browser.events import AgentFocusChangedEvent, TabCreatedEvent
+
+		async def created(event: TabCreatedEvent) -> None:
+			if event.target_id in self._known_tab_ids:
+				return
+			self._known_tab_ids.add(event.target_id)
+			self.tab_events.append(
+				{
+					'kind': 'created',
+					'target_id': event.target_id,
+					'url': event.url,
+					'browser_event_at': event.event_created_at.isoformat(),
+				}
+			)
+
+		async def focused(event: AgentFocusChangedEvent) -> None:
+			self.tab_events.append(
+				{
+					'kind': 'focused',
+					'target_id': event.target_id,
+					'url': event.url,
+					'browser_event_at': event.event_created_at.isoformat(),
+				}
+			)
+
+		browser.event_bus.on(TabCreatedEvent, created)
+		browser.event_bus.on(AgentFocusChangedEvent, focused)
+		self.tab_handlers = [('TabCreatedEvent', created), ('AgentFocusChangedEvent', focused)]
+
+	def unregister_tab_observers(self, browser: BrowserSession) -> None:
+		for name, handler in self.tab_handlers:
+			if handler in (handlers := browser.event_bus.handlers.get(name, [])):
+				handlers.remove(handler)
+		self.tab_handlers.clear()
+
+	def _record_discovered_tabs(self) -> None:
+		browser = self.native
+		if browser is None or not browser.session_manager:
+			return
+		for tab in browser.session_manager.get_all_page_targets():
+			if tab.target_id not in self._known_tab_ids:
+				self._known_tab_ids.add(tab.target_id)
+				self.tab_events.append(
+					{
+						'kind': 'created',
+						'target_id': tab.target_id,
+						'url': tab.url,
+						'browser_event_at': datetime.now(timezone.utc).isoformat(),
+						'timestamp_source': 'first_observed',
+					}
+				)
+
+	async def _read_browser_state(self, target: str, page: dict[str, Any]) -> None:
+		browser = self.native
+		if browser is None or not isinstance(page.get('browser_state'), dict):
+			return
+		data = page['browser_state']
+		data['target_id'] = target
+		if browser.session_manager:
+			data['tab_count'] = len(browser.session_manager.get_all_page_targets())
+		try:
+			async with asyncio.timeout(0.25):
+				data['window_bounds'] = (
+					await browser.cdp_client.send.Browser.getWindowForTarget(params={'targetId': target})
+				).get('bounds')
+		except Exception:
+			data['window_bounds'] = None
 
 	async def bind(self) -> str:
 		browser = self.native
@@ -271,7 +344,10 @@ class _BoundBrowser:
 	) -> dict[str, Any]:
 		async def read():
 			target = await self.bind()
-			return target, await self._read_page(target)
+			self._record_discovered_tabs()
+			page = await self._read_page(target)
+			await self._read_browser_state(target, page)
+			return target, page
 
 		try:
 			target, page = self.bridge.run(read(), cancel=cancel, timeout=timeout)
@@ -547,6 +623,8 @@ class BrowserUseRun:
 			browser = BrowserSession(**options)
 			tools = None
 		self._browser.native = browser
+		browser._record_action_diagnostics = True
+		self._browser.register_tab_observers(browser)
 		execution = settings.execution
 		llm = ChatDeepSeek(
 			model=execution.model,
@@ -753,6 +831,8 @@ class BrowserUseRun:
 		metadata: dict[str, Any] = {'stale_reason': reason} if reason else {}
 		self._state['page'] = page
 		self._state['observation_index'] += 1
+		for _ in range(len(self._browser.tab_events)):
+			self._emit('browser_tab_event', **self._browser.tab_events.popleft())
 		if self._on_event:
 			try:
 				preview = Preview(self._browser.screenshot(timeout=PREVIEW_TIMEOUT) if include_preview else None, None, sample)
@@ -1144,6 +1224,9 @@ class BrowserUseRun:
 				await self._native.eventbus.stop(clear=True, timeout=1)
 		finally:
 			browser = self._browser.native
+			if browser is not None:
+				self._browser.unregister_tab_observers(browser)
+				browser._record_action_diagnostics = False
 			if self._chrome is not None:
 				await self._chrome.finish_case()
 			elif self._browser_start_dispatched and browser is not None:

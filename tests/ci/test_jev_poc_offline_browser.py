@@ -77,6 +77,36 @@ async def test_inherited_contenteditable_keeps_cjk_and_clear_selection_in_cell(j
 	assert await browser_eval(jev_browser, '[cell.textContent, outside.textContent]') == ['人物立体鲜明', '写好故事的三个关键点']
 
 
+async def test_input_collects_phase_metadata_for_plain_and_rich_fields(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/input-diagnostics',
+		'<input id="plain" aria-label="Plain" value="old">'
+		'<div id="editor" role="textbox" aria-label="Rich" contenteditable="true">before</div>',
+	)
+	await jev_browser.navigate_to(url)
+	jev_browser._record_action_diagnostics = True
+	nodes = await indexed_nodes(jev_browser)
+	tools = Tools()
+	for key, before, clear_path, action_path in (
+		('plain', 'old', 'value', 'keyboard_events'),
+		('editor', 'before', 'contenteditable selection', 'insert_text'),
+	):
+		result = await tools.registry.execute_action(
+			'input', {'index': nodes[key][0], 'text': 'new'}, browser_session=jev_browser
+		)
+		assert not result.error and result.metadata
+		assert result.metadata['value_before'] == before
+		assert result.metadata['value_after_clear'] == ''
+		assert result.metadata['value_after'] == 'new'
+		assert result.metadata['clear_path'] == clear_path
+		assert result.metadata['action_path'] == action_path
+		assert result.metadata['focused_element']['id'] == key
+		assert result.metadata['scroll_into_view_succeeded']
+		if key == 'editor':
+			assert result.metadata['selection_length'] == len(before)
+
+
 async def test_draft_editor_enter_adds_list_item_with_publish_button_on_page(jev_browser, httpserver, tmp_path):
 	agent, executor, _ = await start_stage(
 		jev_browser,

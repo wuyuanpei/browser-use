@@ -515,7 +515,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 		except Exception as e:
 			raise
 
-	async def on_ScrollEvent(self, event: ScrollEvent) -> None:
+	async def on_ScrollEvent(self, event: ScrollEvent) -> dict | None:
 		"""Handle scroll request with CDP."""
 		# Check if we have a current target for scrolling
 		if not self.browser_session.agent_focus_target_id:
@@ -558,7 +558,11 @@ class DefaultActionWatchdog(BaseWatchdog):
 						await asyncio.sleep(0.2)
 
 					invalidate_dom_cache()
-					return None
+					return (
+						{'action_path': 'element_container', 'scroll_pixels': pixels}
+						if self.browser_session._record_action_diagnostics
+						else None
+					)
 
 			# Perform target-level scroll
 			if not await self._scroll_with_cdp_gesture(pixels):
@@ -570,7 +574,11 @@ class DefaultActionWatchdog(BaseWatchdog):
 
 			# Log success
 			self.logger.debug(f'📜 Scrolled {event.direction} by {event.amount} pixels')
-			return None
+			return (
+				{'action_path': 'viewport_gesture', 'scroll_pixels': pixels}
+				if self.browser_session._record_action_diagnostics
+				else None
+			)
 		except Exception as e:
 			raise
 
@@ -919,11 +927,13 @@ class DefaultActionWatchdog(BaseWatchdog):
 			viewport_width = viewport['clientWidth']
 			viewport_height = viewport['clientHeight']
 
+			scrolled_into_view = False
 			# Scroll element into view FIRST before getting coordinates
 			try:
 				await cdp_session.cdp_client.send.DOM.scrollIntoViewIfNeeded(
 					params={'backendNodeId': backend_node_id}, session_id=session_id
 				)
+				scrolled_into_view = True
 				await asyncio.sleep(0.05)  # Wait for scroll to complete
 				self.logger.debug('Scrolled element into view before getting coordinates')
 			except Exception as e:
@@ -975,7 +985,11 @@ class DefaultActionWatchdog(BaseWatchdog):
 					)
 					await asyncio.sleep(0.05)
 					# Navigation is handled by BrowserSession via events
-					return None
+					return (
+						{'action_path': 'javascript_click', 'scroll_into_view_succeeded': scrolled_into_view}
+						if self.browser_session._record_action_diagnostics
+						else None
+					)
 				except Exception as js_e:
 					self.logger.warning(f'CDP JavaScript click also failed: {js_e}')
 					if 'No node with given id found' in str(js_e):
@@ -1061,12 +1075,32 @@ class DefaultActionWatchdog(BaseWatchdog):
 						session_id=session_id,
 					)
 					await asyncio.sleep(0.05)
-					return None
+					return (
+						{'action_path': 'javascript_click', 'scroll_into_view_succeeded': scrolled_into_view}
+						if self.browser_session._record_action_diagnostics
+						else None
+					)
 				except Exception as js_e:
 					self.logger.error(f'JavaScript click fallback failed: {js_e}')
 					raise Exception(f'Failed to click occluded element: {js_e}')
 
 			css_x, css_y = center_x, center_y
+			metadata = {}
+			if self.browser_session._record_action_diagnostics:
+				hit = None
+				try:
+					async with asyncio.timeout(0.15):
+						node_at_point = await cdp_session.cdp_client.send.Runtime.evaluate(
+							params={
+								'expression': f"""(() => {{const el=document.elementFromPoint({css_x!r}, {css_y!r}); return el ? {{tag:el.localName,id:el.id.slice(0,200)}} : null;}})()""",
+								'returnByValue': True,
+							},
+							session_id=session_id,
+						)
+						hit = node_at_point['result'].get('value')
+				except Exception:
+					pass
+				metadata = {'action_path': 'mouse_dispatch', 'scroll_into_view_succeeded': scrolled_into_view, 'hit': hit}
 			already_moved = False
 			if self.browser_session._verify_pointer_coordinates and geometry is not None:
 				center_x, center_y, already_moved = await self._calibrate_main_frame_mouse_point(
@@ -1156,12 +1190,12 @@ class DefaultActionWatchdog(BaseWatchdog):
 							)
 							post_click_checked = final_res.get('result', {}).get('value')
 						self.logger.debug(f'Checkbox post-click state: checked={post_click_checked}')
-						return {'click_x': css_x, 'click_y': css_y, 'checked': post_click_checked}
+						return {**metadata, 'click_x': css_x, 'click_y': css_y, 'checked': post_click_checked}
 					except Exception as e:
 						self.logger.debug(f'Checkbox state verification failed (non-critical): {e}')
 
 				# Return coordinates as dict for metadata
-				return {'click_x': css_x, 'click_y': css_y}
+				return {**metadata, 'click_x': css_x, 'click_y': css_y}
 
 			except Exception as e:
 				self.logger.warning(f'CDP click failed: {type(e).__name__}: {e}')
@@ -1187,7 +1221,11 @@ class DefaultActionWatchdog(BaseWatchdog):
 					# Small delay for dialog dismissal
 					await asyncio.sleep(0.1)
 
-					return None
+					return (
+						{'action_path': 'javascript_click', 'scroll_into_view_succeeded': scrolled_into_view}
+						if self.browser_session._record_action_diagnostics
+						else None
+					)
 				except Exception as js_e:
 					self.logger.warning(f'CDP JavaScript click also failed: {js_e}')
 					raise Exception(f'Failed to click element: {e}')
@@ -1511,7 +1549,9 @@ class DefaultActionWatchdog(BaseWatchdog):
 		# Fallback for unknown characters
 		return f'Key{char.upper()}'
 
-	async def _clear_text_field(self, object_id: str, cdp_session) -> bool:
+	async def _clear_text_field(
+		self, object_id: str, cdp_session, diagnostic: dict | None = None, sensitive: bool = False
+	) -> bool:
 		"""Clear text field using multiple strategies, starting with the most reliable."""
 		try:
 			# Strategy 1: Direct JavaScript value/content setting (handles both inputs and contenteditable)
@@ -1533,7 +1573,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 									return {cleared: true, method: 'empty contenteditable', finalText: ''};
 								}
 								this.ownerDocument.getSelection().selectAllChildren(this);
-								return {method: 'contenteditable selection'};
+								return {method: 'contenteditable selection', selectionLength: this.ownerDocument.getSelection().toString().length};
 							} else if (this.value !== undefined) {
 								// For regular inputs with value property
 								try {
@@ -1577,6 +1617,10 @@ class DefaultActionWatchdog(BaseWatchdog):
 
 			# Check the clear result
 			clear_info = clear_result.get('result', {}).get('value', {})
+			if diagnostic is not None:
+				diagnostic['clear_path'] = clear_info.get('method')
+				diagnostic['selection_length'] = None if sensitive else clear_info.get('selectionLength')
+
 			self.logger.debug(f'Clear result: {clear_info}')
 
 			if clear_info.get('method') == 'contenteditable selection':
@@ -1665,6 +1709,8 @@ class DefaultActionWatchdog(BaseWatchdog):
 					session_id=cdp_session.session_id,
 				)
 
+				if diagnostic is not None:
+					diagnostic['clear_path'] = 'triple_click_delete'
 				self.logger.debug('✅ Text field cleared using triple-click + Delete')
 				return True
 
@@ -1681,6 +1727,8 @@ class DefaultActionWatchdog(BaseWatchdog):
 
 			self.logger.debug(f'🧹 Last resort: Clearing using {modifier_name}+A + Backspace')
 
+			if diagnostic is not None:
+				diagnostic['clear_path'] = 'select_all_backspace'
 			# Select all text (Ctrl/Cmd+A)
 			await cdp_session.cdp_client.send.Input.dispatchKeyEvent(
 				params={
@@ -2044,11 +2092,13 @@ class DefaultActionWatchdog(BaseWatchdog):
 			# Track coordinates for metadata
 			input_coordinates = None
 
+			scrolled_into_view = False
 			# Scroll element into view
 			try:
 				await cdp_session.cdp_client.send.DOM.scrollIntoViewIfNeeded(
 					params={'backendNodeId': backend_node_id}, session_id=cdp_session.session_id
 				)
+				scrolled_into_view = True
 				await asyncio.sleep(0.01)
 			except Exception as e:
 				# Node detached errors are common with shadow DOM and dynamic content
@@ -2070,6 +2120,35 @@ class DefaultActionWatchdog(BaseWatchdog):
 				'Failed to find DOM element based on backendNodeId, maybe page content changed?'
 			)
 			object_id = result['object']['objectId']
+
+			diagnostic = {} if self.browser_session._record_action_diagnostics else None
+			protected = is_sensitive or element_node.attributes.get('type') == 'password'
+
+			async def sample_input() -> dict:
+				try:
+					async with asyncio.timeout(0.15):
+						reply = await cdp_session.cdp_client.send.Runtime.callFunctionOn(
+							params={
+								'objectId': object_id,
+								'functionDeclaration': """function(protectedField) { const active = this.getRootNode().activeElement; return {value: protectedField ? null : String(this.value ?? this.textContent ?? "").slice(0,200), focus: active ? {tag: active.localName, id: active.id.slice(0,200)} : null}; }""",
+								'arguments': [{'value': protected}],
+								'returnByValue': True,
+							},
+							session_id=cdp_session.session_id,
+						)
+					return reply['result'].get('value') or {}
+				except Exception:
+					return {}
+
+			async def finish_metadata(path: str):
+				if diagnostic is None:
+					return input_coordinates
+				after = await sample_input()
+				diagnostic.update(action_path=path, value_after=after.get('value'), focused_element=after.get('focus'))
+				return {**(input_coordinates or {}), **diagnostic}
+
+			if diagnostic is not None:
+				diagnostic.update(value_before=(await sample_input()).get('value'), scroll_into_view_succeeded=scrolled_into_view)
 
 			# Get current coordinates using unified method
 			coords = await self.browser_session.get_element_coordinates(backend_node_id, cdp_session)
@@ -2110,7 +2189,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 				await self._set_value_directly(element_node, text, object_id, cdp_session)
 
 				# Return input coordinates for metadata
-				return input_coordinates
+				return await finish_metadata('direct_value_assignment')
 
 			is_rich_editable = False
 			if element_node.tag_name not in ('input', 'textarea'):
@@ -2126,7 +2205,9 @@ class DefaultActionWatchdog(BaseWatchdog):
 
 			# Step 3: Clear existing text if requested (only for regular inputs that support typing)
 			if clear:
-				cleared_successfully = await self._clear_text_field(object_id=object_id, cdp_session=cdp_session)
+				cleared_successfully = await self._clear_text_field(object_id, cdp_session, diagnostic, protected)
+				if diagnostic is not None:
+					diagnostic['value_after_clear'] = (await sample_input()).get('value')
 				if not cleared_successfully:
 					if is_rich_editable:
 						raise BrowserError('Could not clear the editable target.')
@@ -2136,7 +2217,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 				raise RuntimeError('Could not place the caret at the end of the editable field')
 
 			if is_rich_editable and await self._insert_rich_text(object_id, cdp_session, text):
-				return input_coordinates
+				return await finish_metadata('insert_text')
 
 			# Step 4: Type the text character by character using proper human-like key events
 			# This emulates exactly how a human would type, which modern websites expect
@@ -2394,7 +2475,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 						self.logger.debug(f'Auto-retry failed (non-critical): {e}')
 
 			# Return coordinates metadata if available
-			return input_coordinates
+			return await finish_metadata('keyboard_events')
 
 		except Exception as e:
 			self.logger.error(f'Failed to input text via CDP: {type(e).__name__}: {e}')
@@ -4032,6 +4113,11 @@ class DefaultActionWatchdog(BaseWatchdog):
 							'value': fallback_data.get('value', target_text),
 							'backend_node_id': str(element_node.backend_node_id),
 							'selector_index': str(index_for_logging),
+							**(
+								{'action_path': 'select_click_fallback'}
+								if self.browser_session._record_action_diagnostics
+								else {}
+							),
 						}
 					else:
 						self.logger.warning(f'⚠️ Click fallback also failed: {fallback_data.get("error", "unknown")}')
@@ -4048,6 +4134,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 						'value': selection_result.get('value', target_text),
 						'backend_node_id': str(element_node.backend_node_id),
 						'selector_index': str(index_for_logging),
+						**({'action_path': 'select_programmatic'} if self.browser_session._record_action_diagnostics else {}),
 					}
 				else:
 					error_msg = selection_result.get('error', f'Failed to select option: {target_text}')

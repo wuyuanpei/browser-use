@@ -442,6 +442,7 @@ class BrowserSession(BaseModel):
 	# Cache of original viewport size for coordinate conversion (set when browser state is captured)
 	_original_viewport_size: tuple[int, int] | None = PrivateAttr(default=None)
 	_verify_pointer_coordinates: bool = PrivateAttr(default=False)
+	_record_action_diagnostics: bool = PrivateAttr(default=False)
 
 	@classmethod
 	def from_system_chrome(cls, profile_directory: str | None = None, **kwargs: Any) -> Self:

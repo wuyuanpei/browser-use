@@ -58,6 +58,8 @@ def _validate_questions(questions: dict[str, dict[str, Any]]) -> None:
 	if not 1 <= len(questions) <= 32:
 		raise ValueError('System1 requires 1 to 32 questions')
 	for question in questions.values():
+		if question.get('type') == 'noul' and isinstance(question.get('instructions'), str):
+			continue
 		criteria = question.get('criteria')
 		if question.get('type') != 'choice' or not isinstance(criteria, dict) or not 1 <= len(criteria) <= MAX_CHOICE_OPTIONS:
 			raise ValueError('Each choice question requires 1 to 255 options')
@@ -141,7 +143,8 @@ class JevBackend:
 					payload = response.json()
 					if not isinstance(payload, dict) or not isinstance(payload.get('answers'), dict):
 						raise ValueError('Missing answers')
-					if not questions.keys() <= payload['answers'].keys():
+					required = {name for name, question in questions.items() if question['type'] == 'choice'}
+					if not required <= payload['answers'].keys():
 						raise ValueError('Incomplete answers')
 					usage = payload.get('usage') or {}
 					if not isinstance(usage, dict):

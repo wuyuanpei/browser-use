@@ -77,6 +77,7 @@ class RunSettings(BaseModel):
 	confidence_check: Literal['enforce', 'record'] | None = None
 	poc_mode: bool = False
 	record_target_offered: bool = False
+	record_candidate_diagnostics: bool = False
 	vision_escalation_in_record: bool = False
 	execution: ExecutionModel
 	evaluation: EvaluationModel
@@ -266,6 +267,8 @@ def runtime_settings(
 		poc_mode=jev is not None and os.getenv('BROWSER_USE_BENCHMARK_JEV_POC_MODE', '').strip().lower() in {'1', 'true'},
 		record_target_offered=jev is not None
 		and os.getenv('BROWSER_USE_BENCHMARK_JEV_RECORD_TARGET_OFFERED', '').strip().lower() in {'1', 'true'},
+		record_candidate_diagnostics=jev is not None
+		and os.getenv('BROWSER_USE_BENCHMARK_JEV_RECORD_CANDIDATES', '').strip().lower() in {'1', 'true'},
 		vision_escalation_in_record=(
 			jev is not None
 			and os.getenv('BROWSER_USE_BENCHMARK_JEV_VISION_ESCALATION_IN_RECORD', '').strip().lower() in {'1', 'true'}

@@ -6,7 +6,9 @@ import json
 import logging
 import os
 import re
+from collections import Counter
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from difflib import SequenceMatcher
@@ -17,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from browser_use.agent.jev import decision, pruning, rules, scroll_regions, state
+from browser_use.agent.jev import decision, diagnostics, pruning, rules, scroll_regions, state
 from browser_use.agent.jev.backends import JevBackend, System1Error, image_rejection_status, make_backend
 from browser_use.agent.jev.checks import CheckGate
 from browser_use.agent.jev.helpers import ModelHelpers
@@ -47,6 +49,7 @@ from browser_use.agent.jev.views import (
 	CollectPageParams,
 	DelegateSubgoalParams,
 	DelegateSubgoalParamsSmart,
+	DiagnosticOmission,
 	FinalBrowserObservation,
 	FinishParams,
 	Handback,
@@ -312,6 +315,8 @@ class JevExecutor:
 		self._confidence_rechecked: set[str] = set()
 		self._evidence_key: str | None = None
 		self._last_candidate_audit: list[CandidateOmission] = []
+		self._diagnostic_omissions: list[DiagnosticOmission] = []
+		self._candidate_probe: asyncio.Task[None] | None = None
 		self.pending_record: ActionRecord | None = None
 		self._record_target: Candidate | None = None
 		self._typed_field: _TypedField | None = None
@@ -423,6 +428,7 @@ class JevExecutor:
 		self._confidence_rechecked.clear()
 		self._evidence_key = None
 		self._last_candidate_audit.clear()
+		self._diagnostic_omissions.clear()
 		self._planner_page_action = False
 		self.finish_only = False
 		self.backend = self._make_backend()
@@ -1273,17 +1279,24 @@ class JevExecutor:
 			enter_field=enter_field,
 			vision=image,
 			selected_targets=selected_targets,
+			include_target_offered=self.settings.poc_mode and self.settings.record_target_offered and self.backend.name == 'jev',
 		)
-		counts = {name: len(q['criteria']) for name, q in questions.items() if name != 'operation'}
+		model = self.settings.jev_model if self.backend.name == 'jev' else None
+		request_chars = decision.request_size(system_state, questions, model, with_image=image is not None)
+		limit = min(MAX_REQUEST_CHARS, _VISION_REQUEST_CHAR_BUDGET) if image else MAX_REQUEST_CHARS
+		if request_chars > limit and 'target_offered' in questions:
+			# The diagnostic question must not reduce the candidate set used for decision-making.
+			del questions['target_offered']
+			request_chars = decision.request_size(system_state, questions, model, with_image=image is not None)
+		counts = {name: len(q['criteria']) for name, q in questions.items() if name != 'operation' and q['type'] == 'choice'}
 		observed_counts = {op.lower() + '_target': len(obs.candidates[op]) for op in selected_targets}
 		if pruning_stats['before']:
 			observed_counts['click_target'] = pruning_stats['before']
-		model = self.settings.jev_model if self.backend.name == 'jev' else None
 		stats: dict[str, Any] = {
 			'run_id': run.id,
 			'backend': self.backend.name,
 			'questions': list(questions),
-			'request_chars': decision.request_size(system_state, questions, model, with_image=image is not None),
+			'request_chars': request_chars,
 			'offered_operations': offered,
 			'candidate_counts': counts,
 			'candidate_pruning': {**pruning_stats, 'after_limit': counts.get('click_target', 0)},
@@ -1655,23 +1668,100 @@ class JevExecutor:
 		offered: list[Operation],
 		selected: dict[str, list[Candidate]],
 		registered: set[str],
+		summary: BrowserStateSummary,
+		run: SubgoalRun,
 	) -> None:
 		omitted = list(obs.audit)
+		detailed = list(obs.diagnostic_omissions) if obs.diagnostic_omissions is not None else None
 		text = ' '.join(obs.visible_text.split())
+		selector_map = summary.dom_state.selector_map
+
+		def add(operation: Operation, candidate: Candidate, reason: Literal['pruned', 'candidate_limit']) -> None:
+			node = selector_map.get(candidate.index) if candidate.index is not None and detailed is not None else None
+			state.add_candidate_omission(
+				omitted, text, operation, candidate.key, candidate.name, reason, diagnostics=detailed, node=node
+			)
+
 		kept_clicks = {candidate.key for candidate in offered_obs.candidates['CLICK']}
 		for candidate in obs.candidates['CLICK']:
 			if candidate.key not in kept_clicks:
-				state.add_candidate_omission(omitted, text, 'CLICK', candidate.key, candidate.name, 'pruned')
+				add('CLICK', candidate, 'pruned')
 		for operation in offered:
 			if operation not in selected:
 				continue
 			kept = {candidate.key for candidate in selected[operation]}
 			for candidate in decision._targets(offered_obs, operation, registered):
 				if candidate.key not in kept:
-					state.add_candidate_omission(omitted, text, operation, candidate.key, candidate.name, 'candidate_limit')
+					add(operation, candidate, 'candidate_limit')
 		if omitted and omitted != self._last_candidate_audit:
 			self.trace.write('candidate_audit', self.step, omitted=[row.model_dump() for row in omitted])
 		self._last_candidate_audit = omitted
+		self._diagnostic_omissions = []
+		if detailed is not None:
+			terms = decision.subgoal_terms(run)
+			ranked = diagnostics.rank_omissions(detailed, terms)
+			self._diagnostic_omissions = [row for row in ranked if decision._candidate_terms(row.label) & terms][:8]
+			secrets = collect_sensitive_data_values(self.agent.sensitive_data)
+			self.trace.write(
+				'candidate_omissions',
+				self.step,
+				run_id=run.id,
+				observation_fingerprint=obs.fingerprint,
+				counts=dict(Counter(row.reason for row in detailed)),
+				omitted=diagnostics.redact_snapshot([row.model_dump() for row in ranked], secrets),
+			)
+
+	def _record_candidate_details(self, request: _System1Request, reply: System1Reply | None) -> None:
+		summary = self._routed_observation
+		if not self.settings.poc_mode or summary is None:
+			return
+		stats = request.stats
+		step = self.step
+		identity = {
+			'run_id': stats['run_id'],
+			'decision_attempt': stats['decision_attempt'],
+			'observation_fingerprint': stats['observation_fingerprint'],
+		}
+		selected = stats.get('target_key')
+		operation = stats.get('operation')
+		answer = reply.answers.get(operation.lower() + '_target') if reply and isinstance(operation, str) else None
+		probabilities = answer.get('probabilities') if isinstance(answer, dict) else None
+		ordered = (
+			sorted(
+				(key for key, value in probabilities.items() if decision._is_probability(value)),
+				key=probabilities.__getitem__,
+				reverse=True,
+			)
+			if isinstance(probabilities, dict)
+			else []
+		)
+		keys = dict.fromkeys(([selected] if isinstance(selected, str) else []) + ordered[:5])
+		nodes = []
+		probes: list[tuple[str, EnhancedDOMTreeNode]] = []
+		for key in keys:
+			index = key.split(':', 1)[0]
+			if index.isascii() and index.isdigit() and (node := summary.dom_state.selector_map.get(int(index))) is not None:
+				nodes.append(diagnostics.candidate_snapshot(key, node, 'selected' if key == selected else 'ranked'))
+				if key == selected or key in ordered[:3]:
+					probes.append((key, node))
+		for row in self._diagnostic_omissions:
+			if row.node is not None:
+				nodes.append(diagnostics.candidate_snapshot(row.key, row.node, 'omitted'))
+		secrets = collect_sensitive_data_values(self.agent.sensitive_data)
+		self.trace.write('candidate_detail', step, nodes=diagnostics.redact_snapshot(nodes, secrets), **identity)
+		if probes and (self._candidate_probe is None or self._candidate_probe.done()):
+
+			async def capture() -> None:
+				try:
+					async with asyncio.timeout(0.7):
+						live = await asyncio.gather(
+							*(diagnostics.inspect_candidate(self.agent.browser_session, key, node) for key, node in probes)
+						)
+					self.trace.write('candidate_detail_live', step, nodes=diagnostics.redact_snapshot(live, secrets), **identity)
+				except TimeoutError:
+					self.trace.write('candidate_detail_live', step, status='timeout', **identity)
+
+			self._candidate_probe = asyncio.create_task(capture())
 
 	async def route(self, agent: 'Agent', browser_state_summary: BrowserStateSummary) -> RouteResult:
 		self._source = 'llm'
@@ -1779,7 +1869,7 @@ class JevExecutor:
 				return self._handback(run, size_error, obs)
 			maximum = max(1, maximum // 2)
 
-		self._audit_candidates(obs, candidate_obs, offered, selected_targets, registered)
+		self._audit_candidates(obs, candidate_obs, offered, selected_targets, registered, browser_state_summary, run)
 		self.usage.roles['system1'].decisions += 1
 		run.decisions += 1
 		initial_stats = request.stats.copy()
@@ -1974,7 +2064,12 @@ class JevExecutor:
 
 	def _record_decision(self, request: _System1Request, reply: System1Reply | None) -> None:
 		stats = request.stats
+		if 'target_offered' in request.questions:
+			answer = reply.answers.get('target_offered') if reply else None
+			value = answer.get('noul') if isinstance(answer, dict) else None
+			stats['target_offered'] = value if decision._is_probability(value) else None
 		self.trace.write('system1_decision', self.step, **stats)
+		self._record_candidate_details(request, reply)
 		directory = self.agent.settings.save_conversation_path
 		if not directory:
 			return
@@ -2344,6 +2439,9 @@ class JevExecutor:
 			return
 		self._closed = True
 		try:
+			if self._candidate_probe is not None:
+				with suppress(asyncio.CancelledError, OSError):
+					await self._candidate_probe
 			await self.backend.aclose()
 		finally:
 			if self.pending_record:

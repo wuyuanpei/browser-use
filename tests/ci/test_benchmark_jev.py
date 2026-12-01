@@ -493,13 +493,14 @@ def _save_work_fixture(
 	planner_timeouts=0,
 	system1_delay=0.0,
 	unverified_requirements=None,
+	extra_markup='',
 ):
 	# Windows may supply a system proxy for localhost. The model server and page both run inside this test.
 	monkeypatch.setenv('NO_PROXY', 'localhost,127.0.0.1,::1')
 	httpserver.expect_request('/task').respond_with_data(
 		'<link rel="icon" href="data:,"><title>Save work</title>'
 		"<button id=\"save\" onclick=\"document.querySelector('output').textContent='Saved'; "
-		"fetch('/save',{method:'POST'})\">Save</button><button>Cancel</button><output>Ready</output>",
+		"fetch('/save',{method:'POST'})\">Save</button><button>Cancel</button><output>Ready</output>" + extra_markup,
 		content_type='text/html',
 	)
 	saved = []
@@ -648,6 +649,9 @@ def _save_work_fixture(
 		questions = data['questions']
 		answers = {}
 		for name, question in questions.items():
+			if question['type'] == 'noul':
+				answers[name] = {'noul': 0.0}
+				continue
 			criteria = question['criteria']
 			if name == 'operation':
 				choice = 'STEP_DONE' if 'Saved' in data['state']['page']['text'] else 'CLICK'
@@ -1052,6 +1056,13 @@ def test_workbench_waits_for_body_of_new_tab(httpserver, httpserver_ipv4, tmp_pa
 		run.observe()
 		page = run.snapshot()['page']
 		assert page['target_id'] == target and 'Delayed tab document is ready' in page['text']
+		assert page['browser_state']['tab_count'] >= 2
+		assert page['browser_state']['visibility'] in {'visible', 'hidden'}
+		assert isinstance(page['browser_state']['has_focus'], bool)
+		timeline = [event.payload for event in events if event.name == 'browser_tab_event']
+		assert any(event['kind'] == 'created' and event['target_id'] == target for event in timeline)
+		assert any(event['kind'] == 'focused' and event['target_id'] == target for event in timeline)
+		assert all(event['browser_event_at'] for event in timeline)
 		retry_events = [event.payload for event in events if event.name == 'observation_retry']
 		assert len(retry_events) == retries
 		assert all(event['target_id'] == target for event in retry_events)
@@ -1110,6 +1121,67 @@ def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, 
 			"const mode=document.querySelector('#execution-mode'); mode.value='isolated'; mode.dispatchEvent(new Event('change')); document.querySelector('#screenshot-smart').click()"
 		)
 		assert evaluate(hint) == 'Planner 在复盘时决定是否向 Jev 提交截图。'
+
+
+def test_workbench_records_noul_without_gating_the_selected_action(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	settings, saved, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	run = BrowserUseRun(
+		httpserver.url_for('/task'),
+		'Press Save and report the outcome.',
+		settings.model_copy(update={'poc_mode': True}),
+		jev_artifact_dir=tmp_path / 'attempt',
+	)
+	try:
+		run.command('tick')
+		state = run.command('tick')
+		assert state['history'][-1]['operation'] == 'click'
+		assert saved == [True]
+		metadata = state['history'][-1]['result'][-1]['metadata']
+		assert metadata['action_path'] == 'mouse_dispatch'
+		assert metadata['hit']['id'] == 'save'
+		body, _ = requests[0]
+		noul = body['questions']['target_offered']
+		assert noul['type'] == 'noul' and 'criteria' not in noul
+		assert 'Save the record' in noul['instructions']
+		assert 'Save' in noul['instructions'] and 'Cancel' in noul['instructions']
+		trace = [json.loads(line) for line in Path(state['jev_trace_path']).read_text(encoding='utf-8').splitlines()]
+		decisions = [record for record in trace if record['event'] == 'system1_decision']
+		assert [record['target_offered'] for record in decisions] == [0.0]
+	finally:
+		run.close()
+
+
+def test_workbench_archives_candidates_and_offscreen_omissions(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	markup = (
+		'<div id="hidden" style="content-visibility:hidden"><input placeholder="Save hidden"></div>'
+		'<div id="transparent" style="opacity:0"><input placeholder="Save transparent"></div>'
+		'<div style="height:1600px"></div><button id="below">Save below viewport</button>'
+	)
+	settings, _, _ = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off', extra_markup=markup)
+	run = BrowserUseRun(
+		httpserver.url_for('/task'),
+		'Press Save and report the outcome.',
+		settings.model_copy(update={'poc_mode': True}),
+		jev_artifact_dir=tmp_path / 'attempt',
+	)
+	try:
+		run.command('tick')
+		state = run.command('predict')
+		assert state['decision']['operation'] == 'click'
+		run._bridge.run(asyncio.sleep(0.8))
+		trace = [json.loads(line) for line in Path(state['jev_trace_path']).read_text(encoding='utf-8').splitlines()]
+		omissions = next(record for record in trace if record['event'] == 'candidate_omissions')
+		assert omissions['counts']['outside_viewport'] >= 1
+		below = next(row for row in omissions['omitted'] if row['label'] == 'Save below viewport')
+		assert below['reason'] == 'outside_viewport' and below['direction'] == 'below'
+		assert below['rect']['y'] >= 780
+		details = next(record for record in trace if record['event'] == 'candidate_detail')
+		save = next(node for node in details['nodes'] if node['attributes'].get('id') == 'save')
+		assert save['name'] == 'Save' and save['name_source'] and save['backend_node_id']
+		live = next(record for record in trace if record['event'] == 'candidate_detail_live')
+		assert any(probe.get('visible') and probe.get('hit', {}).get('id') == 'save' for probe in live['nodes'])
+	finally:
+		run.close()
 
 
 def test_batch_records_unverified_requirements(httpserver, httpserver_ipv4, tmp_path, monkeypatch):

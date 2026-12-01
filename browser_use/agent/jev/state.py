@@ -23,6 +23,7 @@ from browser_use.agent.jev.views import (
 	Candidate,
 	CandidateOmission,
 	CheckMode,
+	DiagnosticOmission,
 	JevSettings,
 	Observation,
 	OmissionReason,
@@ -560,20 +561,24 @@ def _role(node: EnhancedDOMTreeNode) -> str:
 	return {'textarea': 'textbox', 'select': 'combobox'}.get(tag, tag)
 
 
-def _name(node: EnhancedDOMTreeNode) -> str:
+def describe_name(node: EnhancedDOMTreeNode) -> tuple[str, str]:
 	attrs = node.attributes
-	for value in (
-		node.ax_node.name if node.ax_node else None,
-		attrs.get('aria-label'),
-		attrs.get('placeholder'),
-		attrs.get('title'),
-		attrs.get('alt'),
+	for source, value in (
+		('ax_name', node.ax_node.name if node.ax_node else None),
+		('aria-label', attrs.get('aria-label')),
+		('placeholder', attrs.get('placeholder')),
+		('title', attrs.get('title')),
+		('alt', attrs.get('alt')),
 	):
 		if value and value.strip():
-			return _short(value, 120)
+			return _short(value, 120), source
 	if node.tag_name == 'input' and _role(node) == 'button' and attrs.get('value'):
-		return _short(attrs['value'], 120)
-	return _short(node.get_all_children_text(max_depth=3), 120)
+		return _short(attrs['value'], 120), 'value'
+	return _short(node.get_all_children_text(max_depth=3), 120), 'text'
+
+
+def _name(node: EnhancedDOMTreeNode) -> str:
+	return describe_name(node)[0]
 
 
 def _states(node: EnhancedDOMTreeNode) -> dict[str, bool]:
@@ -927,24 +932,61 @@ def _visible(node: EnhancedDOMTreeNode, width: int, height: int) -> bool:
 	return _visibility_omission(node, width, height) is None
 
 
+def diagnostic_rect(node: EnhancedDOMTreeNode) -> dict[str, float] | None:
+	r = node.absolute_position
+	return {'x': r.x, 'y': r.y, 'width': r.width, 'height': r.height} if r is not None else None
+
+
 def add_candidate_omission(
-	audit: list[CandidateOmission], text: str, operation: Operation, key: str, label: str, reason: OmissionReason
+	audit: list[CandidateOmission],
+	text: str,
+	operation: Operation,
+	key: str,
+	label: str,
+	reason: OmissionReason,
+	*,
+	diagnostics: list[DiagnosticOmission] | None = None,
+	node: EnhancedDOMTreeNode | None = None,
+	viewport: tuple[int, int] | None = None,
+	rect: dict[str, float] | None = None,
 ) -> None:
+	if diagnostics is not None:
+		rect = diagnostic_rect(node) if node is not None else rect
+		direction = None
+		if reason == 'outside_viewport' and rect is not None and viewport is not None:
+			if rect['y'] + rect['height'] <= 0:
+				direction = 'above'
+			elif rect['y'] >= viewport[1]:
+				direction = 'below'
+			elif rect['x'] + rect['width'] <= 0:
+				direction = 'left'
+			elif rect['x'] >= viewport[0]:
+				direction = 'right'
+		diagnostics.append(
+			DiagnosticOmission(
+				operation=operation, key=key, label=label[:200], reason=reason, rect=rect, direction=direction, node=node
+			)
+		)
 	if len(audit) < 20 and label and label in text:
 		audit.append(CandidateOmission(operation=operation, key=key, label=label, reason=reason))
 
 
 def _audit_unindexed_controls(
-	summary: BrowserStateSummary, audit: list[CandidateOmission], text: str, width: int, height: int
+	summary: BrowserStateSummary,
+	audit: list[CandidateOmission],
+	text: str,
+	width: int,
+	height: int,
+	diagnostics: list[DiagnosticOmission] | None = None,
 ) -> None:
 	# BU may reject a disabled control or an offscreen control before assigning an index.
 	# Read the original nodes of this same snapshot so the omission still has a source.
 	root = summary.dom_state._root
-	if root is None or not text:
+	if root is None or (not text and diagnostics is None):
 		return
 	indexed = {(node.target_id, node.backend_node_id) for node in summary.dom_state.selector_map.values()}
 	pending = [root.original_node]
-	while pending and len(audit) < 20:
+	while pending and (diagnostics is not None or len(audit) < 20):
 		node = pending.pop()
 		if node.content_document:
 			pending.append(node.content_document)
@@ -953,14 +995,25 @@ def _audit_unindexed_controls(
 			continue
 		if node.tag_name not in {'button', 'input', 'textarea', 'select', 'a'} and node.attributes.get('role') != 'button':
 			continue
-		if not (label := _name(node)) or label not in text:
+		label = _name(node)
+		if diagnostics is None and (not label or label not in text):
 			continue
 		reason = _visibility_omission(node, width, height)
 		if reason is None and _states(node).get('disabled'):
 			reason = 'disabled'
 		if reason is not None:
 			key = f'dom:{node.target_id}:{node.backend_node_id}'
-			add_candidate_omission(audit, text, 'SELECT' if node.tag_name == 'select' else 'CLICK', key, label, reason)
+			add_candidate_omission(
+				audit,
+				text,
+				'SELECT' if node.tag_name == 'select' else 'CLICK',
+				key,
+				label,
+				reason,
+				diagnostics=diagnostics,
+				node=node,
+				viewport=(width, height),
+			)
 
 
 def _owning_frame(node: EnhancedDOMTreeNode) -> EnhancedDOMTreeNode | None:
@@ -1343,16 +1396,29 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 	keep_legacy_scrolls = pipeline == 'pr5' or (pipeline == 'pr5_with_regions' and not regions)
 	unselectable = 0
 	audit: list[CandidateOmission] = []
+	detailed_audit: list[DiagnosticOmission] | None = [] if settings.poc_mode else None
 	visible_text = await _text_with_iframe_editors(browser_session, summary, rendered, page_url, width, height)
 	visible_labels = ' '.join(visible_text.split())
 	for index, node in summary.dom_state.selector_map.items():
 		operation = 'SELECT' if node.tag_name == 'select' else 'CLICK'
 		if reason := _visibility_omission(node, width, height):
-			add_candidate_omission(audit, visible_labels, operation, str(index), _name(node), reason)
+			add_candidate_omission(
+				audit,
+				visible_labels,
+				operation,
+				str(index),
+				_name(node),
+				reason,
+				diagnostics=detailed_audit,
+				node=node,
+				viewport=(width, height),
+			)
 			continue
 		field = _element(index, node, page_url, settings, width, height)
 		if field.states.get('disabled'):
-			add_candidate_omission(audit, visible_labels, operation, field.key, field.name, 'disabled')
+			add_candidate_omission(
+				audit, visible_labels, operation, field.key, field.name, 'disabled', diagnostics=detailed_audit, node=node
+			)
 		if not field.states.get('disabled') and field.tag not in {'select', 'option'}:
 			candidates['CLICK'].append(field)
 		if field.editable:
@@ -1372,14 +1438,23 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 			if keep_legacy_scrolls or not center_represented:
 				candidates['SCROLL_UP'].append(field)
 				candidates['SCROLL_DOWN'].append(field)
-	_audit_unindexed_controls(summary, audit, visible_labels, width, height)
+	_audit_unindexed_controls(summary, audit, visible_labels, width, height, detailed_audit)
 	before_wrappers = candidates['CLICK']
 	clicks = candidates['CLICK'] = _drop_click_wrappers(before_wrappers, summary.dom_state.selector_map)
 	if len(clicks) < len(before_wrappers):
 		kept = {candidate.key for candidate in clicks}
 		for candidate in before_wrappers:
 			if candidate.key not in kept:
-				add_candidate_omission(audit, visible_labels, 'CLICK', candidate.key, candidate.name, 'wrapper_dropped')
+				add_candidate_omission(
+					audit,
+					visible_labels,
+					'CLICK',
+					candidate.key,
+					candidate.name,
+					'wrapper_dropped',
+					diagnostics=detailed_audit,
+					node=summary.dom_state.selector_map.get(candidate.index) if candidate.index is not None else None,
+				)
 	_describe_repeated_controls(clicks, summary.dom_state.selector_map)
 	tabs: list[dict[str, str]] = []
 	for tab in summary.tabs:
@@ -1414,6 +1489,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 		scroll_regions=regions,
 		scroll_observation=scroll_observation,
 		audit=audit,
+		diagnostic_omissions=detailed_audit,
 		tabs=tabs,
 		can_go_back=go_back,
 		is_pdf=summary.is_pdf_viewer,

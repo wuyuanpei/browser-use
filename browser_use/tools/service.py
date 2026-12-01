@@ -1434,6 +1434,7 @@ You will be given a query and the markdown of a webpage that has been filtered t
 					logger.debug(f'Failed to get viewport height, using fallback 1000px: {e}')
 
 				# For multiple pages (>=1.0), scroll one page at a time to ensure each scroll completes
+				scroll_metadata = []
 				if params.pages >= 1.0:
 					import asyncio
 
@@ -1453,7 +1454,8 @@ You will be given a query and the markdown of a webpage that has been filtered t
 								ScrollEvent(direction=direction, amount=abs(pixels), node=node)
 							)
 							await event
-							await event.event_result(raise_if_any=True, raise_if_none=False)
+							if result := await event.event_result(raise_if_any=True, raise_if_none=False):
+								scroll_metadata.append(result)
 							completed_scrolls += 1
 
 							# Small delay to ensure scroll completes before next one
@@ -1474,7 +1476,8 @@ You will be given a query and the markdown of a webpage that has been filtered t
 								ScrollEvent(direction=direction, amount=abs(pixels), node=node)
 							)
 							await event
-							await event.event_result(raise_if_any=True, raise_if_none=False)
+							if result := await event.event_result(raise_if_any=True, raise_if_none=False):
+								scroll_metadata.append(result)
 							completed_scrolls += remaining_fraction
 
 						except Exception as e:
@@ -1493,12 +1496,17 @@ You will be given a query and the markdown of a webpage that has been filtered t
 						ScrollEvent(direction='down' if params.down else 'up', amount=pixels, node=node)
 					)
 					await event
-					await event.event_result(raise_if_any=True, raise_if_none=False)
+					if result := await event.event_result(raise_if_any=True, raise_if_none=False):
+						scroll_metadata.append(result)
 					long_term_memory = f'Scrolled {direction} {target} {params.pages} pages'.replace('  ', ' ')
 
 				msg = f'🔍 {long_term_memory}'
 				logger.info(msg)
-				return ActionResult(extracted_content=msg, long_term_memory=long_term_memory)
+				return ActionResult(
+					extracted_content=msg,
+					long_term_memory=long_term_memory,
+					metadata={'scroll_events': scroll_metadata} if scroll_metadata else None,
+				)
 			except Exception as e:
 				logger.error(f'Failed to dispatch ScrollEvent: {type(e).__name__}: {e}')
 				error_msg = 'Failed to execute scroll action.'
@@ -1757,6 +1765,9 @@ You will be given a query and the markdown of a webpage that has been filtered t
 					extracted_content=msg,
 					include_in_memory=True,
 					long_term_memory=f"Selected dropdown option '{params.text}' at index {params.index}",
+					metadata={'action_path': selection_data['action_path'], 'value_after': selection_data.get('value', '')[:200]}
+					if 'action_path' in selection_data
+					else None,
 				)
 			else:
 				# Handle structured error response

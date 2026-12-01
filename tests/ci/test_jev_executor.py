@@ -1125,6 +1125,38 @@ async def test_repeated_type_text_uses_one_text_helper_and_one_jev_request(jev_b
 		await close_driver(agent)
 
 
+@pytest.mark.parametrize(
+	('inputs', 'other_field', 'expected', 'helper_calls'),
+	[
+		('收件人=a@b.c；主　题＝周报', True, '周报', 0),
+		('周报', False, '周报', 0),
+		('周报', True, 'From helper', 1),
+		('主题=甲; 主题=乙', True, 'From helper', 1),
+	],
+)
+async def test_literal_typing_uses_only_unambiguous_values(
+	jev_browser, httpserver, tmp_path, monkeypatch, inputs, other_field, expected, helper_calls
+):
+	FakeJev(httpserver, [{'operation': 'TYPE_TEXT', 'target': '主题'}])
+	body = '<label>主题 <input id="subject"></label>'
+	if other_field:
+		body += '<label>收件人 <input></label>'
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, body=body)
+	try:
+		executor.runs[-1].params.inputs = inputs
+		helper = AsyncMock(return_value='From helper')
+		monkeypatch.setattr(executor.helpers, 'text', helper)
+		await routed(agent)
+		assert await browser_eval(jev_browser, "document.getElementById('subject').value") == expected
+		assert helper.await_count == helper_calls
+		rows = [json.loads(line) for line in (tmp_path / 'trace.jsonl').read_text(encoding='utf-8').splitlines()]
+		assert [row['source'] for row in rows if row['event'] == 'text_value_source'] == [
+			'text_helper' if helper_calls else 'inputs_literal'
+		]
+	finally:
+		await close_driver(agent)
+
+
 async def test_discarded_planner_image_prediction_is_not_an_execution(jev_browser, httpserver, tmp_path):
 	fake = _VisionJev(httpserver, [{'operation': 'CLICK', 'target': 'Enable'}])
 	agent, executor, _ = await start_stage(

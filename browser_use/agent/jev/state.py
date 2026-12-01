@@ -1186,6 +1186,7 @@ def _element(index: int, node: EnhancedDOMTreeNode, url: str, settings: JevSetti
 		value=('***' if kind == 'password' else attrs.get('value', '')[:120]) if tag in {'textarea', 'input'} else None,
 		states=states,
 		placeholder=_short(attrs.get('placeholder'), 80) or None,
+		aria_label=attrs.get('aria-label'),
 		href=href[:200] if href and rules.http_url(href) else None,
 		context=context,
 		rect=_viewport_rect(node, width, height),

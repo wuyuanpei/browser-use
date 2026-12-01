@@ -171,6 +171,10 @@ async def test_planner_screenshot_policy_schema_and_prompt(mode, variant, flash,
 					assert key not in delegate['required']
 					field = delegate['properties'].pop(key)
 					assert field['default'] is None and field['anyOf'] == [{'type': datatype}, {'type': 'null'}]
+			inputs = schema['$defs']['DelegateSubgoalParams']['properties']['inputs']
+			label_guidance = ' For multiple fields, write visible field labels as "Label=value" pairs.'
+			assert inputs['description'].endswith(label_guidance)
+			inputs['description'] = inputs['description'].removesuffix(label_guidance)
 			if mode == 'isolated':
 				finish_schema = schema['$defs']['FinishParams']
 				assert 'unverified_requirements' not in finish_schema['required']

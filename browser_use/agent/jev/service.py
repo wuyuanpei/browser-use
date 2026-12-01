@@ -1636,7 +1636,7 @@ class JevExecutor:
 
 	def _record_candidate_details(self, request: _System1Request, reply: System1Reply | None) -> None:
 		summary = self._routed_observation
-		if not self.settings.poc_mode or summary is None:
+		if summary is None or not (self.settings.poc_mode or self.settings.record_candidate_diagnostics):
 			return
 		stats = request.stats
 		step = self.step

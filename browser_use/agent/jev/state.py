@@ -1406,7 +1406,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 	keep_legacy_scrolls = pipeline == 'pr5' or (pipeline == 'pr5_with_regions' and not regions)
 	unselectable = 0
 	audit: list[CandidateOmission] = []
-	detailed_audit: list[DiagnosticOmission] | None = [] if settings.poc_mode else None
+	detailed_audit: list[DiagnosticOmission] | None = [] if settings.poc_mode or settings.record_candidate_diagnostics else None
 	visible_text = await _text_with_iframe_editors(browser_session, summary, rendered, page_url, width, height)
 	visible_labels = ' '.join(visible_text.split())
 	for index, node in summary.dom_state.selector_map.items():

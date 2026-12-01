@@ -36,6 +36,14 @@ uv run python -m browser_use.benchmark.timeline <archive-dir> --output-dir <anal
 
 `timeline.csv` 按请求列出在途数，`timeline-minute.csv` 按分钟汇总并标出验收 429 的时间。完成时间缺失的请求保留为 `unmatched_start`，在途数按已配对的区间计算。基线 summary 的 LLM 时间占比以执行阶段为分母，独立验收的耗时在 Verify 列单独显示。
 
+用已归档的 attempt 生成 System1 决策台账。可在一次命令中传入多个 attempt。
+
+```powershell
+uv run python -m browser_use.benchmark.ledger <attempt-dir> --output <decision-ledger.csv>
+```
+
+每行对应一次 System1 决策。输出保留证据行号，并留出候选覆盖、选择正确性和归因三列供标注。
+
 ## 复用正在运行的 Chrome
 
 在 Chrome 打开 `chrome://inspect/#remote-debugging` 并开启远程调试。`DevToolsActivePort` 位于 Chrome 用户数据目录，可在 `chrome://version` 查看 `Profile Path` 并取其上一级目录。启动测试台时用 `--chrome-active-port-file` 传入该文件，或配置 `BROWSER_USE_BENCHMARK_CHROME_ACTIVE_PORT_FILE`。

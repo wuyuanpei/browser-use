@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from uuid import uuid4
 
-from openai import APITimeoutError
+from openai import APIStatusError, APITimeoutError
 
 from browser_use.llm.exceptions import ModelProviderError
 
@@ -575,6 +575,10 @@ class BrowserUseRun:
 					if error.usage is not None:
 						record['response'] = {'usage': error.usage.model_dump(mode='json', exclude_none=True)}
 					raise
+				except ModelProviderError as error:
+					if isinstance(error.__cause__, APIStatusError):
+						record['http_status'] = error.__cause__.status_code
+					raise
 				record['response'] = reply.model_dump(mode='json', exclude_none=True)
 				return reply
 
@@ -639,7 +643,7 @@ class BrowserUseRun:
 
 	def _trace_jev_calls(self, executor):
 		"""Capture actual requests on this run's native clients; the executor owns costs and roles."""
-		from browser_use.agent.jev.backends import System1Error, image_rejection_status
+		from browser_use.agent.jev.backends import JevBackendReply, System1Error, image_rejection_status
 		from browser_use.agent.jev.decision import request_body
 
 		invoke = executor.usage.invoke
@@ -685,6 +689,8 @@ class BrowserUseRun:
 						record['vision_rejected'] = True
 					raise
 				record['attempts'] = reply.attempts
+				if isinstance(reply, JevBackendReply):
+					record['raw_response'] = reply.raw_response
 				record['response'] = {
 					'model': reply.model,
 					'answers': json.loads(reply.model_dump_json(include={'answers'}))['answers'],
@@ -806,6 +812,7 @@ class BrowserUseRun:
 			except (TimeoutError, ModelProviderError) as error:
 				if isinstance(error, ModelProviderError) and not isinstance(error.__cause__, APITimeoutError):
 					raise
+				self._emit('prediction_timeout', role='planner')
 				remaining = self._remaining_budget()
 				if remaining is not None and remaining <= wrap_up:
 					raise RunCancelled('timeout') from error
@@ -1084,6 +1091,44 @@ class BrowserUseRun:
 				lines.extend(['', '## 最后一次网页采样', '', page['url'], '', page['text'][:1500]])
 		self._state['partial_result'] = {'markdown': '\n'.join(lines)}
 		self._emit('partial_result')
+
+	def browser_metadata(self) -> dict[str, Any]:
+		async def read() -> dict[str, Any]:
+			browser = self._browser.native
+			assert browser is not None
+			send = browser.cdp_client.send.Browser
+			metadata: dict[str, Any] = {}
+			try:
+				metadata['version'] = await asyncio.wait_for(send.getVersion(), timeout=1)
+			except Exception as error:
+				metadata['version_error'] = type(error).__name__
+			try:
+				metadata['command_line'] = (await asyncio.wait_for(send.getBrowserCommandLine(), timeout=1))['arguments']
+				metadata['command_line_source'] = 'cdp'
+			except Exception as error:
+				metadata['command_line_error'] = type(error).__name__
+				metadata['command_line_source'] = 'unavailable'
+				# Chrome can hide the CDP command line when it was started without --enable-automation.
+				try:
+					from psutil import Process
+
+					if self._chrome is None:
+						process = getattr(browser._local_browser_watchdog, '_subprocess', None)
+					else:
+						processes = await asyncio.wait_for(browser.cdp_client.send.SystemInfo.getProcessInfo(), timeout=0.8)
+						process_id = next((item['id'] for item in processes['processInfo'] if item['type'] == 'browser'), None)
+						process = Process(process_id) if process_id is not None else None
+					if process is not None:
+						command = await asyncio.wait_for(asyncio.to_thread(process.cmdline), timeout=0.5)
+						if command:
+							metadata['command_line'] = command
+							metadata['command_line_source'] = 'local_process'
+							metadata.pop('command_line_error', None)
+				except Exception as process_error:
+					metadata['command_line_error'] = type(process_error).__name__
+			return metadata
+
+		return self._bridge.run(read(), timeout=4)
 
 	def finish_execution(self):
 		"""Flush Jev's last action outcome and role totals while the test page is still observable."""

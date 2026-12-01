@@ -26,6 +26,16 @@ Jev 的操作和目标置信门限默认都是 `0.8`。把对应参数设置为 
 
 `RunSettings.llm_timeout_seconds` 可指定规划器和 Jev 文本、摘要助手的单次等待上限，默认取运行预算，未配置运行预算时取 345 秒。批次记录在 `limits.llm_timeout_seconds`。规划器 HTTP 客户端默认沿用该值，可通过 `PLANNER_TIMEOUT_SECONDS` 单独覆盖。答案助手的等待上限仍为 120 秒。
 
+每个批次的 manifest 记录启动时和批次开始时的源码摘要、Git 状态、Chrome 版本及可读取的实际启动参数。源码摘要不一致时，工作台和报告会提示重启。
+
+要合并多个窗口的模型调用，将包含各批次的目录传给离线工具，并选择新的输出目录。
+
+```powershell
+uv run python -m browser_use.benchmark.timeline <archive-dir> --output-dir <analysis-dir>
+```
+
+`timeline.csv` 按请求列出在途数，`timeline-minute.csv` 按分钟汇总并标出验收 429 的时间。完成时间缺失的请求保留为 `unmatched_start`，在途数按已配对的区间计算。基线 summary 的 LLM 时间占比以执行阶段为分母，独立验收的耗时在 Verify 列单独显示。
+
 ## 复用正在运行的 Chrome
 
 在 Chrome 打开 `chrome://inspect/#remote-debugging` 并开启远程调试。`DevToolsActivePort` 位于 Chrome 用户数据目录，可在 `chrome://version` 查看 `Profile Path` 并取其上一级目录。启动测试台时用 `--chrome-active-port-file` 传入该文件，或配置 `BROWSER_USE_BENCHMARK_CHROME_ACTIVE_PORT_FILE`。

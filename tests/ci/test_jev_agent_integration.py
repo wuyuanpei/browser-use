@@ -15,7 +15,7 @@ from pytest_httpserver import HTTPServer
 
 from browser_use import Agent, BrowserProfile, BrowserSession, ChatDeepSeek, Tools
 from browser_use.agent.jev import JevSettings
-from browser_use.agent.jev.prompts import SYSTEM1_VISION_EXTENSION
+from browser_use.agent.jev.prompts import ANSWER_PROMPT, SYSTEM1_VISION_EXTENSION
 from browser_use.agent.jev.state import read_visible_text
 from browser_use.agent.prompts import SystemPrompt
 from browser_use.agent.views import AgentHistoryList, AgentStepInfo
@@ -125,10 +125,24 @@ def pr5_planner():
 
 
 def assert_pr5_prompt(golden, key, prompt):
+	if '/override' not in key:
+		for addition in (
+			'After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.',
+			'Before finishing, check that every required action was delegated or executed and verify its outcome.',
+			'Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.',
+		):
+			line = f'- {addition}\n'
+			assert prompt.count(line) == 1
+			prompt = prompt.replace(line, '')
 	prompt_bytes = prompt.encode()
 	digest = golden['prompt_sha256'][key]
 	assert prompt_bytes == golden['prompts'][digest].encode()
 	assert hashlib.sha256(prompt_bytes).hexdigest() == digest
+
+
+def test_answer_prompt_preserves_supported_judgments_and_counts_nights():
+	assert 'a consistency judgment or contradiction only when the completion review or a saved page supports it' in ANSWER_PROMPT
+	assert 'subtract the check-in date from the checkout date' in ANSWER_PROMPT
 
 
 @pytest.mark.parametrize('mode', ['isolated', 'collaborative'])

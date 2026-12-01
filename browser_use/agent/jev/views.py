@@ -177,7 +177,9 @@ class DelegateSubgoalParams(JevModel):
 		description='Why this subgoal now. After a handback, first state your verification of the previous stage: what was achieved, the evidence, and what is missing. Use the language of the task.',
 	)
 	inputs: str | None = Field(
-		default=None, description='Values System1 must enter, e.g. "From=Zurich; To=London". Omit if nothing needs typing.'
+		default=None,
+		description='Values System1 must enter, e.g. "From=Zurich; To=London". Omit if nothing needs typing. '
+		'For multiple fields, write visible field labels as "Label=value" pairs.',
 	)
 	text_mode: TextMode = Field(
 		default='auto',
@@ -419,6 +421,7 @@ class Candidate(JevModel):
 	value: str | None = None
 	states: dict[str, bool] = Field(default_factory=dict)
 	placeholder: str | None = None
+	aria_label: str | None = Field(default=None, exclude=True)
 	href: str | None = None
 	context: dict[str, str] = Field(default_factory=dict)
 	editable: bool = False

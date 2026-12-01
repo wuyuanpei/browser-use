@@ -588,6 +588,39 @@ def resolve_text_mode(mode: TextMode, target: Candidate | None) -> Literal['repl
 	return 'append' if target is not None and target.rich_text else 'replace'
 
 
+def _field_label(value: str) -> str:
+	return ''.join(unicodedata.normalize('NFKC', value).casefold().split())
+
+
+def resolve_input_literal(inputs: str | None, target: Candidate, fields: list[Candidate]) -> str | None:
+	if not inputs or not inputs.strip():
+		return None
+	if '=' not in inputs and '＝' not in inputs:
+		if len(fields) == 1 and fields[0].key == target.key and not any(separator in inputs for separator in ('\r', '\n')):
+			return inputs
+		return None
+	labels = {
+		label
+		for value in (
+			target.name,
+			target.placeholder,
+			target.aria_label,
+			*(target.context.get(key) for key in ('section', 'table_row', 'form')),
+		)
+		if value and (label := _field_label(value))
+	}
+	matched = []
+	for item in re.split(r'[;；\r\n]+', inputs):
+		if not item.strip():
+			continue
+		pair = re.split(r'[=＝]', item, maxsplit=1)
+		if len(pair) != 2 or not (key := _field_label(pair[0])):
+			return None
+		if any(key in label or label in key for label in labels):
+			matched.append(pair[1].strip())
+	return matched[0] if len(matched) == 1 else None
+
+
 def to_bu_action(
 	op: Operation, candidate: Candidate | None = None, text: str | None = None, *, append: bool = False
 ) -> dict[str, dict[str, Any]]:

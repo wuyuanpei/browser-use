@@ -1088,10 +1088,16 @@ class JevExecutor:
 		if stop:
 			return stop, None
 		if op == 'TYPE_TEXT' and target:
-			try:
-				text = await self.helpers.text(self.agent.task, run, obs, target, [a for a in self.task_actions if a.executed])
-			except Exception:
-				text = None
+			text = decision.resolve_input_literal(run.params.inputs, target, obs.candidates['TYPE_TEXT'])
+			source = 'inputs_literal' if text is not None else 'text_helper'
+			self.trace.write('text_value_source', self.step, run_id=run.id, target_key=target.key, source=source)
+			if text is None:
+				try:
+					text = await self.helpers.text(
+						self.agent.task, run, obs, target, [a for a in self.task_actions if a.executed]
+					)
+				except Exception:
+					text = None
 			if text is None:
 				return (
 					'text_unavailable',

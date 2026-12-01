@@ -18,7 +18,7 @@ from werkzeug.wrappers import Response
 
 from browser_use.benchmark.baseline import BaselineManager
 from browser_use.benchmark.chrome_attachment import _OwnedClient
-from browser_use.benchmark.engine import BrowserUnavailable, BrowserUseRun, _attached_tools
+from browser_use.benchmark.engine import BrowserUnavailable, BrowserUseRun, RunCancelled, RunEvent, _attached_tools
 from browser_use.benchmark.evaluation import build_context, outcome_statistics
 from browser_use.benchmark.models import (
 	EvaluationModel,
@@ -46,6 +46,21 @@ def test_baseline_score_keeps_late_evidence_without_counting_it_as_a_pass():
 	assert stats['met_within_limit'] == 2
 	assert stats['success_rate'] == 2 / 3
 	assert stats['judged_success_rate'] == 1
+
+
+def test_baseline_scoring_uses_standard_limit_for_long_diagnostic_runs():
+	stats = outcome_statistics(
+		[
+			{
+				'evaluation_status': 'completed',
+				'evaluation': {'final': {'verdict': 'met'}},
+				'within_time_limit': True,
+				'within_scoring_limit': False,
+			}
+		]
+	)
+	assert stats['met'] == 1
+	assert stats['met_within_limit'] == 0
 
 
 def test_attached_isolated_executor_only_accepts_enter():
@@ -80,6 +95,7 @@ def test_workbench_records_the_planner_selected_target_without_system1_confidenc
 		raising=False,
 	)
 	run._should_cancel = None
+	run._deadline = None
 	run._model_call_lock = threading.RLock()
 	run._secrets = ('', '', None)
 	run._emit = lambda *_args, **_kwargs: None
@@ -226,6 +242,7 @@ def test_post_action_observation_failure_does_not_replay_an_action(monkeypatch, 
 	run._observe_failed_since = None
 	run._check_cancelled = lambda: None
 	run._should_cancel = lambda: None
+	run._deadline = None
 	monkeypatch.setattr(run, '_browser', SimpleNamespace(native=object()), raising=False)
 	monkeypatch.setattr(run, '_bridge', SimpleNamespace(run=lambda call, **kwargs: asyncio.run(call)), raising=False)
 	run._stale_streak = []
@@ -262,6 +279,7 @@ def test_workbench_explains_prediction_deadline_before_dispatch(monkeypatch):
 	monkeypatch.setattr(run, '_bridge', SimpleNamespace(run=expire), raising=False)
 	run._state = {'decision_rounds': 0, 'model_calls': []}
 	run._should_cancel = None
+	run._deadline = None
 	with pytest.raises(TimeoutError, match='prediction timed out before dispatch'):
 		run._choose()
 	assert run._state['decision_rounds'] == 0
@@ -510,6 +528,8 @@ def _save_work_fixture(
 	hold_planner_retry=None,
 	omit_first_parse_usage=False,
 	redelegate=False,
+	planner_timeouts=0,
+	system1_delay=0.0,
 ):
 	# Windows may supply a system proxy for localhost. The model server and page both run inside this test.
 	monkeypatch.setenv('NO_PROXY', 'localhost,127.0.0.1,::1')
@@ -537,8 +557,11 @@ def _save_work_fixture(
 		)
 	)
 
+	planner_timeouts_remaining = planner_timeouts
+
 	def completion(request):
 		nonlocal planner_parse_failures, omit_first_parse_usage
+		nonlocal planner_timeouts_remaining
 		body = request.get_json()
 		assert not any(
 			part.get('type') == 'image_url'
@@ -586,6 +609,11 @@ def _save_work_fixture(
 						}
 					]
 				}
+		elif planner_timeouts:
+			if planner_timeouts_remaining:
+				planner_timeouts_remaining -= 1
+				time.sleep(1.5)
+			action = {'action': [{'finish': {'success': True, 'reason': 'Observed Ready'}}]}
 		elif (policy != 'smart' or saved) and any(
 			message['role'] == 'user' and '<system1_handback>' in str(message['content']) for message in body['messages']
 		):
@@ -648,6 +676,8 @@ def _save_work_fixture(
 			assert request.mimetype == 'application/json' and (policy != 'always' or image_error)
 			data, jpeg = request.get_json(), None
 		requests.append((data, jpeg))
+		if system1_delay:
+			time.sleep(system1_delay)
 		if jpeg and image_error:
 			message = 'Image input rejected' if image_error == 415 else 'Authentication failed'
 			return Response(json.dumps({'error': message}), status=image_error, mimetype='application/json')
@@ -684,7 +714,7 @@ def _save_work_fixture(
 		execution_mode='isolated',
 		screenshot_policy=policy,
 		execution=ExecutionModel(**endpoint, timeout=10, max_tokens=500),
-		evaluation=EvaluationModel(**endpoint, reasoning={}),
+		evaluation=EvaluationModel.model_validate({**endpoint, 'reasoning': {}}),
 		jev=ModelEndpoint(model='local-jev', base_url=httpserver_ipv4.url_for('/').rstrip('/'), api_key='dummy-jev-key'),
 		min_operation_probability=0,
 		min_target_probability=0,
@@ -783,6 +813,153 @@ def test_workbench_real_page_repredicts_and_keeps_per_role_evidence(
 		assert events[-1]['event'] == 'usage_summary'
 		assert [e['status'] for e in events if e['event'] == 'action_result'] == ['discarded', 'executed_ok']
 		assert all(secret not in json.dumps(final) for secret in ('dummy-llm-key', 'dummy-jev-key'))
+	finally:
+		run.close()
+
+
+def test_workbench_reobserves_after_two_planner_timeouts(httpserver, tmp_path, monkeypatch):
+	with HTTPServer(host='127.0.0.1', threaded=True) as model_server:
+		settings, _, _ = _save_work_fixture(httpserver, model_server, tmp_path, monkeypatch, 'off', planner_timeouts=2)
+		events: list[RunEvent] = []
+		run = BrowserUseRun(
+			httpserver.url_for('/task'),
+			'Report the visible page state.',
+			settings.model_copy(update={'time_limit_seconds': 120}),
+			on_event=events.append,
+			jev_artifact_dir=tmp_path / 'attempt',
+		)
+		try:
+			assert run._native is not None
+			run._native.settings.llm_timeout = 1
+			state = run.command('tick')
+			assert state['status'] == 'done'
+			assert [event.payload['reason'] for event in events if event.name == 'prediction_retry'] == ['model_timeout'] * 2
+			assert any(event.name == 'action_executed' and event.payload['action']['operation'] == 'finish' for event in events)
+		finally:
+			run.close()
+
+
+def test_workbench_deadline_cancels_system1_prediction(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	settings, _, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off', system1_delay=6)
+	run = BrowserUseRun(
+		httpserver.url_for('/task'),
+		'Press Save and report the outcome.',
+		settings,
+		jev_artifact_dir=tmp_path / 'attempt',
+	)
+	try:
+		assert run.command('tick')['history'][-1]['operation'] == 'delegate_subgoal'
+		# Exclude browser startup and delegation so this deadline falls inside the System1 request.
+		run._deadline = time.monotonic() + 5
+		with pytest.raises(RunCancelled, match='^timeout$'):
+			run.command('predict')
+		assert len(requests) == 1
+	finally:
+		run.close()
+
+
+def test_workbench_deadline_cancels_running_action(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	monkeypatch.setenv('NO_PROXY', 'localhost,127.0.0.1,::1')
+	httpserver.expect_request('/task').respond_with_data(
+		'<link rel="icon" href="data:,"><title>Wait fixture</title><p>Ready</p>', content_type='text/html'
+	)
+
+	def completion(request):
+		tool = request.get_json()['tool_choice']['function']['name']
+		message = {
+			'role': 'assistant',
+			'tool_calls': [
+				{'id': 'step', 'type': 'function', 'function': {'name': tool, 'arguments': '{"action":[{"wait":{"seconds":9}}]}'}}
+			],
+		}
+		return Response(
+			json.dumps({'choices': [{'message': message, 'finish_reason': 'tool_calls'}]}),
+			mimetype='application/json',
+		)
+
+	httpserver_ipv4.expect_request('/chat/completions', method='POST').respond_with_handler(completion)
+	endpoint = dict(model='deepseek-flash', base_url=httpserver_ipv4.url_for('/'), api_key='local-test')
+	settings = RunSettings(
+		profile='debug',
+		execution=ExecutionModel(**endpoint, timeout=10, max_tokens=300),
+		evaluation=EvaluationModel.model_validate({**endpoint, 'reasoning': {}}),
+		headless=True,
+		user_data_dir=str(tmp_path / 'profile'),
+	)
+	events: list[RunEvent] = []
+	run = BrowserUseRun(httpserver.url_for('/task'), 'Wait on the page.', settings, on_event=events.append)
+	try:
+		assert run.command('predict')['decision']['operation'] == 'wait'
+		run._deadline = time.monotonic() + 5
+		with pytest.raises(RunCancelled, match='^timeout$'):
+			run.command('act')
+		assert any(event.name == 'action_started' and event.payload['action']['operation'] == 'wait' for event in events)
+		assert not any(event.name == 'action_executed' for event in events)
+	finally:
+		run.close()
+
+
+@pytest.mark.parametrize(
+	('llm_override', 'http_override', 'expected_llm', 'expected_http'), [(None, None, 120, 120), (7, 9, 7, 9)]
+)
+def test_workbench_applies_optional_llm_timeout_overrides(
+	httpserver, httpserver_ipv4, tmp_path, monkeypatch, llm_override, http_override, expected_llm, expected_http
+):
+	from browser_use.llm.deepseek.chat import ChatDeepSeek
+
+	settings, _, _ = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	settings = RunSettings(
+		profile='debug',
+		execution_mode='isolated',
+		execution=settings.execution.model_copy(update={'timeout': http_override}),
+		evaluation=settings.evaluation,
+		jev=settings.jev,
+		headless=True,
+		user_data_dir=settings.user_data_dir,
+		time_limit_seconds=120,
+		llm_timeout_seconds=llm_override,
+	)
+	run = BrowserUseRun(httpserver.url_for('/task'), 'Read the page.', settings, jev_artifact_dir=tmp_path / 'attempt')
+	try:
+		agent = run._native
+		assert agent is not None and agent._jev is not None
+		assert agent.settings.llm_timeout == expected_llm
+		assert agent._jev.helpers.timeout == expected_llm
+		assert agent._jev.settings.answer_timeout == 120
+		assert isinstance(agent.llm, ChatDeepSeek)
+		assert agent.llm.timeout == expected_http
+	finally:
+		run.close()
+
+
+def test_workbench_delegates_on_the_current_document(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	settings, _, _ = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	httpserver.expect_request('/next').respond_with_data(
+		'<link rel="icon" href="data:,"><title>Next</title><p>New document</p>', content_type='text/html'
+	)
+	events: list[RunEvent] = []
+	run = BrowserUseRun(
+		httpserver.url_for('/task'),
+		'Press Save and report the outcome.',
+		settings,
+		on_event=events.append,
+		jev_artifact_dir=tmp_path / 'attempt',
+	)
+	try:
+		old, new = httpserver.url_for('/task'), httpserver.url_for('/next')
+		assert run.command('predict')['decision']['operation'] == 'delegate_subgoal'
+		native = run._browser.native
+		assert native is not None
+		run._bridge.run(native.navigate_to(new))
+		state = run.command('act')
+		assert state['stale_retries'] == 0
+		assert state['history'][-1]['operation'] == 'delegate_subgoal'
+		assert state['history'][-1]['stale_ignored'] == 'document_changed'
+		assert state['history'][-1]['source_url'] == old
+		assert state['history'][-1]['current_url'] == new
+		assert any(
+			event.name == 'action_executed' and event.payload['action']['operation'] == 'delegate_subgoal' for event in events
+		)
 	finally:
 		run.close()
 

@@ -30,6 +30,7 @@ def test_terminal_publication_writes_even_inside_the_throttle_window():
 
 def _run_with_publication(on_event):
 	run = BrowserUseRun.__new__(BrowserUseRun)
+	run._deadline = None
 	run._secrets = ('wp1-test-credential', '', None)
 	run._on_event = on_event
 	run._started = time.monotonic()

@@ -713,7 +713,6 @@ class DOMTreeSerializer:
 			)
 
 			# Check if scrollable container should be made interactive
-			# For scrollable elements, ONLY make them interactive if they have no interactive descendants
 			should_make_interactive = False
 			if is_scrollable:
 				# Check if this is a dropdown container that needs to be indexed regardless of descendants
@@ -735,8 +734,10 @@ class DOMTreeSerializer:
 				)
 				is_dropdown_container = is_dropdown_by_role or is_dropdown_by_tag or is_dropdown_by_class
 
-				if is_dropdown_container:
-					# Always index dropdown containers - need to be targetable for select_dropdown
+				# The clickability check only accepts document roots that are editable.
+				is_editable_document_root = tag_name in {'html', 'body'} and is_interactive_assign
+				if is_dropdown_container or is_editable_document_root:
+					# Dropdowns and document editors remain targets when they contain interactive children.
 					should_make_interactive = True
 				else:
 					# For other scrollable elements, check if they have interactive children

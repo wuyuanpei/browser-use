@@ -440,6 +440,7 @@ class Candidate(JevModel):
 	form_key: str | None = None  # backend node id of the nearest form ancestor, as str (D31)
 	dialog_key: str | None = None  # backend node id of the nearest dialog ancestor, as str (D31)
 	rect: dict[str, int] | None = None  # clipped CSS viewport coordinates
+	click_path: tuple[int, ...] = Field(default=(), exclude=True)
 
 	def element(self) -> str:
 		if self.key == 'page' and self.kind == 'scroll':
@@ -499,6 +500,7 @@ class Observation(JevModel):
 	visible_text: str  # full visible text, appendix F, at most 50,000 characters
 	links: list[dict[str, str]]  # visible http(s) links: {'text', 'url'}
 	candidates: dict[str, list[Candidate]]  # keyed by CLICK, TYPE_TEXT, SELECT, SCROLL_UP, SCROLL_DOWN
+	offscreen_clicks: list[Candidate] = Field(default_factory=list, exclude=True)
 	tabs: list[dict[str, str]]  # other open tabs: {'key', 'tab_id', 'title', 'url'}
 	can_go_back: bool
 	is_pdf: bool

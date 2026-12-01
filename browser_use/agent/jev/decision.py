@@ -77,6 +77,7 @@ class Decision(JevModel):
 	target_abstained: bool = False
 	unable_probability: float | None = None
 	choice_is_argmax: dict[str, bool] | None = None
+	merged_choice: dict[str, Any] | None = None
 
 
 def completion_blocked(obs: Observation, run: SubgoalRun) -> bool:
@@ -232,6 +233,12 @@ def _operation_target(candidate: Candidate) -> str:
 
 def subgoal_terms(run: SubgoalRun) -> set[str]:
 	return _candidate_terms(f'{run.params.objective} {run.params.completion}')
+
+
+def matching_offscreen_clicks(obs: Observation, run: SubgoalRun) -> list[Candidate]:
+	terms = subgoal_terms(run)
+	matching = [candidate for candidate in obs.offscreen_clicks if _candidate_terms(candidate.name) & terms]
+	return _limit_targets(matching, 8, terms)
 
 
 def select_targets(
@@ -455,6 +462,53 @@ def argmax_flags(reply: System1Reply) -> dict[str, bool] | None:
 	return flags
 
 
+def _same_click_point(first: Candidate, second: Candidate) -> bool:
+	if not first.name or not second.name or not (first.rect and second.rect and first.click_path and second.click_path):
+		return False
+	first_name, second_name = (unicodedata.normalize('NFKC', candidate.name).casefold() for candidate in (first, second))
+	if first_name not in second_name and second_name not in first_name:
+		return False
+	if first.click_path[0] in second.click_path[1:]:
+		outer, inner = first.rect, second.rect
+	elif second.click_path[0] in first.click_path[1:]:
+		outer, inner = second.rect, first.rect
+	else:
+		return False
+	# Clicking the wrapper must hit the nested target. Its mere containment is insufficient.
+	x, y = outer['x'] + outer['w'] / 2, outer['y'] + outer['h'] / 2
+	return inner['x'] <= x < inner['x'] + inner['w'] and inner['y'] <= y < inner['y'] + inner['h']
+
+
+def _merge_click_choice(result: Decision, candidates: list[Candidate], probabilities: Mapping[str, float]) -> None:
+	original = result.target
+	if original is None:
+		return
+	groups: list[list[Candidate]] = []
+	for candidate in candidates:
+		if candidate.key not in probabilities or probabilities[candidate.key] <= 0:
+			continue
+		group = next((group for group in groups if all(_same_click_point(candidate, member) for member in group)), None)
+		if group is None:
+			groups.append([candidate])
+		else:
+			group.append(candidate)
+	if not groups:
+		return
+	winning = max(groups, key=lambda group: math.fsum(probabilities[member.key] for member in group))
+	group_score = math.fsum(probabilities[member.key] for member in winning)
+	if any(member.key == original.key for member in winning) or group_score <= probabilities[original.key]:
+		return
+	target = min(winning, key=lambda member: member.rect['w'] * member.rect['h'] if member.rect else math.inf)
+	result.target = target
+	result.target_probability = group_score
+	result.merged_choice = {
+		'original_key': original.key,
+		'target_key': target.key,
+		'members': [member.key for member in winning],
+		'probability': group_score,
+	}
+
+
 def combine(
 	reply: System1Reply,
 	questions: Mapping[str, dict[str, Any]],
@@ -498,8 +552,15 @@ def combine(
 		result.target_abstained = True
 		return result
 	result.target = next((c for c in obs.candidates.get(op, []) if c.key == target), None)
+	if result.target is None and op == 'CLICK':
+		result.target = next((candidate for candidate in obs.offscreen_clicks if candidate.key == target), None)
 	if result.target is None:
 		raise InvalidAnswer('The chosen target is missing from the observation')
+	if op == 'CLICK' and reply.has_probabilities:
+		criteria = questions[name]['criteria']
+		probabilities = reply.answers[name]['probabilities']
+		eligible = [candidate for candidate in obs.candidates.get('CLICK', []) if candidate.key in criteria]
+		_merge_click_choice(result, eligible, probabilities)
 	if (
 		op == 'TYPE_TEXT'
 		and probability is not None

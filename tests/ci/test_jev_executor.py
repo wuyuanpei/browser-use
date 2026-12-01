@@ -56,6 +56,39 @@ def subgoal(name):
 	)
 
 
+async def test_matching_offscreen_button_is_executable(jev_browser, httpserver, tmp_path):
+	url = serve_page(
+		httpserver,
+		'/offscreen-button',
+		"""
+		<p id="status">Waiting</p><div style="height: 200vh"></div>
+		<button onclick="document.getElementById('status').textContent='Approved'">Approve request</button>
+		<button>Show history</button>
+		""",
+	)
+	fake = FakeJev(httpserver, [{'operation': 'CLICK', 'target': 'Approve request'}, {'operation': 'STEP_DONE'}])
+	agent = Agent(
+		task=f'Open {url} and click Approve request.',
+		llm=create_mock_llm([subgoal('Click Approve request'), planner_action('finish', success=True, reason='Approved')]),
+		browser_session=jev_browser,
+		use_judge=False,
+		jev=JevSettings(
+			jev_api_key='local-test',
+			jev_base_url=httpserver.url_for('/'),
+			trace_path=tmp_path / 'trace.jsonl',
+			min_operation_probability=0,
+			min_target_probability=0,
+			answer_llm=create_mock_llm(['{"text":"Approved."}']),
+		),
+	)
+	history = await agent.run(max_steps=7)
+	assert history.is_successful()
+	targets = fake.requests[0]['questions']['click_target']['criteria'].values()
+	assert any('Approve request' in target['element'] and target['context']['offscreen'] == 'below' for target in targets)
+	assert all('Show history' not in target['element'] for target in targets)
+	assert await browser_eval(jev_browser, "document.getElementById('status').textContent") == 'Approved'
+
+
 def test_handback_preserves_selected_target_and_probability():
 	run = SubgoalRun(
 		id='sg1',

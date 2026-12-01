@@ -1344,6 +1344,8 @@ class JevExecutor:
 			unable_probability=choice.unable_probability,
 			choice_is_argmax=choice.choice_is_argmax,
 		)
+		if choice.merged_choice is not None:
+			request.stats['merged_choice'] = choice.merged_choice
 		stop = self._choice_check(run, obs, choice, request_vision=request.image is not None)
 		text = None
 		if stop is None and check_action:
@@ -1594,8 +1596,13 @@ class JevExecutor:
 		summary: BrowserStateSummary,
 		run: SubgoalRun,
 	) -> None:
-		omitted = list(obs.audit)
-		detailed = list(obs.diagnostic_omissions) if obs.diagnostic_omissions is not None else None
+		offered_keys = {field.key for field in selected.get('CLICK', []) if 'offscreen' in field.context}
+		omitted = [row for row in obs.audit if row.operation != 'CLICK' or row.key not in offered_keys]
+		detailed = (
+			[row for row in obs.diagnostic_omissions if row.operation != 'CLICK' or row.key not in offered_keys]
+			if obs.diagnostic_omissions is not None
+			else None
+		)
 		text = ' '.join(obs.visible_text.split())
 		selector_map = summary.dom_state.selector_map
 
@@ -1752,6 +1759,7 @@ class JevExecutor:
 			goal_terms=decision.subgoal_terms(run),
 		)
 		# Pruning narrows offered choices. Scope and action-risk checks still need the whole observed form.
+		clicks = clicks + decision.matching_offscreen_clicks(obs, run)
 		candidate_obs = obs.model_copy(update={'candidates': {**obs.candidates, 'CLICK': clicks}})
 		offered = decision.offered_operations(
 			candidate_obs,

@@ -14,7 +14,7 @@ from dataclasses import dataclass, fields
 from difflib import SequenceMatcher
 from functools import partial
 from math import isfinite
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
 
 from browser_use.agent.jev import rules, scroll_regions
@@ -574,7 +574,13 @@ def describe_name(node: EnhancedDOMTreeNode) -> tuple[str, str]:
 			return _short(value, 120), source
 	if node.tag_name == 'input' and _role(node) == 'button' and attrs.get('value'):
 		return _short(attrs['value'], 120), 'value'
-	return _short(node.get_all_children_text(max_depth=3), 120), 'text'
+	if text := _short(node.get_all_children_text(max_depth=3), 120):
+		return text, 'text'
+	if _role(node) in {'checkbox', 'radio'}:
+		for row in _option_rows(node):
+			if text := _scope_text(row, exclude=node, skip_controls=True):
+				return text, 'row_text'
+	return '', 'text'
 
 
 def _name(node: EnhancedDOMTreeNode) -> str:
@@ -681,7 +687,7 @@ def _context(node: EnhancedDOMTreeNode) -> tuple[dict[str, str], str | None, str
 	)
 
 
-def _scope_text(scope: EnhancedDOMTreeNode, *, exclude: EnhancedDOMTreeNode) -> str:
+def _scope_text(scope: EnhancedDOMTreeNode, *, exclude: EnhancedDOMTreeNode, skip_controls: bool = False) -> str:
 	parts = []
 	length = 0
 	pending = [scope]
@@ -695,6 +701,15 @@ def _scope_text(scope: EnhancedDOMTreeNode, *, exclude: EnhancedDOMTreeNode) -> 
 			or 'hidden' in node.attributes
 			or node.attributes.get('aria-hidden') == 'true'
 			or node.attributes.get('role') == 'tooltip'
+		):
+			continue
+		if (
+			skip_controls
+			and node is not scope
+			and (
+				node.tag_name in {'button', 'input', 'select', 'textarea', 'a'}
+				or node.attributes.get('role') in {'button', 'checkbox', 'radio'}
+			)
 		):
 			continue
 		if node.tag_name == '#text':
@@ -715,6 +730,58 @@ def _control_ancestors(node: EnhancedDOMTreeNode) -> Iterator[EnhancedDOMTreeNod
 		parent = parent.parent
 
 
+def _option_rows(node: EnhancedDOMTreeNode) -> Iterator[EnhancedDOMTreeNode]:
+	for depth, parent in enumerate(_control_ancestors(node)):
+		if depth == 3:
+			return
+		if parent.tag_name in {'li', 'tr'} or parent.attributes.get('role') in {'option', 'menuitem', 'treeitem'}:
+			yield parent
+
+
+def _form_row_label(node: EnhancedDOMTreeNode) -> str:
+	for row in _control_ancestors(node):
+		classes = row.attributes.get('class', '').split()
+		if not {'el-form-item', 'el-row'}.intersection(classes):
+			continue
+		for child in row.children:
+			if child.tag_name == 'label' or 'el-form-item__label' in child.attributes.get('class', '').split():
+				if text := _scope_text(child, exclude=node, skip_controls=True):
+					return _short(text, 80)
+	if node.parent is not None:
+		for sibling in node.parent.children:
+			if sibling is not node and sibling.tag_name in {'#text', 'label', 'span'} and not sibling.has_js_click_listener:
+				if text := _scope_text(sibling, exclude=node, skip_controls=True):
+					return _short(text, 80)
+	return ''
+
+
+def _describe_unlabeled_icons(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
+	scopes: dict[int, list[Candidate]] = defaultdict(list)
+	for field in clicks:
+		if field.index is None:
+			continue
+		node = nodes[field.index]
+		scope = next(
+			(
+				parent
+				for parent in _control_ancestors(node)
+				if parent.tag_name in {'tr', 'li'}
+				or parent.attributes.get('role') in {'toolbar', 'row', 'listitem'}
+				or any('toolbar' in part.split('-') for part in parent.attributes.get('class', '').split())
+			),
+			None,
+		)
+		if scope is not None:
+			scopes[id(scope)].append(field)
+	for group in scopes.values():
+		for ordinal, field in enumerate(group, 1):
+			if field.name or field.index is None:
+				continue
+			if any(child.tag_name == 'svg' for child in _descendants(nodes[field.index])):
+				field.context['unlabeled'] = 'icon'
+				field.context['item_position'] = f'{ordinal} of {len(group)}'
+
+
 def _item_shape(node: EnhancedDOMTreeNode) -> tuple[str, str | None, tuple[str, ...] | None]:
 	identity = (node.tag_name, node.attributes.get('role'))
 	if node.tag_name in {'article', 'li', 'tr'} or identity[1] in {'article', 'listitem', 'row'}:
@@ -725,11 +792,14 @@ def _item_shape(node: EnhancedDOMTreeNode) -> tuple[str, str | None, tuple[str, 
 def _describe_repeated_controls(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
 	"""Use exclusive item branches to tell equal-label controls apart, without merging their identities."""
 	groups: dict[tuple[str, str], list[tuple[Candidate, EnhancedDOMTreeNode]]] = defaultdict(list)
+	name_counts = Counter(field.name for field in clicks if field.name and field.index is not None)
 	indexed = {id(nodes[field.index]): field for field in clicks if field.index is not None and field.name}
 	for field in clicks:
 		if field.index is not None and field.name:
 			node = nodes[field.index]
 			groups[field.role, field.name].append((field, node))
+			if name_counts[field.name] > 1 and (label := _form_row_label(node)) and label != field.name:
+				field.context['row'] = label
 			for ancestor in _control_ancestors(node):
 				if (container := indexed.get(id(ancestor))) and container.name == field.name:
 					field.context['inside_same_label'] = 'true'
@@ -933,9 +1003,23 @@ def _visibility_omission(node: EnhancedDOMTreeNode, width: int, height: int) -> 
 	rect = node.absolute_position
 	if rect is None or rect.width <= 0 or rect.height <= 0:
 		return 'no_rect'
+	attrs = node.attributes
+	is_text_field = node.tag_name == 'textarea' or (
+		node.tag_name == 'input' and attrs.get('type', 'text').lower() in _TEXT_INPUTS
+	)
+	if is_text_field and attrs.get('aria-hidden') == 'true' and attrs.get('tabindex') == '-1':
+		return 'not_visible'
+	ancestor: EnhancedDOMTreeNode | None = node
+	while ancestor is not None and ancestor.tag_name != '#document':
+		styles = ancestor.snapshot_node.computed_styles if ancestor.snapshot_node else None
+		if styles and (float(styles.get('opacity') or '1') <= 0 or styles.get('content-visibility') == 'hidden'):
+			return 'not_visible'
+		ancestor = ancestor.parent
+	if node.is_visible is False:
+		return 'not_visible'
 	if rect.x >= width or rect.y >= height or rect.x + rect.width <= 0 or rect.y + rect.height <= 0:
 		return 'outside_viewport'
-	return 'not_visible' if node.is_visible is False else None
+	return None
 
 
 def _visible(node: EnhancedDOMTreeNode, width: int, height: int) -> bool:
@@ -945,6 +1029,18 @@ def _visible(node: EnhancedDOMTreeNode, width: int, height: int) -> bool:
 def diagnostic_rect(node: EnhancedDOMTreeNode) -> dict[str, float] | None:
 	r = node.absolute_position
 	return {'x': r.x, 'y': r.y, 'width': r.width, 'height': r.height} if r is not None else None
+
+
+def _offscreen_direction(rect: dict[str, float], width: int, height: int) -> Literal['above', 'below', 'left', 'right'] | None:
+	if rect['y'] + rect['height'] <= 0:
+		return 'above'
+	if rect['y'] >= height:
+		return 'below'
+	if rect['x'] + rect['width'] <= 0:
+		return 'left'
+	if rect['x'] >= width:
+		return 'right'
+	return None
 
 
 def add_candidate_omission(
@@ -964,14 +1060,7 @@ def add_candidate_omission(
 		rect = diagnostic_rect(node) if node is not None else rect
 		direction = None
 		if reason == 'outside_viewport' and rect is not None and viewport is not None:
-			if rect['y'] + rect['height'] <= 0:
-				direction = 'above'
-			elif rect['y'] >= viewport[1]:
-				direction = 'below'
-			elif rect['x'] + rect['width'] <= 0:
-				direction = 'left'
-			elif rect['x'] >= viewport[0]:
-				direction = 'right'
+			direction = _offscreen_direction(rect, *viewport)
 		diagnostics.append(
 			DiagnosticOmission(
 				operation=operation, key=key, label=label[:200], reason=reason, rect=rect, direction=direction, node=node
@@ -1100,6 +1189,7 @@ def _element(index: int, node: EnhancedDOMTreeNode, url: str, settings: JevSetti
 		href=href[:200] if href and rules.http_url(href) else None,
 		context=context,
 		rect=_viewport_rect(node, width, height),
+		click_path=(id(node), *(id(parent) for parent in _control_ancestors(node))),
 		editable=editable,
 		rich_text=editable and tag not in {'input', 'textarea'} and bool(content_editable or states.get('editable')),
 		is_submit=rules.is_ordinary_submit(tag, kind, attrs.get('type'), bool(form_key or 'form' in attrs)),
@@ -1409,9 +1499,17 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 	detailed_audit: list[DiagnosticOmission] | None = [] if settings.poc_mode or settings.record_candidate_diagnostics else None
 	visible_text = await _text_with_iframe_editors(browser_session, summary, rendered, page_url, width, height)
 	visible_labels = ' '.join(visible_text.split())
+	offscreen_clicks: list[Candidate] = []
 	for index, node in summary.dom_state.selector_map.items():
 		operation = 'SELECT' if node.tag_name == 'select' else 'CLICK'
 		if reason := _visibility_omission(node, width, height):
+			if reason == 'outside_viewport' and operation == 'CLICK' and node.tag_name != 'option':
+				field = _element(index, node, page_url, settings, width, height)
+				rect = diagnostic_rect(node)
+				if field.name and not field.states.get('disabled') and rect:
+					if direction := _offscreen_direction(rect, width, height):
+						field.context['offscreen'] = direction
+						offscreen_clicks.append(field)
 			add_candidate_omission(
 				audit,
 				visible_labels,
@@ -1466,6 +1564,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 					node=summary.dom_state.selector_map.get(candidate.index) if candidate.index is not None else None,
 				)
 	_describe_repeated_controls(clicks, summary.dom_state.selector_map)
+	_describe_unlabeled_icons(clicks, summary.dom_state.selector_map)
 	tabs: list[dict[str, str]] = []
 	for tab in summary.tabs:
 		if tab.target_id != browser_session.agent_focus_target_id:
@@ -1496,6 +1595,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 		visible_text=visible_text,
 		links=rendered['links'],
 		candidates=candidates,
+		offscreen_clicks=offscreen_clicks,
 		scroll_regions=regions,
 		scroll_observation=scroll_observation,
 		audit=audit,

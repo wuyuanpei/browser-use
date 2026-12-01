@@ -87,7 +87,7 @@ async def test_decision_guard_on_live_document(httpserver: HTTPServer, tmp_path:
 
 
 @pytest.mark.parametrize('requires_fresh_target', [False, True])
-def test_third_stale_executes_and_records_native_result(
+def test_document_changes_respect_target_freshness_and_ui_fingerprint(
 	httpserver: HTTPServer, httpserver_ipv4: HTTPServer, tmp_path: Path, requires_fresh_target: bool
 ):
 	httpserver.expect_request('/task').respond_with_data(
@@ -126,7 +126,7 @@ def test_third_stale_executes_and_records_native_result(
 	settings = RunSettings(
 		profile='debug',
 		execution=ExecutionModel(**endpoint, timeout=10, max_tokens=300),
-		evaluation=EvaluationModel(**endpoint, reasoning={}),
+		evaluation=EvaluationModel.model_validate({**endpoint, 'reasoning': {}}),
 		headless=True,
 		user_data_dir=str(tmp_path / 'agent'),
 	)
@@ -135,6 +135,7 @@ def test_third_stale_executes_and_records_native_result(
 	try:
 		for step in range(2):
 			run.command('predict')
+			run._state['decision']['requires_fresh_target'] = True
 			run._browser.evaluate(f"history.replaceState(null,'','?version={step}')")
 			state = run.command('act')
 			assert state['stale_retries'] == step + 1
@@ -153,10 +154,12 @@ def test_third_stale_executes_and_records_native_result(
 			assert not any(event.name == 'action_started' for event in events)
 			return
 		assert state['status'] == 'done'
-		assert state['stale_reasons'] == {'document_changed': 3, 'ui_out_of_sync': 1}
-		assert state['forced_after_stale'] == 1
+		assert state['stale_reasons'] == {'document_changed': 2, 'ui_out_of_sync': 1}
+		assert state['stale_retries'] == 2 and not state['forced_after_stale']
 		(action,) = (event.payload['action'] for event in events if event.name == 'action_result')
-		assert action['forced_after_stale'] and action['stale_reasons'] == ['document_changed'] * 3
+		assert action['stale_ignored'] == 'document_changed'
+		assert action['source_url'].endswith('?version=ui')
+		assert action['current_url'].endswith('?version=third')
 		assert action['result'][-1]['is_done'] and action['result'][-1]['success']
 	finally:
 		run.close()

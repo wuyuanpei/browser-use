@@ -23,7 +23,15 @@ from urllib.parse import urlencode
 from .archive import AttemptPublisher, atomic_json
 from .engine import MAX_STEPS, VIEWPORT, BrowserMode, BrowserUnavailable, BrowserUseRun, RunCancelled, RunEvent
 from .evaluation import attempt_status, build_context, evaluate_frozen, freeze_context, outcome_statistics
-from .models import DEBUG_PROFILE, FINAL_REPORT_PROFILE, PROVIDER, RunSettings, redact_secrets, runtime_settings
+from .models import (
+	DEBUG_PROFILE,
+	DEFAULT_RUN_TIMEOUT_SECONDS,
+	FINAL_REPORT_PROFILE,
+	PROVIDER,
+	RunSettings,
+	redact_secrets,
+	runtime_settings,
+)
 from .observation import indexed_elements
 from .tasks import VERSION, CaseProbe, EnvironmentBlocked, task_catalog
 from .token_usage import TOKEN_FIELDS, aggregate_token_usage, token_usage
@@ -319,6 +327,7 @@ class BaselineManager:
 			candidate_pipeline=candidate_pipeline,
 			model_profile=model_profile,
 		)
+		settings = settings.model_copy(update={'time_limit_seconds': self.timeout})
 		config = settings.system1_config()
 		jev_model = settings.jev.model if settings.jev else None
 		profile, text = settings.profile, settings.evaluation
@@ -389,6 +398,7 @@ class BaselineManager:
 					elapsed_ms=0,
 					reason='',
 					execution_status='queued',
+					scoring_seconds=DEFAULT_RUN_TIMEOUT_SECONDS,
 					evaluation_status='not_run',
 					evaluation=None,
 					token_usage=token_usage([]),
@@ -404,6 +414,7 @@ class BaselineManager:
 				created_at=now(),
 				suite_version=VERSION,
 				attempts=attempts,
+				scoring_seconds=DEFAULT_RUN_TIMEOUT_SECONDS,
 				system1=config,
 				execution_mode=settings.execution_mode,
 				planner=settings.execution.public() if settings.jev is not None else None,
@@ -441,6 +452,7 @@ class BaselineManager:
 					'decision_rounds': MAX_STEPS,
 					'decision_calls': MAX_STEPS,
 					'seconds': self.timeout,
+					'llm_timeout_seconds': settings.effective_llm_timeout_seconds,
 				},
 				'execution_mode': settings.execution_mode,
 				'jev_model': jev_model,
@@ -515,6 +527,8 @@ class BaselineManager:
 			'evaluation_reason',
 			'execution_elapsed_ms',
 			'within_time_limit',
+			'scoring_seconds',
+			'within_scoring_limit',
 			'execution_mode',
 			'system1_provider',
 			'jev_model',
@@ -993,6 +1007,8 @@ class BaselineManager:
 					execution_ended_at=execution_ended_at,
 					execution_elapsed_ms=execution_elapsed_ms,
 					within_time_limit=execution_status in {'done', 'blocked'} and ended <= deadline,
+					within_scoring_limit=execution_status in {'done', 'blocked'}
+					and ended <= started + DEFAULT_RUN_TIMEOUT_SECONDS,
 				)
 				state = agent.snapshot() if agent else {'goal': task['goal'], 'history': []}
 				if agent:

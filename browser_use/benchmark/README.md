@@ -20,7 +20,11 @@ Jev 的操作和目标置信门限默认都是 `0.8`。把对应参数设置为 
 .venv\Scripts\python.exe -m browser_use.benchmark --jev-min-operation-probability 0 --jev-min-target-probability 0
 ```
 
-每条基线用例的执行上限和评分口径均为 345 秒。计时从用例启动开始，包含浏览器准备、首次导航和生成答复。Jev Planner 会看到剩余时间，进入最后 60 秒时开始收尾。答复辅助模型耗尽剩余时间时，保留 Planner 已给出的结论和证据缺口。执行结束后的独立终验单独计时。
+每条基线用例的执行上限默认是 345 秒。用 `--run-timeout 900` 可以提高诊断运行的执行预算，批次的 `manifest.json` 将实际预算写入 `limits.seconds`。评分仍使用 345 秒，报表中的 `within_time_limit` 按本次执行预算计算，`within_scoring_limit` 按 `scoring_seconds` 计算。
+
+计时从用例启动开始，包含浏览器准备、首次导航和生成答复。Jev Planner 会看到剩余时间，进入最后 60 秒时开始收尾。答复辅助模型耗尽剩余时间时，保留 Planner 已给出的结论和证据缺口。执行结束后的独立终验单独计时。
+
+`RunSettings.llm_timeout_seconds` 可指定规划器和 Jev 文本、摘要助手的单次等待上限，默认取运行预算，未配置运行预算时取 345 秒。批次记录在 `limits.llm_timeout_seconds`。规划器 HTTP 客户端默认沿用该值，可通过 `PLANNER_TIMEOUT_SECONDS` 单独覆盖。答案助手的等待上限仍为 120 秒。
 
 ## 复用正在运行的 Chrome
 

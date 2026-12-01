@@ -19,6 +19,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from uuid import uuid4
 
+from openai import APITimeoutError
+
+from browser_use.llm.exceptions import ModelProviderError
+
 from .decision_guard import decision_validity, read_document, same_document, stale_disposition, target_guard
 from .models import PROVIDER, RunSettings, redact_secrets
 from .observation import READ_STATE, document_key, fingerprint, indexed_elements
@@ -34,6 +38,7 @@ if TYPE_CHECKING:
 	from .tasks import CaseProbe
 
 MAX_STEPS = 100
+STEP_TIMEOUT_WITHOUT_DEADLINE = 600.0
 DOCUMENT_READY_TIMEOUT = 5.0
 DOCUMENT_READY_POLL = 0.05
 OBSERVATION_RETRIES = 3
@@ -67,6 +72,10 @@ class RunCancelled(RuntimeError):
 	"""Cooperative cancellation at a boundary before browser input."""
 
 	is_cancellation = True
+
+
+class _BridgeTimeout(TimeoutError):
+	"""The execution bridge reached its own time limit."""
 
 
 class BrowserUnavailable(EnvironmentBlocked):
@@ -147,14 +156,19 @@ class _BrowserLoop:
 			if cancel is None:
 				return await asyncio.wait_for(operation, timeout=timeout)
 			task = asyncio.create_task(operation)
+			timer = asyncio.timeout(timeout)
 			try:
-				async with asyncio.timeout(timeout):
+				async with timer:
 					while not task.done():
 						reason = cancel()
 						if reason:
 							raise RunCancelled(str(reason))
 						await asyncio.wait({task}, timeout=0.12)
 					return task.result()
+			except TimeoutError:
+				if timer.expired():
+					raise _BridgeTimeout() from None
+				raise
 			finally:
 				if not task.done():
 					task.cancel()
@@ -374,9 +388,28 @@ class BrowserUseRun:
 				self.close()
 			raise
 
+	def _remaining_budget(self) -> float | None:
+		return None if self._deadline is None else self._deadline - time.monotonic()
+
+	def _cancel_reason(self) -> str | None:
+		if self._should_cancel is not None and (reason := self._should_cancel()):
+			return reason
+		remaining = self._remaining_budget()
+		return 'timeout' if remaining is not None and remaining <= 0 else None
+
+	def _run_budgeted(self, operation: Coroutine[Any, Any, _Result]) -> _Result:
+		remaining = self._remaining_budget()
+		timeout = STEP_TIMEOUT_WITHOUT_DEADLINE if remaining is None else max(0, remaining)
+		try:
+			return self._bridge.run(operation, cancel=self._cancel_reason, timeout=timeout)
+		except TimeoutError as error:
+			reason = self._cancel_reason()
+			if reason is not None or (remaining is not None and isinstance(error, _BridgeTimeout)):
+				raise RunCancelled(reason or 'timeout') from None
+			raise
+
 	def _check_cancelled(self):
-		reason = self._should_cancel() if self._should_cancel else None
-		if reason:
+		if (reason := self._cancel_reason()) is not None:
 			raise RunCancelled(reason)
 		if self._chrome is not None:
 			self._chrome.check_connection()
@@ -524,7 +557,7 @@ class BrowserUseRun:
 			model=execution.model,
 			api_key=execution.api_key,
 			base_url=execution.base_url,
-			timeout=execution.timeout,
+			timeout=execution.timeout or settings.effective_llm_timeout_seconds,
 			max_tokens=execution.max_tokens,
 			thinking=False,
 		)
@@ -595,6 +628,7 @@ class BrowserUseRun:
 			use_vision=False,
 			available_file_paths=upload_fixtures,
 			max_actions_per_step=1,
+			llm_timeout=settings.effective_llm_timeout_seconds,
 			enable_planning=False,
 			file_system_path=str(Path(self._temp.name) / 'agent-files'),
 			**jev_config,
@@ -759,34 +793,45 @@ class BrowserUseRun:
 			elapsed = round((time.monotonic() - self._record_started) * 1000)
 			(self._record_dir / f'{elapsed:06d}.jpg').write_bytes(base64.b64decode(image, validate=True))
 
-	async def _predict(self, *, retry_timeout: bool = True):
+	async def _predict(self):
 		from browser_use.agent.views import AgentStepInfo
 
 		agent = self._native
 		if agent is None:
 			raise RuntimeError('Browser Use agent is unavailable')
-		agent.step_start_time = time.time()
-		browser = self._browser.native
-		assert browser is not None
-		before = await read_document(browser)
-		summary = await agent._prepare_context(AgentStepInfo(agent.state.n_steps - 1, MAX_STEPS))
-		document = await read_document(browser)
-		# BrowserStateSummary has a URL but no document identity. A navigation
-		# during native capture makes that observation ambiguous even at the same URL.
-		stable = same_document(before, document) and same_document(document, {**document, 'url': summary.url})
-		document['url'] = summary.url
-		self._summary = summary
-		agent.state.last_model_output = agent.state.last_result = None
-		# Only a text call from this prediction can be the first half of an image retry.
-		self._prediction_text_call = None
-		try:
-			await agent._get_next_action(summary)
-		except TimeoutError:
-			if not retry_timeout or agent._jev is None:
-				raise
-			# No action has been dispatched. Reobserve before the single prediction retry.
-			self._emit('prediction_retry', reason='model_timeout')
-			return await self._predict(retry_timeout=False)
+		executor = agent._jev
+		wrap_up = max(executor.settings.wrap_up_seconds, executor.settings.answer_reserve_seconds) if executor else 0
+		retried_without_deadline = False
+		while True:
+			agent.step_start_time = time.time()
+			browser = self._browser.native
+			assert browser is not None
+			before = await read_document(browser)
+			summary = await agent._prepare_context(AgentStepInfo(agent.state.n_steps - 1, MAX_STEPS))
+			document = await read_document(browser)
+			# BrowserStateSummary has a URL but no document identity. A navigation
+			# during native capture makes that observation ambiguous even at the same URL.
+			stable = same_document(before, document) and same_document(document, {**document, 'url': summary.url})
+			document['url'] = summary.url
+			self._summary = summary
+			agent.state.last_model_output = agent.state.last_result = None
+			# Only a text call from this prediction can be the first half of an image retry.
+			self._prediction_text_call = None
+			try:
+				await agent._get_next_action(summary)
+				break
+			except (TimeoutError, ModelProviderError) as error:
+				if isinstance(error, ModelProviderError) and not isinstance(error.__cause__, APITimeoutError):
+					raise
+				remaining = self._remaining_budget()
+				if remaining is not None and remaining <= wrap_up:
+					raise RunCancelled('timeout') from error
+				if remaining is None:
+					if executor is None or retried_without_deadline:
+						raise
+					retried_without_deadline = True
+				# No action has been dispatched. Refresh the observation before retrying.
+				self._emit('prediction_retry', reason='model_timeout')
 		model_output = agent.state.last_model_output
 		if model_output is None:
 			raise RuntimeError('Browser Use did not return a decision')
@@ -880,9 +925,7 @@ class BrowserUseRun:
 			raise RunCancelled('timeout')
 		calls_before = len(self._state['model_calls'])
 		try:
-			raw, operation, target, guard, document, stable = self._bridge.run(
-				self._predict(), cancel=self._should_cancel, timeout=150
-			)
+			raw, operation, target, guard, document, stable = self._run_budgeted(self._predict())
 		except TimeoutError as error:
 			if str(error):
 				raise
@@ -946,19 +989,31 @@ class BrowserUseRun:
 			raise ValueError('Predict a Browser Use action first')
 		self._check_cancelled()
 		page = decision['document_guard']
+		current = page
+		can_follow_document = decision['target_guard'] is None and not decision.get('requires_fresh_target')
+		stable_capture = decision['document_stable_during_capture']
 		if expected_fingerprint is not None and expected_fingerprint != decision['fingerprint']:
 			reason = 'ui_out_of_sync'
-		elif not decision['document_stable_during_capture']:
+		elif not stable_capture and not can_follow_document:
 			reason = 'document_changed'
 		else:
 
 			async def check():
 				browser = self._browser.native
 				assert browser is not None
-				return await decision_validity(browser, decision['target_guard'], page, await read_document(browser))
+				visible_document = await read_document(browser)
+				if not stable_capture:
+					return 'document_changed', visible_document
+				reason = await decision_validity(browser, decision['target_guard'], page, visible_document)
+				return reason, visible_document
 
-			reason = self._bridge.run(check(), cancel=self._should_cancel, timeout=20)
-		disposition = stale_disposition(len(self._stale_streak), reason)
+			reason, current = self._bridge.run(check(), cancel=self._cancel_reason, timeout=20)
+		ignore_document_change = reason == 'document_changed' and can_follow_document
+		if ignore_document_change:
+			decision.update(stale_ignored=reason, source_url=page['url'], current_url=current['url'])
+			if (call_id := decision.get('model_call_id')) is not None:
+				self._update_model_call(call_id, decision=decision)
+		disposition = stale_disposition(len(self._stale_streak), None if ignore_document_change else reason)
 		if decision.get('requires_fresh_target') and reason is not None and disposition in {'execute', 'force'}:
 			disposition = 'retry'
 		if disposition != 'execute':
@@ -990,6 +1045,8 @@ class BrowserUseRun:
 			source_document=page.get('document_id'),
 			step=len(self._state['history']) + 1,
 		)
+		if ignore_document_change:
+			action.update(stale_ignored=reason, current_url=current['url'])
 		if disposition == 'force':
 			self._state['forced_after_stale'] += 1
 			action.update(forced_after_stale=True, stale_reasons=list(self._stale_streak))
@@ -999,7 +1056,7 @@ class BrowserUseRun:
 		self._emit('action_started', action=action)
 		self._state.update(decision=None, status='ready')
 		try:
-			results = self._bridge.run(self._act(), cancel=self._should_cancel, timeout=150)
+			results = self._run_budgeted(self._act())
 		except BaseException as error:
 			self._emit('action_result', action=action, error=str(error) or type(error).__name__)
 			raise

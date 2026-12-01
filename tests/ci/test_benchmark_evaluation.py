@@ -47,6 +47,43 @@ def test_evaluate_frozen_retries_invalid_json(httpserver: HTTPServer, first_resp
 	assert frozen['context'] == original_context
 
 
+def test_evaluate_frozen_backs_off_and_retries_rate_limit(httpserver: HTTPServer):
+	endpoint = '/chat/completions'
+	httpserver.expect_ordered_request(endpoint, method='POST').respond_with_json(
+		{'error': {'message': 'Rate limited'}}, status=429, headers={'Retry-After': '0'}
+	)
+	httpserver.expect_ordered_request(endpoint, method='POST').respond_with_json(
+		{'error': {'message': 'Rate limited'}}, status=429
+	)
+	verdict = {'verdict': 'met', 'reason': 'The archived page contains the result.'}
+	httpserver.expect_ordered_request(endpoint, method='POST').respond_with_json(
+		{'choices': [{'message': {'content': json.dumps(verdict)}, 'finish_reason': 'stop'}]}
+	)
+	config = EvaluationModel(
+		model='local-verifier',
+		base_url=httpserver.url_for('/').rstrip('/'),
+		api_key='local-key',
+		reasoning={},
+		retry_backoff_seconds=(0.01, 0.02, 0.03),
+	)
+	calls: list[dict[str, Any]] = []
+
+	@contextmanager
+	def model_call(kind: str, **metadata: Any):
+		trace = {'kind': kind, **metadata}
+		calls.append(trace)
+		yield trace
+
+	result = evaluate_frozen(freeze_context({'goal': 'Read the final sample.'}), config, model_call)
+
+	assert result['attempts'] == 3
+	assert result['evaluation_status'] == 'completed'
+	assert result['verdict'] == 'met'
+	assert calls[0]['transport_attempts'][0]['retry_wait_seconds'] == 0
+	assert 0.02 <= calls[1]['transport_attempts'][0]['retry_wait_seconds'] <= 0.022
+	assert calls[0]['request'] == calls[1]['request'] == calls[2]['request']
+
+
 def test_derive_hints_uses_the_task_start_offset_for_dates():
 	hints = derive_hints({'task_started_at': '2026-11-27T00:30:36.297+08:00'})
 

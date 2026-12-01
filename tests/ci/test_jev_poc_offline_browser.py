@@ -107,6 +107,45 @@ async def test_draft_editor_enter_adds_list_item_with_publish_button_on_page(jev
 		await close_driver(agent)
 
 
+@pytest.mark.parametrize('restore_old_text', [False, True])
+async def test_replace_text_requires_the_entire_editor_value(jev_browser, httpserver, tmp_path, restore_old_text):
+	restore = (
+		"""
+		<script>
+			editor.addEventListener('beforeinput', event => {
+				if (event.inputType !== 'insertText' || !event.data) return;
+				event.preventDefault();
+				editor.textContent = '旧正文' + event.data;
+			});
+		</script>
+	"""
+		if restore_old_text
+		else ''
+	)
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body='<div id="editor" role="textbox" aria-label="正文" contenteditable="true">旧正文</div>' + restore,
+	)
+	run = executor.runs[-1]
+	run.params.text_mode = 'replace'
+	executor.helpers.text = AsyncMock(return_value='写好故事的三个')
+	fake = FakeJev(httpserver, [{'operation': 'TYPE_TEXT', 'target': '正文'}, {'operation': 'STEP_DONE'}])
+	try:
+		assert (await routed(agent)).model_output is not None
+		await routed(agent)
+		assert not fake.errors
+		expected = '旧正文写好故事的三个' if restore_old_text else '写好故事的三个'
+		assert await browser_eval(jev_browser, 'editor.innerText') == expected
+		(record,) = run.executed_actions
+		assert record.verified is not restore_old_text
+		assert record.applied is not restore_old_text
+		assert run.handback and run.handback.reason == ('action_error' if restore_old_text else 'step_done')
+	finally:
+		await close_driver(agent)
+
+
 async def test_click_distinguishes_modal_sticky_bar_and_label_overlay(jev_browser, httpserver):
 	url = serve_page(
 		httpserver,

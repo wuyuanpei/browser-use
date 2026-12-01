@@ -2126,18 +2126,27 @@ class JevExecutor:
 			def normalized_value(value: str) -> str:
 				return ' '.join(re.sub(r'[\u200b-\u200d\ufeff]', '', value).split())
 
-			expected = normalized_value(record.bu_action['input']['text'])
+			input_args = record.bu_action['input']
+			expected = normalized_value(input_args['text'])
 			current = normalized_value(actual) if actual is not None else None
+			replace = input_args['clear']
 			navigated = bool(
 				obs.url and not obs.state_error and rules.document_key(obs.url) != rules.document_key(record.url_before)
 			)
 			if not navigated:
-				record.verified = current is not None and (expected in current if expected else not current)
+				if replace or not expected:
+					record.verified = current == expected
+				else:
+					record.verified = current is not None and expected in current
 				if current is not None and target is not None:
 					record.field_value_changed = current != normalized_value(target.value or '')
 			if record.verified is False:
 				record.status = 'executed_failed'
-				record.error = 'typed text not found in the target'
+				record.error = (
+					'The target did not keep the requested replacement value.'
+					if replace and current is not None
+					else 'typed text not found in the target'
+				)
 				self._typed_field = None
 		changes = record.operation in ('TYPE_TEXT', 'SELECT', 'PRESS_ENTER') or (
 			record.operation == 'CLICK' and target and target.kind == 'element' and not target.editable

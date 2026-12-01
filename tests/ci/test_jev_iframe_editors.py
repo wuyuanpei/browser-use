@@ -187,6 +187,44 @@ def iframe_text(text: str) -> str:
 	return '\n'.join(line.removeprefix('[iframe] ') for line in text.splitlines() if line.startswith('[iframe] '))
 
 
+async def test_scrollable_iframe_editor_with_interactive_descendants(jev_browser: BrowserSession, httpserver: HTTPServer):
+	inner = f"""
+		<style>html {{ overflow: hidden; }} body {{ height: 120px; overflow: auto; }}</style>
+		<body contenteditable="true">
+			<div id="spnEditorContent" style="min-height: 240px">{EDITOR_TEXT}</div>
+			<div id="isForwardContent"><a href="#forwarded">Original forwarded content</a></div>
+		</body>
+	"""
+	url = serve_page(
+		httpserver,
+		'/scrollable-editor',
+		f'<iframe id="editor" title="Message editor" style="{FRAME_STYLE}" srcdoc="{html.escape(inner)}"></iframe>',
+	)
+	await jev_browser.navigate_to(url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	watchdog = jev_browser._dom_watchdog
+	assert watchdog is not None and watchdog.enhanced_dom_tree is not None
+	frame = next(node for node in walk_dom(watchdog.enhanced_dom_tree) if node.attributes.get('id') == 'editor')
+	assert frame.content_document is not None
+	body = next(node for node in walk_dom(frame.content_document) if node.tag_name == 'body')
+	assert body.is_actually_scrollable
+	assert any(ClickableElementDetector.is_interactive(node) for node in walk_dom(body) if node is not body)
+	index = next((index for index, node in summary.dom_state.selector_map.items() if node is body), None)
+	assert index is not None
+	observation = await observe(jev_browser, summary, JevSettings(screenshot_policy='off'), 1)
+	assert any(
+		candidate.index == index and candidate.name == 'Message editor (iframe body)'
+		for candidate in observation.candidates['TYPE_TEXT']
+	)
+	result = await Tools().registry.execute_action(
+		'input', {'index': index, 'text': TOKEN, 'clear': False}, browser_session=jev_browser
+	)
+	assert result.error is None
+	after = await read_editor(jev_browser, 'P2')
+	assert TOKEN in after['text']
+	assert 'Original forwarded content' in after['text']
+
+
 def planner_action(name: str, **params: object) -> str:
 	return json.dumps({'action': [{name: params}]})
 

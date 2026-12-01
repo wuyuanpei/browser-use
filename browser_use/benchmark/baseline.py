@@ -497,6 +497,7 @@ class BaselineManager:
 					{
 						'jev_confidence_check': settings.confidence_check or 'enforce',
 						'jev_poc_mode': settings.poc_mode,
+						'jev_record_target_offered': settings.poc_mode and settings.record_target_offered,
 					}
 					if settings.jev is not None
 					else {}

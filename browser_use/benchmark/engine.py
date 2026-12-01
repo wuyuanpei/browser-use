@@ -678,6 +678,7 @@ class BrowserUseRun:
 				{
 					'mode': settings.execution_mode,
 					'poc_mode': settings.poc_mode,
+					'record_target_offered': settings.record_target_offered,
 					'checks': {'confidence': settings.confidence_check},
 					'screenshot_policy': settings.screenshot_policy,
 					'candidate_pipeline': settings.candidate_pipeline,

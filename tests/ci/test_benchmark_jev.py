@@ -1123,12 +1123,15 @@ def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, 
 		assert evaluate(hint) == 'Planner 在复盘时决定是否向 Jev 提交截图。'
 
 
-def test_workbench_records_noul_without_gating_the_selected_action(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+@pytest.mark.parametrize('enable_noul', [False, True])
+def test_workbench_records_noul_without_gating_the_selected_action(
+	httpserver, httpserver_ipv4, tmp_path, monkeypatch, enable_noul
+):
 	settings, saved, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
 	run = BrowserUseRun(
 		httpserver.url_for('/task'),
 		'Press Save and report the outcome.',
-		settings.model_copy(update={'poc_mode': True}),
+		settings.model_copy(update={'poc_mode': True, **({'record_target_offered': True} if enable_noul else {})}),
 		jev_artifact_dir=tmp_path / 'attempt',
 	)
 	try:
@@ -1140,6 +1143,9 @@ def test_workbench_records_noul_without_gating_the_selected_action(httpserver, h
 		assert metadata['action_path'] == 'mouse_dispatch'
 		assert metadata['hit']['id'] == 'save'
 		body, _ = requests[0]
+		if not enable_noul:
+			assert 'target_offered' not in body['questions']
+			return
 		noul = body['questions']['target_offered']
 		assert noul['type'] == 'noul' and 'criteria' not in noul
 		assert 'Save the record' in noul['instructions']

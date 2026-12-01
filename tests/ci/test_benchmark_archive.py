@@ -121,3 +121,32 @@ def test_compact_live_archive_preserves_observations(tmp_path):
 	recorded = path.read_text(encoding='utf-8')
 	assert recorded.count('\n') == 0
 	assert json.loads(recorded) == sample
+
+
+def test_source_tree_digest_tracks_only_relevant_files(tmp_path):
+	from browser_use.benchmark.provenance import source_tree_sha256
+
+	(tmp_path / 'lib.py').write_text('VALUE = 1', encoding='utf-8')
+	initial = source_tree_sha256(tmp_path)
+	assert source_tree_sha256(tmp_path) == initial
+	(tmp_path / 'notes.txt').write_text('not an input', encoding='utf-8')
+	assert source_tree_sha256(tmp_path) == initial
+	(tmp_path / 'lib.py').write_text('VALUE = 2', encoding='utf-8')
+	assert source_tree_sha256(tmp_path) != initial
+
+
+def test_version_falls_back_after_unreadable_source_metadata(tmp_path, monkeypatch):
+	import runpy
+	import shutil
+	from importlib.metadata import version
+
+	from browser_use import utils
+
+	monkeypatch.delenv('LIBRARY_VERSION', raising=False)
+	module = tmp_path / 'browser_use' / 'utils.py'
+	module.parent.mkdir()
+	shutil.copyfile(utils.__file__, module)
+	(tmp_path / 'pyproject.toml').write_bytes(bytes([255, 255]))
+	version_reader = runpy.run_path(str(module))['get_browser_use_version']
+
+	assert version_reader() == version('browser-use')

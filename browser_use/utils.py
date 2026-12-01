@@ -5,6 +5,7 @@ import platform
 import re
 import signal
 import time
+import tomllib
 from collections.abc import Callable, Coroutine
 from fnmatch import fnmatch
 from functools import cache, wraps
@@ -678,33 +679,27 @@ def merge_dicts(a: dict, b: dict, path: tuple[str, ...] = ()):
 
 @cache
 def get_browser_use_version() -> str:
-	"""Get the browser-use package version using the same logic as Agent._set_browser_use_version_and_source"""
+	"""Prefer the checkout version and fall back to installed package metadata."""
+	from importlib.metadata import version
+
+	package_version = None
 	try:
-		package_root = Path(__file__).parent.parent
-		pyproject_path = package_root / 'pyproject.toml'
+		with (Path(__file__).parent.parent / 'pyproject.toml').open('rb') as stream:
+			project = tomllib.load(stream).get('project')
+			if isinstance(project, dict) and isinstance(candidate := project.get('version'), str):
+				package_version = candidate
+	except (OSError, ValueError) as error:
+		logger.debug(f'Could not read checkout version: {type(error).__name__}: {error}')
 
-		# Try to read version from pyproject.toml
-		if pyproject_path.exists():
-			import re
+	if not package_version:
+		try:
+			package_version = version('browser-use')
+		except Exception as error:
+			logger.debug(f'Could not read installed browser-use version: {type(error).__name__}: {error}')
+			return 'unknown'
 
-			with open(pyproject_path, encoding='utf-8') as f:
-				content = f.read()
-				match = re.search(r'version\s*=\s*["\']([^"\']+)["\']', content)
-				if match:
-					version = f'{match.group(1)}'
-					os.environ['LIBRARY_VERSION'] = version  # used by bubus event_schema so all Event schemas include versioning
-					return version
-
-		# If pyproject.toml doesn't exist, try getting version from pip
-		from importlib.metadata import version as get_version
-
-		version = str(get_version('browser-use'))
-		os.environ['LIBRARY_VERSION'] = version
-		return version
-
-	except Exception as e:
-		logger.debug(f'Error detecting browser-use version: {type(e).__name__}: {e}')
-		return 'unknown'
+	os.environ['LIBRARY_VERSION'] = package_version  # Used by bubus event schemas.
+	return package_version
 
 
 async def check_latest_browser_use_version() -> str | None:

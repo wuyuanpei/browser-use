@@ -357,6 +357,14 @@ def test_baseline_archives_jev_policy_frames_and_report_column(tmp_path, monkeyp
 	manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
 	assert manifest['screenshot_policy'] == 'always' and manifest['jev_model'] == batch['system1']['model']
 	assert manifest['vision_escalation'] is None
+	provenance = manifest['source_provenance']
+	assert provenance['process_started_at']
+	assert len(provenance['process_sources_sha256']) == len(provenance['batch_sources_sha256']) == 64
+	assert provenance['sources_match']
+	assert len(provenance['git_head']) == 40
+	assert isinstance(provenance['git_status'], list)
+	assert len(provenance['git_diff_head_sha256']) == 64
+	assert provenance['bu_version'] != 'unknown'
 	row = batch['attempts'][0]
 	assert row['screenshot_policy'] == 'always' and row['jev_model'] == manifest['jev_model']
 	assert row['vision_disabled'] is None
@@ -484,6 +492,7 @@ def _save_work_fixture(
 	redelegate=False,
 	planner_timeouts=0,
 	system1_delay=0.0,
+	unverified_requirements=None,
 ):
 	# Windows may supply a system proxy for localhost. The model server and page both run inside this test.
 	monkeypatch.setenv('NO_PROXY', 'localhost,127.0.0.1,::1')
@@ -584,6 +593,10 @@ def _save_work_fixture(
 					}
 				]
 			}
+		if unverified_requirements and action:
+			actions = action.get('action')
+			if isinstance(actions, list) and actions and (finish := actions[0].get('finish')):
+				finish['unverified_requirements'] = unverified_requirements
 		response = {
 			'id': 'local',
 			'object': 'chat.completion',
@@ -653,7 +666,14 @@ def _save_work_fixture(
 				probabilities.update({choice: 0.65, other: 0.35})
 			answers[name] = {'choice': choice, 'confidence': probabilities[choice], 'probabilities': probabilities}
 		return Response(
-			json.dumps({'model': 'local-jev', 'answers': answers, 'usage': {'input_tokens': 25, 'output_tokens': 2}}),
+			json.dumps(
+				{
+					'model': 'local-jev',
+					'answers': answers,
+					'usage': {'input_tokens': 25, 'output_tokens': 2},
+					'provider_metadata': {'round_trip': 'fixture', 'echoed_key': 'dummy-jev-key'},
+				}
+			),
 			mimetype='application/json',
 		)
 
@@ -683,11 +703,12 @@ def test_workbench_real_page_repredicts_and_keeps_per_role_evidence(
 	settings, saved, requests = _save_work_fixture(
 		httpserver, httpserver_ipv4, tmp_path, monkeypatch, policy, redelegate=redelegate
 	)
+	seen_events: list[RunEvent] = []
 	run = BrowserUseRun(
 		httpserver.url_for('/task'),
 		'Press Save and report the outcome.',
 		settings,
-		on_event=lambda _: None,
+		on_event=seen_events.append,
 		jev_artifact_dir=tmp_path / 'attempt',
 	)
 	try:
@@ -735,6 +756,11 @@ def test_workbench_real_page_repredicts_and_keeps_per_role_evidence(
 		assert final['screenshot_policy'] == policy and final['screenshot_mode'] == (policy == 'always')
 		assert final['vision_disabled'] is None
 		jev_calls = [call for call in calls.values() if call['kind'] == 'jev']
+		assert jev_calls
+		for call in jev_calls:
+			assert call['raw_response']['provider_metadata'] == {'round_trip': 'fixture', 'echoed_key': '[REDACTED]'}
+			assert call['response']['answers'] == call['raw_response']['answers']
+		assert any(event.name == 'model_end' and 'raw_response' in event.payload['call'] for event in seen_events)
 		assert len(jev_calls) == len(requests) == (4 if redelegate else 3)
 		for call, (body, jpeg) in zip(jev_calls, requests, strict=True):
 			assert call['request'] == body
@@ -1062,6 +1088,16 @@ def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, 
 	assert text is None and later is None
 	assert image == manager.frame(run_id, row['id'], rejected['request_images']['page-screenshot'])
 	folder = manager.folder(run_id)
+	manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+	assert manifest['chrome']['version']['product'].startswith('Chrome/')
+	assert any(arg.startswith('--remote-debugging-port=') for arg in manifest['chrome']['command_line'])
+	assert [row['llm_time_by_role'][role]['calls'] for role in ('planner', 'system1', 'verify')] == [2, 3, 1]
+	assert row['llm_time_by_role']['planner']['latency_ms'] == sum(
+		call['latency_ms'] for call in calls if call.get('role') == 'planner'
+	)
+	assert row['llm_time_by_role']['verify']['calls'] == 1
+	assert 0 <= row['non_llm_ms'] <= row['execution_elapsed_ms']
+	assert row['planner_timeouts'] == row['stale_ignored'] == row['direct_value_inputs'] == row['merged_choices'] == 0
 	with (folder / 'summary.csv').open(encoding='utf-8-sig', newline='') as stream:
 		assert next(csv.DictReader(stream))['vision_disabled'] == '415'
 	assert '| 415 |' in (folder / 'report.zh.md').read_text(encoding='utf-8')
@@ -1074,6 +1110,25 @@ def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, 
 			"const mode=document.querySelector('#execution-mode'); mode.value='isolated'; mode.dispatchEvent(new Event('change')); document.querySelector('#screenshot-smart').click()"
 		)
 		assert evaluate(hint) == 'Planner 在复盘时决定是否向 Jev 提交截图。'
+
+
+def test_batch_records_unverified_requirements(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	missing = ['Confirm the saved receipt.', 'Check the date.']
+	settings, _, _ = _save_work_fixture(
+		httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off', unverified_requirements=missing
+	)
+	manager, batch, _ = _run_save_batch(httpserver, tmp_path, monkeypatch, settings)
+	row = batch['attempts'][0]
+	assert row['execution_status'] == 'blocked'
+	assert row['blocked_reason'] == 'unverified_requirements'
+	assert row['unverified_requirements'] == missing
+	folder = manager.folder(batch['id'])
+	with (folder / 'summary.csv').open(encoding='utf-8-sig', newline='') as stream:
+		row = next(csv.DictReader(stream))
+	assert row['blocked_reason'] == 'unverified_requirements'
+	assert json.loads(row['unverified_requirements']) == missing
+	report = (folder / 'report.zh.md').read_text(encoding='utf-8')
+	assert all(item in report for item in missing)
 
 
 def test_smart_batch_counts_reviews_and_displays_planner_declarations(httpserver, httpserver_ipv4, tmp_path, monkeypatch):

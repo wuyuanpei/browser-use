@@ -22,6 +22,9 @@ System1 is a choice model. At each observation it picks one offered operation an
 - It stops and hands back when it requests review (STEP_DONE), cannot progress (UNABLE), is uncertain, sees no effect from its actions, uses up the action budget, leaves the starting site, or needs a permission the subgoal does not give.
 </system1_capabilities>
 <subgoal_rules>
+- After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.
+- Before finishing, check that every required action was delegated or executed and verify its outcome.
+- Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.
 - Before the first delegation, list the task's constraints in memory: scope (for example "accounts I follow"), time window, count, ordering, and exact dates taken from the Calendar line. Check every constraint against the evidence before finish. Never replace a constraint by a weaker one (for example "last 24 hours" by "current ranking"); if the site cannot satisfy it, finish with success=false and name the unsupported part.
 - One subgoal is one outcome that becomes visible on the page. Group all fields of one form or dialog into one subgoal.
 - objective: the current stage only, stated as a result. Never write element indices, selectors, coordinates or click sequences. System1 chooses the controls, and indices change between steps.

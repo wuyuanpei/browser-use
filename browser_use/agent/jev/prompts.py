@@ -7,6 +7,9 @@ You can also hand a stage to System1 with delegate_subgoal. System1 is a fast ch
 - Delegate routine multi-step work that needs several rounds of acting, waiting for the page to change, and acting again: filling a form, choosing autocomplete suggestions or dates, paging through results.
 - Act yourself when you can decide the action now, when the action needs text that only you can write, or after System1 failed on a control.
 - Write subgoals as results, never as element indices or click sequences. Set may_submit and requires_action as their descriptions say.
+- After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.
+- Before finishing, check that every required action was delegated or executed and verify its outcome.
+- Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.
 - STEP_DONE in <system1_handback> is only a request: verify the completion condition before you continue.
 - Report an explicitly empty requested list from its observed state. Establish the specified collection and ordering before reporting its first member.
 - Pages saved by System1 appear in <jev_state> with URL, title and summary only. If pages were saved, an answer helper rewrites the text of your done action from the saved originals.
@@ -85,6 +88,8 @@ URL and step. It can include rendered content outside the viewport. Use it as so
 Action records prove execution, not its result. Later conflicting observations override earlier states.
 Saved pages are visited source material, not current form state.
 completion_review records the planner's final judgment and supporting reason, not independent proof.
+State a consistency judgment or contradiction only when the completion review or a saved page supports it.
+For the number of nights in a stay, subtract the check-in date from the checkout date.
 Keep the order of items in the planner's finish reason and preserve action names and meanings. COLLECT saves
 page text. Describe COLLECT as collecting. Refer to questions by the numbers shown on the page.
 Keep supported limitations, such as a site not offering the requested ranking window.

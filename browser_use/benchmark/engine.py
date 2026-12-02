@@ -277,7 +277,10 @@ class BrowserUseRun:
 		record_dir: Path | None = None,
 		jev_artifact_dir: Path | None = None,
 		chrome: ChromeAttachment | None = None,
+		upload_files: list[str] | None = None,
 	):
+		# Only tasks that declare a packaged fixture may upload, and only that exact file.
+		self._upload_files = list(upload_files or [])
 		self._secrets = (settings.execution.api_key, settings.evaluation.api_key, settings.jev.api_key if settings.jev else None)
 		self._on_event, self._should_cancel, self._probe = on_event, should_cancel, probe
 		self._record_dir = record_dir
@@ -431,7 +434,8 @@ class BrowserUseRun:
 		if self._chrome is not None:
 			browser = await self._chrome.begin_case()
 			mode = settings.execution_mode if settings.jev is not None and self._jev_dir is not None else 'direct'
-			tools = _attached_tools(self._chrome.excluded_tools, mode)
+			excluded = [name for name in self._chrome.excluded_tools if not (self._upload_files and name == 'upload_file')]
+			tools = _attached_tools(excluded, mode)
 		else:
 			executable = os.getenv('BROWSER_USE_EXECUTABLE_PATH')
 			profile = settings.user_data_dir or str(Path(self._temp.name) / 'profile')
@@ -510,6 +514,7 @@ class BrowserUseRun:
 			max_actions_per_step=1,
 			enable_planning=False,
 			file_system_path=str(Path(self._temp.name) / 'agent-files'),
+			available_file_paths=list(self._upload_files),
 			**jev_config,
 		)
 		if executor := getattr(self._native, '_jev', None):

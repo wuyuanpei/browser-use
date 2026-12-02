@@ -82,3 +82,34 @@ def test_question_texts_match_frozen_ultron_text():
 	assert catalog['109_xiaoyi_5_19']['goal'].endswith('填写后发布。')
 	assert '国家法律法规数据库' in catalog['12_law_advanced_form']['goal']
 	assert json.loads(json.dumps(catalog))  # catalog stays JSON-serialisable for run manifests
+
+
+def test_isolated_planner_can_upload_only_when_files_are_provided(tmp_path):
+	from browser_use import Agent, Tools
+	from browser_use.agent.jev.views import JevSettings
+	from tests.ci.conftest import create_mock_llm
+
+	upload = tmp_path / 'eval.txt'
+	upload.write_text('x', encoding='utf-8')
+
+	def planner_actions(paths):
+		agent = Agent(
+			task='t',
+			llm=create_mock_llm(),
+			tools=Tools(),
+			use_judge=False,
+			jev=JevSettings(
+				jev_api_key='test',
+				jev_base_url='http://127.0.0.1:9/',
+				text_llm=create_mock_llm(),
+				answer_llm=create_mock_llm(),
+				trace_path=tmp_path / 'trace.jsonl',
+			),
+			available_file_paths=paths,
+		)
+		return json.dumps(agent.PlannerAgentOutput.model_json_schema())
+
+	with_file = planner_actions([str(upload)])
+	without = planner_actions(None)
+	assert '"upload_file"' in with_file
+	assert '"upload_file"' not in without and '"delegate_subgoal"' in without

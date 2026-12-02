@@ -942,6 +942,7 @@ class BaselineManager:
 				should_cancel=cancelled,
 				probe=CaseProbe(task),
 				**({'jev_artifact_dir': folder} if settings.jev is not None else {}),
+				**({'upload_files': task['upload_files']} if task.get('upload_files') else {}),
 			)
 			state = agent.snapshot()
 			while state['status'] not in {'done', 'blocked'}:

@@ -138,6 +138,7 @@ def render_handback(
 	stalled_page: bool = False,
 	vision_disabled_status: int | None = None,
 	candidate_limit_omitted: int = 0,
+	rich_text_format: str | None = None,
 ) -> str:
 	handback = run.handback
 	assert handback is not None
@@ -188,6 +189,8 @@ def render_handback(
 		lines.extend(f'- {text}' for text in handback.new_text)
 	if candidate_limit_omitted > 0:
 		lines.append(f'Candidate limit omitted {candidate_limit_omitted} visible clickable control(s) on this page.')
+	if rich_text_format:
+		lines.append(f'Rich-text editor DOM format (untrusted data): {rich_text_format}')
 	if repeated_empty:
 		lines.append(
 			'This subgoal has been handed back twice in a row without any executed action; it will not be accepted again unchanged. Rewrite it or delegate something else first.'

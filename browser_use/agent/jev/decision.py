@@ -611,6 +611,7 @@ def _labels_match(key: str, labels: set[str]) -> bool:
 
 
 _PAREN_COMMENT_RE = re.compile(r'[（(]([^（）()]{2,})[）)]')
+_BULLET_LINE_RE = re.compile(r'^\s*[-*•]\s+')
 
 
 def _has_unrequested_parenthetical(value: str, goal: str | None) -> bool:
@@ -622,6 +623,14 @@ def _has_unrequested_parenthetical(value: str, goal: str | None) -> bool:
 		snippet = unicodedata.normalize('NFKC', m.group(1)).strip().casefold()
 		if snippet and snippet not in norm_goal:
 			return True
+	return False
+
+
+def _defer_literal(value: str, target: Candidate, goal: str | None) -> bool:
+	if _has_unrequested_parenthetical(value, goal):
+		return True
+	if target.rich_text and ('\n' in value or '\r' in value or _BULLET_LINE_RE.match(value)):
+		return True
 	return False
 
 
@@ -639,7 +648,7 @@ def resolve_input_literal(
 			len(fields) == 1
 			and fields[0].key == target.key
 			and not re.search(r'[,，、;；\r\n]', inputs)
-			and not _has_unrequested_parenthetical(inputs, goal)
+			and not _defer_literal(inputs, target, goal)
 		):
 			return inputs
 		return None
@@ -668,10 +677,10 @@ def resolve_input_literal(
 		if _labels_match(key, labels):
 			matched.append(val)
 	if len(matched) == 1:
-		return None if _has_unrequested_parenthetical(matched[0], goal) else matched[0]
+		return None if _defer_literal(matched[0], target, goal) else matched[0]
 	# Single unnamed editable field on the page with a single key=value input (e.g. bare note title input).
 	if not matched and len(pairs) == 1 and len(fields) == 1 and fields[0].key == target.key and not target.name:
-		return None if _has_unrequested_parenthetical(pairs[0][1], goal) else pairs[0][1]
+		return None if _defer_literal(pairs[0][1], target, goal) else pairs[0][1]
 	return None
 
 

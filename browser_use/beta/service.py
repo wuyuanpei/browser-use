@@ -194,9 +194,10 @@ def find_browser_use_terminal_binary() -> str:
 		return packaged_path
 	but_home = Path(os.environ.get('BUT_HOME', '~/.browser-use-terminal')).expanduser()
 	but_install_dir = Path(os.environ.get('BUT_INSTALL_DIR', '~/.local/bin')).expanduser()
+	terminal_name = 'browser-use-terminal.exe' if os.name == 'nt' else 'browser-use-terminal'
 	candidates = [
-		but_home / 'packages' / 'standalone' / 'current' / 'bin' / 'browser-use-terminal',
-		but_install_dir / 'browser-use-terminal',
+		but_home / 'packages' / 'standalone' / 'current' / 'bin' / terminal_name,
+		but_install_dir / terminal_name,
 	]
 	for candidate in candidates:
 		if candidate.exists() and _terminal_supports_sdk_server(candidate):

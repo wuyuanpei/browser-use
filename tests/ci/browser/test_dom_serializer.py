@@ -25,7 +25,8 @@ def http_server():
 	"""Create and provide a test HTTP server for DOM serializer tests."""
 	from pathlib import Path
 
-	server = HTTPServer()
+	# Chromium can leave a speculative loopback connection idle while opening the real request.
+	server = HTTPServer(host='127.0.0.1', threaded=True)
 	server.start()
 
 	# Load HTML templates from files

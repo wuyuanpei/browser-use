@@ -399,7 +399,6 @@ class BrowserUseRun:
 			self._jev_dir = jev_artifact_dir or Path.cwd() / 'artifacts' / 'jev-runs' / uuid4().hex
 			self._jev_dir.mkdir(parents=True, exist_ok=True)
 		self._model_role: ContextVar[str | None] = ContextVar('benchmark_jev_model_role', default=None)
-		self._prediction_text_call: dict[str, Any] | None = None
 		self._model_call_lock = threading.RLock()
 		self._planner_parse_feedback: tuple[int, dict[str, Any]] | None = None
 		self._model_token_usage = dict.fromkeys((*TOKEN_FIELDS, 'missing_usage_calls'), 0)
@@ -412,7 +411,6 @@ class BrowserUseRun:
 			execution_mode=settings.execution_mode,
 			screenshot_mode=settings.screenshot_policy == 'always',
 			screenshot_policy=settings.screenshot_policy,
-			vision_escalation=settings.vision_escalation,
 			candidate_pipeline=settings.effective_candidate_pipeline,
 			min_read_operation_probability=settings.min_read_operation_probability if settings.jev is not None else None,
 			model_profile=settings.profile,
@@ -524,9 +522,6 @@ class BrowserUseRun:
 				),
 				**({'final_browser_observation': final_observation.model_dump()} if final_observation is not None else {}),
 				'vision_disabled': disabled['status'] if disabled else None,
-				'escalations': system1_usage.get('escalations', 0),
-				'escalations_executed': system1_usage.get('escalations_executed', 0),
-				'escalations_by_reason': system1_usage.get('escalations_by_reason', {}),
 				'planner_screenshot_requests': sum(run.screenshot_declared is True for run in runs),
 				'review_delegations': len(reviews),
 				'screenshot_decisions_missing': (
@@ -687,8 +682,6 @@ class BrowserUseRun:
 					'record_candidate_diagnostics': settings.record_candidate_diagnostics,
 					'checks': {'confidence': settings.confidence_check},
 					'screenshot_policy': settings.screenshot_policy,
-					'vision_escalation': settings.vision_escalation is not False,
-					'vision_escalation_in_record': settings.vision_escalation_in_record,
 					'candidate_pipeline': settings.candidate_pipeline,
 					'min_read_operation_probability': settings.min_read_operation_probability,
 					'jev_base_url': settings.jev.base_url,
@@ -757,11 +750,6 @@ class BrowserUseRun:
 				path.write_bytes(base64.b64decode(images['page-screenshot'], validate=True))
 				image_files['page-screenshot'] = name
 			trigger = executor.current_vision_trigger if images else None
-			escalated_from = None
-			if trigger and trigger.startswith('escalation:') and self._prediction_text_call is not None:
-				first = self._prediction_text_call
-				self._update_model_call(first['id'], outcome='escalated', escalation_from=trigger.removeprefix('escalation:'))
-				escalated_from = first['id']
 			with self.model_call(
 				'jev',
 				role='system1',
@@ -772,10 +760,7 @@ class BrowserUseRun:
 				request_format='multipart/form-data' if images else 'application/json',
 				vision=bool(images),
 				vision_trigger=trigger,
-				**({'escalated_from_call_id': escalated_from} if escalated_from is not None else {}),
 			) as record:
-				if not images:
-					self._prediction_text_call = record
 				try:
 					reply = await ask(state, questions, images=images)
 				except BaseException as error:
@@ -904,7 +889,6 @@ class BrowserUseRun:
 			self._summary = summary
 			agent.state.last_model_output = agent.state.last_result = None
 			# Only a text call from this prediction can be the first half of an image retry.
-			self._prediction_text_call = None
 			try:
 				await agent._get_next_action(summary)
 				break

@@ -7,12 +7,18 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
-from browser_use.agent.jev.views import CandidatePipeline, EffectiveCandidatePipeline, resolve_candidate_pipeline
+from browser_use.agent.jev.views import (
+	CandidatePipeline,
+	EffectiveCandidatePipeline,
+	ignore_legacy_vision_escalation,
+	resolve_candidate_pipeline,
+)
 
 PROVIDER = 'browser_use'
 DEFAULT_RUN_TIMEOUT_SECONDS = 345
+_LEGACY_SETTING_UNSET = object()
 ExecutionMode = Literal['direct', 'isolated', 'collaborative']
 DEBUG_PROFILE = 'debug'
 FINAL_REPORT_PROFILE = 'final_report'
@@ -69,7 +75,6 @@ class RunSettings(BaseModel):
 	execution_mode: ExecutionMode = 'direct'
 	screenshot_policy: Literal['off', 'always', 'smart'] = 'off'
 	candidate_pipeline: CandidatePipeline | None = None
-	vision_escalation: bool | None = Field(default=None, validate_default=True)
 	min_read_operation_probability: float = Field(default=0.6, ge=0, le=1)
 	jev: ModelEndpoint | None = None
 	min_operation_probability: float | None = Field(default=None, ge=0, le=1)
@@ -78,7 +83,6 @@ class RunSettings(BaseModel):
 	poc_mode: bool = False
 	record_target_offered: bool = False
 	record_candidate_diagnostics: bool = False
-	vision_escalation_in_record: bool = False
 	execution: ExecutionModel
 	evaluation: EvaluationModel
 	headless: bool
@@ -94,12 +98,10 @@ class RunSettings(BaseModel):
 	def jev_probability_options(self) -> dict[str, float]:
 		return self.model_dump(include=set(JEV_PROBABILITY_ENV), exclude_none=True)
 
-	@field_validator('vision_escalation', mode='before')
+	@model_validator(mode='before')
 	@classmethod
-	def _smart_escalation(cls, value: Any, info: ValidationInfo) -> Any:
-		if info.data.get('screenshot_policy') != 'smart':
-			return None
-		return True if value is None else value
+	def _ignore_legacy_settings(cls, data: Any) -> Any:
+		return ignore_legacy_vision_escalation(data)
 
 	@computed_field
 	@property
@@ -207,10 +209,12 @@ def runtime_settings(
 	screenshot_mode=False,
 	*,
 	screenshot_policy=None,
-	vision_escalation=None,
+	vision_escalation=_LEGACY_SETTING_UNSET,
 	candidate_pipeline=None,
 	model_profile=None,
 ) -> RunSettings:
+	if vision_escalation is not _LEGACY_SETTING_UNSET:
+		ignore_legacy_vision_escalation({'vision_escalation': vision_escalation})
 	mode = 'direct' if mode is None else mode
 	if mode not in ('direct', 'isolated', 'collaborative'):
 		raise ValueError('execution_mode must be direct, isolated, or collaborative')
@@ -262,17 +266,12 @@ def runtime_settings(
 		execution_mode=mode,
 		screenshot_policy=policy,
 		candidate_pipeline=candidate_pipeline,
-		vision_escalation=vision_escalation,
 		confidence_check=(os.getenv('BROWSER_USE_BENCHMARK_JEV_CONFIDENCE_CHECK', '').strip().lower() or None) if jev else None,
 		poc_mode=jev is not None and os.getenv('BROWSER_USE_BENCHMARK_JEV_POC_MODE', '').strip().lower() in {'1', 'true'},
 		record_target_offered=jev is not None
 		and os.getenv('BROWSER_USE_BENCHMARK_JEV_RECORD_TARGET_OFFERED', '').strip().lower() in {'1', 'true'},
 		record_candidate_diagnostics=jev is not None
 		and os.getenv('BROWSER_USE_BENCHMARK_JEV_RECORD_CANDIDATES', '').strip().lower() in {'1', 'true'},
-		vision_escalation_in_record=(
-			jev is not None
-			and os.getenv('BROWSER_USE_BENCHMARK_JEV_VISION_ESCALATION_IN_RECORD', '').strip().lower() in {'1', 'true'}
-		),
 		jev=jev,
 		execution=ExecutionModel(
 			model=endpoint.model, base_url=endpoint.base_url, api_key=endpoint.api_key, timeout=timeout, max_tokens=max_tokens

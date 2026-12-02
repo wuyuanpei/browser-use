@@ -596,7 +596,7 @@ def resolve_input_literal(inputs: str | None, target: Candidate, fields: list[Ca
 	if not inputs or not inputs.strip():
 		return None
 	if '=' not in inputs and '＝' not in inputs:
-		if len(fields) == 1 and fields[0].key == target.key and not any(separator in inputs for separator in ('\r', '\n')):
+		if len(fields) == 1 and fields[0].key == target.key and not re.search(r'[,，、;；\r\n]', inputs):
 			return inputs
 		return None
 	labels = {

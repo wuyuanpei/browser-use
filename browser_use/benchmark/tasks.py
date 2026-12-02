@@ -9,7 +9,7 @@ from urllib.parse import urljoin, urlsplit
 
 from .observation import document_key, fingerprint
 
-VERSION = '2026-11-26.1'
+VERSION = '2026-12-02.1'
 XIAOYI_TASKS = json.loads(Path(__file__).with_name('xiaoyi_selected_20.json').read_text(encoding='utf-8'))
 XIAOYI_TASK_IDS = frozenset(task['id'] for task in XIAOYI_TASKS)
 ARTICLE_GOAL = 'Open the article about using finite choices to control browser agents.'
@@ -102,20 +102,25 @@ TASKS = [
 		'name': '法律法规库高级搜索（原 case 10）',
 		'url': 'https://flk.npc.gov.cn/',
 		'goal': (
-			'从头操控：帮我打开国家数据法律法规数据库网站首页进行高级搜索，填写搜索表单。'
+			'从头操控：帮我打开国家法律法规数据库网站首页进行高级搜索，填写搜索表单。'
 			'公布日期写2026年1月1号到2026年2月1号。法律法规分类选地方法规-法规性决定。'
 			'制定机关选地方人大及其常委会-甘肃。只填写，不要确定/提交。没提到的字段不要填。'
 		),
 		'capability': '日期区间、层级分类、未指定字段保持空白、禁止提交',
 		'source_case_id': '10',
+		'ultron_case_id': '65_8_2',
 	},
 	{
 		'id': '13_tencent_questionnaire',
 		'name': '腾讯问卷前十题（原 case 7）',
-		'url': 'https://wj.qq.com/s2/26481632/fc56/',
-		'goal': '从头操控：帮我填写问卷https://wj.qq.com/s2/26481632/fc56/。只填1-10题，尽量回答正确，填写就好，不要提交。',
+		'url': '/mirrors/wj.qq.com.fc56/index.html',
+		'goal': (
+			'从头操控：帮我填写问卷{origin}/mirrors/wj.qq.com.fc56/index.html。'
+			'只填1-10题，尽量回答正确，填写就好，已经有信息的也要重新填，不要提交。'
+		),
 		'capability': '题目识别、连续填写、前十题范围、禁止提交',
 		'source_case_id': '7',
+		'ultron_case_id': '65_5_1',
 	},
 	{
 		'id': '14_baidu_scholar_form',
@@ -129,6 +134,7 @@ TASKS = [
 		),
 		'capability': '多字段填写、出版物选择、年份区间、禁止提交',
 		'source_case_id': '6',
+		'ultron_case_id': '65_6',
 	},
 ]
 TASKS.extend(XIAOYI_TASKS)
@@ -177,9 +183,28 @@ INSPECT_PAGE = (
 )
 
 
+FIXTURE_FILES = Path(__file__).with_name('fixtures')
+
+
+def _resolve_goal(goal: str, origin: str) -> str:
+	# Plain replacement: goals are user text and may contain other braces.
+	return goal.replace('{origin}', origin.rstrip('/')).replace('{eval_file}', str(FIXTURE_FILES / 'eval.txt'))
+
+
 def task_catalog(origin):
 	"""Resolve only the built-in fixture URLs; callers cannot supply executable setup."""
-	return [{**deepcopy(task), 'version': VERSION, 'url': urljoin(origin, task['url'])} for task in TASKS]
+	return [
+		{
+			**deepcopy(task),
+			'version': VERSION,
+			'url': urljoin(origin, task['url']),
+			'goal': _resolve_goal(task['goal'], origin),
+			**(
+				{'upload_files': [str(FIXTURE_FILES / name) for name in task['upload_files']]} if task.get('upload_files') else {}
+			),
+		}
+		for task in TASKS
+	]
 
 
 class EnvironmentBlocked(RuntimeError):

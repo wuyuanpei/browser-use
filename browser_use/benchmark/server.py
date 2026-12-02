@@ -249,6 +249,23 @@ class Handler(BaseHTTPRequestHandler):
 		self.end_headers()
 		self.wfile.write(content)
 
+	_MIRROR_TYPES = {
+		'.html': 'text/html; charset=utf-8',
+		'.css': 'text/css; charset=utf-8',
+		'.js': 'text/javascript; charset=utf-8',
+		'.png': 'image/png',
+		'.jpg': 'image/jpeg',
+	}
+
+	def send_mirror(self, path):
+		"""Serve the static questionnaire copies used by Ultron's daily test; nothing outside static/mirrors."""
+		root = (ROOT / 'static' / 'mirrors').resolve()
+		target = (root / path.removeprefix('/mirrors/')).resolve()
+		mime = self._MIRROR_TYPES.get(target.suffix.lower())
+		if not target.is_relative_to(root) or not target.is_file() or mime is None:
+			return self.send(404, 'Not found', 'text/plain')
+		self.send(200, target.read_bytes(), mime)
+
 	def do_GET(self):
 		if self.headers.get('Host') != f'127.0.0.1:{PORT}':
 			return self.send(403, 'Forbidden', 'text/plain')
@@ -298,6 +315,8 @@ class Handler(BaseHTTPRequestHandler):
 			video = ROOT / 'docs' / 'demo.mp4'
 			if video.exists():
 				return self.send(200, video.read_bytes(), 'video/mp4')
+		if path.startswith('/mirrors/'):
+			return self.send_mirror(path)
 		files = {
 			'/': ('index.html', 'text/html'),
 			'/app.js': ('app.js', 'text/javascript'),

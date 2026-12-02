@@ -31,6 +31,7 @@ from browser_use.benchmark.models import (
 from browser_use.benchmark.tasks import CaseProbe
 from browser_use.benchmark.token_usage import aggregate_token_usage, token_usage
 from tests.ci.jev_support import capture_logger
+from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
 
 
 def test_baseline_score_keeps_late_evidence_without_counting_it_as_a_pass():

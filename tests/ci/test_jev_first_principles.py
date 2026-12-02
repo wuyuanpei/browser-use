@@ -629,3 +629,65 @@ async def test_cascader_same_named_parent_and_leaf_checkboxes_disambiguated(jev_
 	}
 	assert by_id['parent-cb'].context.get('cascader_role') == 'parent (has submenu)'
 	assert by_id['leaf-cb'].context.get('cascader_role') == 'leaf'
+
+
+# ---------------------------------------------------------------------------
+# Iteration 4: General literal commentary guard, unique rich-text direct match, live format refresh
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_input_literal_defers_parenthetical_commentary_not_in_goal():
+	body = Candidate(key='1', kind='element', role='textbox', name='输入正文', editable=True, rich_text=True)
+	goal = '正文是“奥创：这是一封会议邮件”加上今天的日期，字体设置小三号。'
+	assert (
+		decision.resolve_input_literal(
+			'正文=奥创：这是一封会议邮件2026-12-02（字号设置为小三号/15pt）',
+			body,
+			[body],
+			goal=goal,
+		)
+		is None
+	)
+	assert (
+		decision.resolve_input_literal(
+			'奥创：这是一封会议邮件2026-12-02（仅此字符串，不要加括号）',
+			body,
+			[body],
+			goal=goal,
+		)
+		is None
+	)
+
+
+def test_resolve_input_literal_keeps_goal_parentheses_and_matches_unique_rich_text_body():
+	title = Candidate(key='1', kind='element', role='textbox', name='请输入标题', editable=True, rich_text=False)
+	body = Candidate(key='2', kind='element', role='textbox', name='', editable=True, rich_text=True)
+	goal = '标题写方案A（测试版），正文写你好世界。'
+	assert decision.resolve_input_literal('标题=方案A（测试版）；正文=你好世界', title, [title, body], goal=goal) == '方案A（测试版）'
+	assert decision.resolve_input_literal('标题=方案A（测试版）；正文=你好世界', body, [title, body], goal=goal) == '你好世界'
+
+
+async def test_rich_text_handback_refreshes_format_after_toolbar_or_undo_click(jev_browser, httpserver, tmp_path):
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body="""
+		<button type="button" id="make-list" onclick="ed.innerHTML='<strong><em>关键点</em></strong><ul><li>第一项</li></ul>'">转列表</button>
+		<div id="ed" role="textbox" aria-label="正文" contenteditable="true"></div>
+		""",
+	)
+	executor.helpers.text = AsyncMock(return_value='普通文字')
+	FakeJev(
+		httpserver,
+		[{'operation': 'TYPE_TEXT', 'target': '正文'}, {'operation': 'CLICK', 'target': '转列表'}, {'operation': 'STEP_DONE'}],
+	)
+	try:
+		await routed(agent)
+		await routed(agent)
+		await routed(agent)
+		hb = executor._handback_message or ''
+		assert 'bold+italic="关键点"' in hb
+		assert 'unordered_list(1)=["第一项"]' in hb
+	finally:
+		await close_driver(agent)

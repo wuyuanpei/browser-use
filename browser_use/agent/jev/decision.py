@@ -610,11 +610,37 @@ def _labels_match(key: str, labels: set[str]) -> bool:
 	return False
 
 
-def resolve_input_literal(inputs: str | None, target: Candidate, fields: list[Candidate]) -> str | None:
+_PAREN_COMMENT_RE = re.compile(r'[（(]([^（）()]{2,})[）)]')
+
+
+def _has_unrequested_parenthetical(value: str, goal: str | None) -> bool:
+	"""Return True if value includes parenthetical commentary not present in the original user goal."""
+	if not goal:
+		return False
+	norm_goal = unicodedata.normalize('NFKC', goal).casefold()
+	for m in _PAREN_COMMENT_RE.finditer(value):
+		snippet = unicodedata.normalize('NFKC', m.group(1)).strip().casefold()
+		if snippet and snippet not in norm_goal:
+			return True
+	return False
+
+
+def resolve_input_literal(
+	inputs: str | None,
+	target: Candidate,
+	fields: list[Candidate],
+	*,
+	goal: str | None = None,
+) -> str | None:
 	if not inputs or not inputs.strip():
 		return None
 	if '=' not in inputs and '＝' not in inputs:
-		if len(fields) == 1 and fields[0].key == target.key and not re.search(r'[,，、;；\r\n]', inputs):
+		if (
+			len(fields) == 1
+			and fields[0].key == target.key
+			and not re.search(r'[,，、;；\r\n]', inputs)
+			and not _has_unrequested_parenthetical(inputs, goal)
+		):
 			return inputs
 		return None
 	labels = {
@@ -627,6 +653,8 @@ def resolve_input_literal(inputs: str | None, target: Candidate, fields: list[Ca
 		)
 		if value and (label := _field_label(value))
 	}
+	if target.rich_text and sum(1 for f in fields if f.rich_text) == 1:
+		labels.add('body')
 	pairs: list[tuple[str, str]] = []
 	matched: list[str] = []
 	for item in re.split(r'[;；\r\n]+', inputs):
@@ -640,10 +668,10 @@ def resolve_input_literal(inputs: str | None, target: Candidate, fields: list[Ca
 		if _labels_match(key, labels):
 			matched.append(val)
 	if len(matched) == 1:
-		return matched[0]
+		return None if _has_unrequested_parenthetical(matched[0], goal) else matched[0]
 	# Single unnamed editable field on the page with a single key=value input (e.g. bare note title input).
 	if not matched and len(pairs) == 1 and len(fields) == 1 and fields[0].key == target.key and not target.name:
-		return pairs[0][1]
+		return None if _has_unrequested_parenthetical(pairs[0][1], goal) else pairs[0][1]
 	return None
 
 

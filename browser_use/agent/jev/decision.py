@@ -626,11 +626,31 @@ def _has_unrequested_parenthetical(value: str, goal: str | None) -> bool:
 	return False
 
 
+def _candidate_field_labels(candidate: Candidate, fields: list[Candidate]) -> set[str]:
+	labels = {
+		label
+		for value in (
+			candidate.name,
+			candidate.placeholder,
+			candidate.aria_label,
+			*(candidate.context.get(key) for key in ('section', 'table_row', 'form', 'field_hint')),
+		)
+		if value and (label := _field_label(value))
+	}
+	if candidate.rich_text and sum(1 for f in fields if f.rich_text) == 1:
+		labels.add('body')
+	return labels
+
+
 def _defer_literal(value: str, target: Candidate, goal: str | None) -> bool:
 	if _has_unrequested_parenthetical(value, goal):
 		return True
 	if target.rich_text and ('\n' in value or '\r' in value or _BULLET_LINE_RE.match(value)):
 		return True
+	if target.rich_text and target.value:
+		norm_val = _field_label(value)
+		if norm_val and norm_val in _field_label(target.value):
+			return True
 	return False
 
 
@@ -652,18 +672,7 @@ def resolve_input_literal(
 		):
 			return inputs
 		return None
-	labels = {
-		label
-		for value in (
-			target.name,
-			target.placeholder,
-			target.aria_label,
-			*(target.context.get(key) for key in ('section', 'table_row', 'form', 'field_hint')),
-		)
-		if value and (label := _field_label(value))
-	}
-	if target.rich_text and sum(1 for f in fields if f.rich_text) == 1:
-		labels.add('body')
+	labels = _candidate_field_labels(target, fields)
 	pairs: list[tuple[str, str]] = []
 	matched: list[str] = []
 	for item in re.split(r'[;；\r\n]+', inputs):
@@ -677,6 +686,11 @@ def resolve_input_literal(
 		if _labels_match(key, labels):
 			matched.append(val)
 	if len(matched) == 1:
+		if target.rich_text and len(pairs) > 1:
+			other_label_sets = [_candidate_field_labels(f, fields) for f in fields if f.key != target.key]
+			for key, _ in pairs:
+				if not _labels_match(key, labels) and not any(_labels_match(key, other) for other in other_label_sets):
+					return None
 		return None if _defer_literal(matched[0], target, goal) else matched[0]
 	# Single unnamed editable field on the page with a single key=value input (e.g. bare note title input).
 	if not matched and len(pairs) == 1 and len(fields) == 1 and fields[0].key == target.key and not target.name:

@@ -326,6 +326,7 @@ class JevExecutor:
 		self._last_candidate_audit: list[CandidateOmission] = []
 		self._last_candidate_limit_omitted: int = 0
 		self._last_rich_text_format: str | None = None
+		self._last_rich_text_field: _TypedField | None = None
 		self._diagnostic_omissions: list[DiagnosticOmission] = []
 		self._candidate_probe: asyncio.Task[None] | None = None
 		self.pending_record: ActionRecord | None = None
@@ -646,6 +647,7 @@ class JevExecutor:
 		self.runs.append(run)
 		self._last_candidate_limit_omitted = 0
 		self._last_rich_text_format = None
+		self._last_rich_text_field = None
 		previous_reason = previous.handback.reason if previous and previous.handback else None
 		if policy == 'smart':
 			if run.review_delegation and declared is None:
@@ -1111,7 +1113,9 @@ class JevExecutor:
 		if stop:
 			return stop, None
 		if op == 'TYPE_TEXT' and target:
-			text = decision.resolve_input_literal(run.params.inputs, target, obs.candidates['TYPE_TEXT'])
+			text = decision.resolve_input_literal(
+				run.params.inputs, target, obs.candidates['TYPE_TEXT'], goal=self.agent.task
+			)
 			source = 'inputs_literal' if text is not None else 'text_helper'
 			self.trace.write('text_value_source', self.step, run_id=run.id, target_key=target.key, source=source)
 			if text is None:
@@ -2343,6 +2347,7 @@ class JevExecutor:
 				if same_doc:
 					actual = await state.typed_target_value(self.agent.browser_session, field.node)
 					if target is not None and target.rich_text:
+						self._last_rich_text_field = field
 						self._last_rich_text_format = await state.read_rich_text_format(self.agent.browser_session, field.node)
 
 			def normalized_value(value: str) -> str:
@@ -2370,6 +2375,23 @@ class JevExecutor:
 					else 'typed text not found in the target'
 				)
 				self._typed_field = None
+		if (
+			self._last_rich_text_field is not None
+			and record.operation in ('CLICK', 'PRESS_ENTER')
+			and record.status == 'executed_ok'
+		):
+			rt_field = self._last_rich_text_field
+			captured = state.captured_document(summary)
+			same_rt_doc = (
+				state.same_document_instance(rt_field.document, captured)
+				if captured is not None
+				else await state.same_live_document(self.agent.browser_session, rt_field.document)
+			)
+			if same_rt_doc:
+				self._last_rich_text_format = await state.read_rich_text_format(self.agent.browser_session, rt_field.node)
+			else:
+				self._last_rich_text_field = None
+				self._last_rich_text_format = None
 		changes = record.operation in ('TYPE_TEXT', 'SELECT', 'PRESS_ENTER') or (
 			record.operation == 'CLICK' and target and target.kind == 'element' and not target.editable
 		)

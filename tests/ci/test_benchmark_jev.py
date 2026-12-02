@@ -1161,7 +1161,7 @@ def test_workbench_archives_candidates_and_offscreen_omissions(httpserver, https
 	markup = (
 		'<div id="hidden" style="content-visibility:hidden"><input placeholder="Save hidden"></div>'
 		'<div id="transparent" style="opacity:0"><input placeholder="Save transparent"></div>'
-		'<div style="height:1600px"></div><button id="below">Save below viewport</button>'
+		'<div style="height:1600px"></div><button id="below">Export appendix</button>'
 	)
 	settings, _, _ = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off', extra_markup=markup)
 	run = BrowserUseRun(
@@ -1178,7 +1178,7 @@ def test_workbench_archives_candidates_and_offscreen_omissions(httpserver, https
 		trace = [json.loads(line) for line in Path(state['jev_trace_path']).read_text(encoding='utf-8').splitlines()]
 		omissions = next(record for record in trace if record['event'] == 'candidate_omissions')
 		assert omissions['counts']['outside_viewport'] >= 1
-		below = next(row for row in omissions['omitted'] if row['label'] == 'Save below viewport')
+		below = next(row for row in omissions['omitted'] if row['label'] == 'Export appendix')
 		assert below['reason'] == 'outside_viewport' and below['direction'] == 'below'
 		assert below['rect']['y'] >= 780
 		details = next(record for record in trace if record['event'] == 'candidate_detail')

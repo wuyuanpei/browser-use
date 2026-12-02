@@ -1073,12 +1073,16 @@ def _visibility_omission(node: EnhancedDOMTreeNode, width: int, height: int) -> 
 		styles = ancestor.snapshot_node.computed_styles if ancestor.snapshot_node else None
 		if styles and (float(styles.get('opacity') or '1') <= 0 or styles.get('content-visibility') == 'hidden'):
 			return 'not_visible'
+		if (
+			ancestor is node
+			and styles
+			and (styles.get('display') == 'none' or styles.get('visibility') in {'hidden', 'collapse'})
+		):
+			return 'not_visible'
 		ancestor = ancestor.parent
-	if node.is_visible is False:
-		return 'not_visible'
 	if rect.x >= width or rect.y >= height or rect.x + rect.width <= 0 or rect.y + rect.height <= 0:
 		return 'outside_viewport'
-	return None
+	return 'not_visible' if node.is_visible is False else None
 
 
 def _visible(node: EnhancedDOMTreeNode, width: int, height: int) -> bool:

@@ -772,3 +772,21 @@ async def test_contenteditable_append_collapses_caret_on_deepest_text_leaf(jev_b
 	)
 	assert not res.error
 	assert await browser_eval(jev_browser, 'ed.innerText.trim()') == '写好故事的三个关键点'
+
+
+def test_resolve_input_literal_defers_rich_text_with_extra_unmatched_segments_or_already_typed():
+	title = Candidate(key='5147', kind='element', role='textbox', name='请输入标题', editable=True, rich_text=False)
+	body = Candidate(key='5003', kind='element', role='textbox', name='', editable=True, rich_text=True, value='')
+	multi_seg_inputs = '标题=如何写好故事；正文普通部分=写好故事的三个；需加粗斜体的文字=关键点；日期=2026-12-02'
+	# Non-rich-text title field still resolves cleanly on the fast path.
+	assert decision.resolve_input_literal(multi_seg_inputs, title, [title, body]) == '如何写好故事'
+	# Rich-text body has extra unmatched sibling segments -> must defer to text_helper instead of repeating the first segment.
+	assert decision.resolve_input_literal(multi_seg_inputs, body, [title, body]) is None
+	# Single-segment inputs still resolve when body is empty, but defer once that text is already present in body.
+	single_seg_inputs = '标题=如何写好故事；正文=写好故事的三个'
+	assert decision.resolve_input_literal(single_seg_inputs, body, [title, body]) == '写好故事的三个'
+	filled_body = Candidate(
+		key='5003', kind='element', role='textbox', name='', editable=True, rich_text=True, value='写好故事的三个'
+	)
+	assert decision.resolve_input_literal(single_seg_inputs, filled_body, [title, filled_body]) is None
+	assert decision.resolve_input_literal('写好故事的三个', filled_body, [filled_body]) is None

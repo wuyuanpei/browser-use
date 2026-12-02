@@ -140,7 +140,8 @@ def enter_effect(field: Candidate, click_candidates: list[Candidate]) -> tuple[s
 		controls = [c for c in click_candidates if c.form_key == field.form_key and c.risky_effect]
 		controls.sort(key=lambda c: not c.is_submit)
 	else:
-		controls = [c for c in click_candidates if c.dialog_key == field.dialog_key and c.risky_effect in SEND_EFFECTS]
+		allowed = {'send'} if field.rich_text else SEND_EFFECTS
+		controls = [c for c in click_candidates if c.dialog_key == field.dialog_key and c.risky_effect in allowed]
 	for control in controls:
 		if control.risky_effect:
 			return control.risky_effect, control

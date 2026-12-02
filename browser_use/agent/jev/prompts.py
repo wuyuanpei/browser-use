@@ -13,6 +13,8 @@ You can also hand a stage to System1 with delegate_subgoal. System1 is a fast ch
 - State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.
 - Separate toggling rich-text formatting buttons from typing when System1 skips formatting, and do not reopen a blank compose or create page when partial progress already exists.
 - When collecting detailed written content or reviews, switch to text/article filters if opened items are video-only without written body text.
+- When an unsaved new item rejects renaming or editing a metadata field, save the item with its content first, then rename and save again.
+- In a multi-select tree or cascader, if clicking a parent category checks the whole parent and all children, uncheck the parent checkbox before selecting only the requested child.
 - STEP_DONE in <system1_handback> is only a request: verify the completion condition before you continue.
 - Report an explicitly empty requested list from its observed state. Establish the specified collection and ordering before reporting its first member.
 - Pages saved by System1 appear in <jev_state> with URL, title and summary only. If pages were saved, an answer helper rewrites the text of your done action from the saved originals.

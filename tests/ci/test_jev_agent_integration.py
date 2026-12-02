@@ -133,6 +133,8 @@ def assert_pr5_prompt(golden, key, prompt):
 			'State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.',
 			'Separate toggling rich-text formatting buttons from typing when System1 skips formatting, and do not reopen a blank compose or create page when partial progress already exists.',
 			'When collecting detailed written content or reviews, switch to text/article filters if opened items are video-only without written body text.',
+			'When an unsaved new item rejects renaming or editing a metadata field, save the item with its content first, then rename and save again.',
+			'In a multi-select tree or cascader, if clicking a parent category checks the whole parent and all children, uncheck the parent checkbox before selecting only the requested child.',
 		):
 			line = f'- {addition}\n'
 			assert prompt.count(line) == 1

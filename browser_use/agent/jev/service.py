@@ -2333,7 +2333,7 @@ class JevExecutor:
 			if field:
 				captured = state.captured_document(summary)
 				same_doc = (
-					field.document == captured
+					state.same_document_instance(field.document, captured)
 					if captured is not None
 					else await state.same_live_document(self.agent.browser_session, field.document)
 				)

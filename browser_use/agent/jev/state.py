@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import colorsys
 import hashlib
 import json
 import logging
@@ -486,6 +487,135 @@ async def typed_target_value(browser: BrowserSession, node: EnhancedDOMTreeNode)
 			return typeof this.value === 'string' ? this.value : this.innerText;
 		}""",
 	)
+
+
+_RGB_RE = re.compile(r'rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d*\.?\d+))?\s*\)')
+_HEX_RE = re.compile(r'#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b')
+_BG_STYLE_RE = re.compile(r'background(?:-color)?\s*:\s*([^;]+)', re.IGNORECASE)
+
+
+def _parse_css_rgb(raw: str | None) -> tuple[int, int, int] | None:
+	if not raw:
+		return None
+	text = raw.strip().lower()
+	if not text or text in {'transparent', 'none', 'inherit', 'initial', 'unset'}:
+		return None
+	if m := _RGB_RE.search(text):
+		alpha = float(m.group(4)) if m.group(4) is not None else 1.0
+		if alpha <= 0.05:
+			return None
+		r, g, b = (max(0, min(255, int(round(float(m.group(i)))))) for i in (1, 2, 3))
+		return r, g, b
+	if m := _HEX_RE.search(text):
+		h = m.group(1)
+		if len(h) == 3:
+			h = ''.join(ch * 2 for ch in h)
+		return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+	return None
+
+
+def _rgb_color_name(r: int, g: int, b: int) -> str:
+	h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+	if v < 0.14:
+		return 'black'
+	if s < 0.12:
+		return 'white' if v > 0.90 else 'gray'
+	deg = h * 360.0
+	if deg < 14 or deg >= 345:
+		return 'pink' if v > 0.75 and s < 0.45 else 'red'
+	if deg < 44:
+		return 'brown' if v < 0.48 else 'orange'
+	if deg < 70:
+		return 'olive' if v < 0.45 else 'yellow'
+	if deg < 165:
+		return 'green'
+	if deg < 200:
+		return 'cyan'
+	if deg < 258:
+		return 'blue'
+	if deg < 305:
+		return 'purple'
+	return 'pink' if v > 0.65 else 'magenta'
+
+
+async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNode) -> str | None:
+	"""Read a concise, bounded summary of inline formatting runs and lists inside a rich-text editor."""
+	raw = await _read_node_value(
+		browser,
+		node,
+		"""function() {
+			if (!this.isConnected) return null;
+			const root = this;
+			const rootStyle = getComputedStyle(root);
+			const rootColor = rootStyle.color || '';
+			const rootSize = rootStyle.fontSize || '';
+			const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+			const runs = [];
+			let visited = 0;
+			let totalChars = 0;
+			while (visited < 120 && totalChars < 300) {
+				const tn = walker.nextNode();
+				if (!tn) break;
+				visited += 1;
+				const txt = (tn.nodeValue || '').replace(/[\\u200b-\\u200d\\ufeff]/g, '').replace(/\\s+/g, ' ').trim();
+				if (!txt) continue;
+				const el = tn.parentElement;
+				if (!el) continue;
+				if (el.closest('li')) continue;
+				const cs = getComputedStyle(el);
+				const fw = parseInt(cs.fontWeight, 10);
+				const bold = (!isNaN(fw) && fw >= 600) || cs.fontWeight === 'bold' || Boolean(el.closest('b, strong'));
+				const italic = cs.fontStyle === 'italic' || cs.fontStyle === 'oblique' || Boolean(el.closest('i, em'));
+				const color = cs.color && cs.color !== rootColor ? cs.color : '';
+				const size = cs.fontSize && cs.fontSize !== rootSize ? cs.fontSize : '';
+				const last = runs[runs.length - 1];
+				if (last && last.b === bold && last.i === italic && last.c === color && last.s === size) {
+					last.t += txt;
+				} else {
+					runs.push({b: bold, i: italic, c: color, s: size, t: txt});
+				}
+				totalChars += txt.length;
+			}
+			const ul = Array.from(root.querySelectorAll('ul li')).map(li => (li.innerText || '').trim()).filter(Boolean).slice(0, 6);
+			const ol = Array.from(root.querySelectorAll('ol li')).map(li => (li.innerText || '').trim()).filter(Boolean).slice(0, 6);
+			return JSON.stringify({runs: runs.slice(0, 8), ul, ol});
+		}""",
+	)
+	if not raw:
+		return None
+	try:
+		data = json.loads(raw)
+	except ValueError:
+		return None
+	runs = data.get('runs') or []
+	ul = data.get('ul') or []
+	ol = data.get('ol') or []
+	has_styled = any(r.get('b') or r.get('i') or r.get('c') or r.get('s') for r in runs)
+	if not has_styled and not ul and not ol:
+		return None
+	parts: list[str] = []
+	for run in runs:
+		tags: list[str] = []
+		if run.get('b'):
+			tags.append('bold')
+		if run.get('i'):
+			tags.append('italic')
+		if run.get('c'):
+			rgb = _parse_css_rgb(run['c'])
+			tags.append(f'color={_rgb_color_name(*rgb)}' if rgb else f'color={run["c"]}')
+		if run.get('s'):
+			tags.append(f'size={run["s"]}')
+		label = '+'.join(tags) if tags else 'plain'
+		text = _short(str(run.get('t') or ''), 60)
+		if text:
+			parts.append(f'{label}="{text}"')
+	if ul:
+		items = ', '.join(f'"{_short(item, 30)}"' for item in ul)
+		parts.append(f'unordered_list({len(ul)})=[{items}]')
+	if ol:
+		items = ', '.join(f'"{_short(item, 30)}"' for item in ol)
+		parts.append(f'ordered_list({len(ol)})=[{items}]')
+	return '; '.join(parts)[:320] or None
 
 
 def is_date_range_input(node: EnhancedDOMTreeNode) -> bool:
@@ -1103,6 +1233,57 @@ def _describe_toolbar_toggles(clicks: list[Candidate], nodes: dict[int, Enhanced
 				field.states['pressed'] = sig == active_sig
 
 
+def _swatch_rgb(node: EnhancedDOMTreeNode) -> tuple[int, int, int] | None:
+	"""Extract an opaque swatch RGB color from the element or its immediate inner swatch child."""
+	candidates = [node, *(child for child in node.children[:2] if child.tag_name != '#text')]
+	for elem in candidates:
+		style = elem.attributes.get('style') or ''
+		if m := _BG_STYLE_RE.search(style):
+			if rgb := _parse_css_rgb(m.group(1)):
+				return rgb
+		styles = elem.snapshot_node.computed_styles if elem.snapshot_node else None
+		if styles:
+			if rgb := _parse_css_rgb(styles.get('background-color')):
+				return rgb
+	return None
+
+
+def _describe_color_swatches(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
+	"""Annotate small unlabeled color-palette swatch controls with semantic color names and hex codes."""
+	by_parent: dict[int, list[tuple[Candidate, EnhancedDOMTreeNode, tuple[int, int, int]]]] = defaultdict(list)
+	tagged: list[tuple[Candidate, tuple[int, int, int]]] = []
+	for field in clicks:
+		if field.name or field.index is None or not field.rect or field.editable:
+			continue
+		w, h = field.rect['w'], field.rect['h']
+		if not (8 <= w <= 48 and 8 <= h <= 48 and max(w, h) <= 2.2 * min(w, h)):
+			continue
+		node = nodes[field.index]
+		if any(child.tag_name == 'svg' for child in _descendants(node)):
+			continue
+		rgb = _swatch_rgb(node)
+		if rgb is None:
+			continue
+		anc_classes = ' '.join(
+			part
+			for elem in (node, *list(_control_ancestors(node))[:2])
+			if (part := elem.attributes.get('class', ''))
+		).lower()
+		if any(kw in anc_classes for kw in ('color', 'palette', 'swatch')):
+			tagged.append((field, rgb))
+		elif node.parent is not None:
+			by_parent[id(node.parent)].append((field, node, rgb))
+	for group in by_parent.values():
+		if len(group) >= 4 and len({rgb for _, _, rgb in group}) >= 3:
+			for field, _, rgb in group:
+				tagged.append((field, rgb))
+	for field, (r, g, b) in tagged:
+		name = _rgb_color_name(r, g, b)
+		field.context['color'] = f'{name} (#{r:02x}{g:02x}{b:02x})'
+		if 'icon_hint' not in field.context:
+			field.context['icon_hint'] = name
+
+
 def _item_shape(node: EnhancedDOMTreeNode) -> tuple[str, str | None, tuple[str, ...] | None]:
 	identity = (node.tag_name, node.attributes.get('role'))
 	if node.tag_name in {'article', 'li', 'tr'} or identity[1] in {'article', 'listitem', 'row'}:
@@ -1129,6 +1310,19 @@ def _describe_repeated_controls(clicks: list[Candidate], nodes: dict[int, Enhanc
 	for group in groups.values():
 		if len(group) < 2:
 			continue
+		# Disambiguate identically named parent vs leaf controls in multi-column cascaders/trees.
+		branch_flags: list[bool] = []
+		for _, node in group:
+			is_parent = False
+			for scope in (node, *list(_control_ancestors(node))[:3]):
+				if scope.tag_name == 'li' or scope.attributes.get('role') in {'menuitem', 'treeitem', 'option'}:
+					if scope.attributes.get('aria-haspopup') == 'true' or bool(scope.attributes.get('aria-owns')):
+						is_parent = True
+					break
+			branch_flags.append(is_parent)
+		if any(branch_flags) and not all(branch_flags):
+			for (field, _), is_parent in zip(group, branch_flags, strict=True):
+				field.context['cascader_role'] = 'parent (has submenu)' if is_parent else 'leaf'
 		paths = [list(_control_ancestors(node)) for _, node in group]
 		counts = Counter(id(parent) for path in paths for parent in path)
 		positions: dict[tuple, dict[int, int]] = {}
@@ -2048,6 +2242,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 	_describe_repeated_controls(clicks, summary.dom_state.selector_map)
 	_describe_unlabeled_icons(clicks, summary.dom_state.selector_map)
 	_describe_toolbar_toggles(clicks, summary.dom_state.selector_map)
+	_describe_color_swatches(clicks, summary.dom_state.selector_map)
 	tabs: list[dict[str, str]] = []
 	for tab in summary.tabs:
 		if tab.target_id != browser_session.agent_focus_target_id:

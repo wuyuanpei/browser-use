@@ -518,3 +518,114 @@ async def test_toolbar_toggle_buttons_expose_pressed_state_from_css_in_js_classe
 	assert by_name['加粗'].states.get('pressed') is True
 	assert by_name['斜体'].states.get('pressed') is True
 	assert by_name['无序列表'].states.get('pressed') is False
+
+
+# ---------------------------------------------------------------------------
+# Iteration 3: Color swatches, rich-text DOM format echo, cascader parent/leaf (#68, #26, #90)
+# ---------------------------------------------------------------------------
+
+
+async def test_color_palette_swatches_expose_color_name_and_hex(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/color-palette',
+		"""
+		<style>
+			.palette { display: flex; gap: 4px; padding: 8px; }
+			.cmp-color-item { width: 20px; height: 20px; cursor: pointer; }
+			.cmp-color-item-inner { width: 100%; height: 100%; }
+		</style>
+		<div class="palette">
+			<div id="sw-red" class="cmp-color-item" onclick="window.c='red'"><div class="cmp-color-item-inner" style="background-color: rgb(255, 0, 0)"></div></div>
+			<div id="sw-orange" class="cmp-color-item" onclick="window.c='orange'"><div class="cmp-color-item-inner" style="background-color: rgb(255, 136, 0)"></div></div>
+			<div id="sw-green" class="cmp-color-item" onclick="window.c='green'"><div class="cmp-color-item-inner" style="background-color: rgb(0, 170, 0)"></div></div>
+			<div id="sw-blue" class="cmp-color-item" onclick="window.c='blue'"><div class="cmp-color-item-inner" style="background-color: rgb(0, 102, 255)"></div></div>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	by_id = {
+		summary.dom_state.selector_map[c.index].attributes.get('id'): c
+		for c in obs.candidates['CLICK']
+		if c.index is not None
+	}
+	assert by_id['sw-orange'].context.get('color') == 'orange (#ff8800)'
+	assert by_id['sw-orange'].context.get('icon_hint') == 'orange'
+	assert by_id['sw-red'].context.get('icon_hint') == 'red'
+	assert by_id['sw-blue'].context.get('icon_hint') == 'blue'
+
+
+async def test_rich_text_handback_reports_verified_dom_bold_italic_color_and_list(jev_browser, httpserver, tmp_path):
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body="""
+		<div id="ed" role="textbox" aria-label="正文" contenteditable="true" style="color: rgb(0, 0, 0); font-size: 14px;">
+			写好故事的三个<strong><em>关键点</em></strong><span style="color: rgb(255, 136, 0)">橙色</span>
+			<ul><li>人物要立住</li><li>冲突要抓人</li></ul>
+		</div>
+		""",
+	)
+	executor.helpers.text = AsyncMock(return_value='补充')
+	FakeJev(httpserver, [{'operation': 'TYPE_TEXT', 'target': '正文'}, {'operation': 'STEP_DONE'}])
+	try:
+		await routed(agent)
+		await routed(agent)
+		hb = executor._handback_message or ''
+		assert 'Rich-text editor DOM format' in hb
+		assert 'bold+italic="关键点"' in hb
+		assert 'color=orange="橙色"' in hb
+		assert 'unordered_list(2)' in hb
+	finally:
+		await close_driver(agent)
+
+
+async def test_cascader_same_named_parent_and_leaf_checkboxes_disambiguated(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/cascader-dup',
+		"""
+		<style>
+			.menu { display: flex; gap: 20px; }
+			.el-checkbox__original { opacity: 0; position: absolute; width: 0; height: 0; }
+			.el-checkbox { display: inline-flex; width: 16px; height: 16px; border: 1px solid #888; cursor: pointer; }
+		</style>
+		<div class="menu">
+			<ul role="menu">
+				<li role="menuitem" aria-haspopup="true" aria-owns="sub-1" class="el-cascader-node">
+					<label id="parent-cb" class="el-checkbox is-checked">
+						<input type="checkbox" class="el-checkbox__original" checked />
+					</label>
+					<span class="el-cascader-node__label">司法解释</span>
+				</li>
+			</ul>
+			<ul id="sub-1" role="menu">
+				<li role="menuitem" class="el-cascader-node">
+					<label id="leaf-cb" class="el-checkbox is-checked">
+						<input type="checkbox" class="el-checkbox__original" checked />
+					</label>
+					<span class="el-cascader-node__label">司法解释</span>
+				</li>
+				<li role="menuitem" class="el-cascader-node">
+					<label id="target-cb" class="el-checkbox is-checked">
+						<input type="checkbox" class="el-checkbox__original" checked />
+					</label>
+					<span class="el-cascader-node__label">两高工作文件</span>
+				</li>
+			</ul>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	by_id = {
+		summary.dom_state.selector_map[c.index].attributes.get('id'): c
+		for c in obs.candidates['CLICK']
+		if c.index is not None
+	}
+	assert by_id['parent-cb'].context.get('cascader_role') == 'parent (has submenu)'
+	assert by_id['leaf-cb'].context.get('cascader_role') == 'leaf'

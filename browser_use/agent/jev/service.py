@@ -325,6 +325,7 @@ class JevExecutor:
 		self._evidence_key: str | None = None
 		self._last_candidate_audit: list[CandidateOmission] = []
 		self._last_candidate_limit_omitted: int = 0
+		self._last_rich_text_format: str | None = None
 		self._diagnostic_omissions: list[DiagnosticOmission] = []
 		self._candidate_probe: asyncio.Task[None] | None = None
 		self.pending_record: ActionRecord | None = None
@@ -644,6 +645,7 @@ class JevExecutor:
 		)
 		self.runs.append(run)
 		self._last_candidate_limit_omitted = 0
+		self._last_rich_text_format = None
 		previous_reason = previous.handback.reason if previous and previous.handback else None
 		if policy == 'smart':
 			if run.review_delegation and declared is None:
@@ -903,6 +905,7 @@ class JevExecutor:
 				if reason in {'no_effect', 'loop_repeat', 'loop_revisit', 'unable', 'unable_probability'}
 				else 0
 			),
+			rich_text_format=self._last_rich_text_format,
 		)
 		if navigation:
 			links = json.dumps(navigation, ensure_ascii=False)
@@ -2339,6 +2342,8 @@ class JevExecutor:
 				)
 				if same_doc:
 					actual = await state.typed_target_value(self.agent.browser_session, field.node)
+					if target is not None and target.rich_text:
+						self._last_rich_text_format = await state.read_rich_text_format(self.agent.browser_session, field.node)
 
 			def normalized_value(value: str) -> str:
 				return ' '.join(re.sub(r'[\u200b-\u200d\ufeff]', '', value).split())

@@ -386,6 +386,7 @@ class Handback(JevModel):
 	fingerprint: str | None = None  # observation at handback time, if one was made
 	evidence_key: str | None = None
 	new_text: list[str] = Field(default_factory=list)
+	reverted_inputs: list[str] = Field(default_factory=list)
 
 
 class SubgoalRun(JevModel):

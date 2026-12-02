@@ -476,6 +476,75 @@ async def typed_target_value(browser: BrowserSession, node: EnhancedDOMTreeNode)
 	)
 
 
+def is_date_input(node: EnhancedDOMTreeNode) -> bool:
+	if node.tag_name != 'input':
+		return False
+	kind = node.attributes.get('type', 'text').lower()
+	return kind in {'date', 'datetime-local'} or (
+		kind == 'text'
+		and any(
+			{'el-date-editor', 'el-range-input'}.intersection(parent.attributes.get('class', '').split())
+			for parent in _control_ancestors(node)
+		)
+	)
+
+
+async def commit_date_input(browser: BrowserSession, node: EnhancedDOMTreeNode, document: tuple[str, float, str]) -> bool:
+	if not await still_focused(browser, node, document):
+		return False
+	try:
+		cdp = await browser.cdp_client_for_node(node)
+		send, session_id = cdp.cdp_client.send, cdp.session_id
+		object_id = (await send.DOM.resolveNode(params={'backendNodeId': node.backend_node_id}, session_id=session_id))[
+			'object'
+		].get('objectId')
+		if not object_id:
+			return False
+		cleanup = None
+		try:
+			result = await send.Runtime.callFunctionOn(
+				params={
+					'objectId': object_id,
+					'functionDeclaration': """function() {
+						if (!this.isConnected || this.ownerDocument.activeElement !== this) return null;
+						const view = this.ownerDocument.defaultView;
+						const form = this.form;
+						// Keep the date control's key event, but suppress implicit form submission.
+						const preventSubmit = event => {
+							if (event.target === form) {
+								event.preventDefault();
+								event.stopImmediatePropagation();
+							}
+						};
+						view.addEventListener('submit', preventSubmit, true);
+						return () => view.removeEventListener('submit', preventSubmit, true);
+					}""",
+				},
+				session_id=session_id,
+			)
+			cleanup = result['result'].get('objectId')
+			if not cleanup:
+				return False
+			for key_event in ('keyDown', 'keyUp'):
+				await send.Input.dispatchKeyEvent(
+					params={'type': key_event, 'key': 'Enter', 'code': 'Enter', 'windowsVirtualKeyCode': 13},
+					session_id=session_id,
+				)
+			return True
+		finally:
+			try:
+				if cleanup is not None:
+					await send.Runtime.callFunctionOn(
+						params={'objectId': cleanup, 'functionDeclaration': 'function() { this(); }'}, session_id=session_id
+					)
+					await send.Runtime.releaseObject(params={'objectId': cleanup}, session_id=session_id)
+			finally:
+				await send.Runtime.releaseObject(params={'objectId': object_id}, session_id=session_id)
+	except Exception as exc:
+		logger.debug('Could not commit date input for node %s: %s', node.backend_node_id, exc)
+		return False
+
+
 async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode) -> str | None:
 	return await _read_node_value(
 		browser,

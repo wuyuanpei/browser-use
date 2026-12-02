@@ -5,6 +5,7 @@ import pytest
 from werkzeug.wrappers import Response
 
 from browser_use import Tools
+from browser_use.agent.jev import state
 from browser_use.agent.jev.views import JevChecks
 from browser_use.browser.events import ScrollEvent
 from browser_use.browser.views import BrowserError
@@ -90,14 +91,14 @@ async def test_input_collects_phase_metadata_for_plain_and_rich_fields(jev_brows
 	tools = Tools()
 	for key, before, clear_path, action_path in (
 		('plain', 'old', 'value', 'keyboard_events'),
-		('editor', 'before', 'contenteditable selection', 'insert_text'),
+		('editor', 'before', 'keyboard_select_all', 'replace_selection'),
 	):
 		result = await tools.registry.execute_action(
 			'input', {'index': nodes[key][0], 'text': 'new'}, browser_session=jev_browser
 		)
 		assert not result.error and result.metadata
 		assert result.metadata['value_before'] == before
-		assert result.metadata['value_after_clear'] == ''
+		assert result.metadata.get('value_after_clear') == ('' if key == 'plain' else None)
 		assert result.metadata['value_after'] == 'new'
 		assert result.metadata['clear_path'] == clear_path
 		assert result.metadata['action_path'] == action_path
@@ -105,6 +106,96 @@ async def test_input_collects_phase_metadata_for_plain_and_rich_fields(jev_brows
 		assert result.metadata['scroll_into_view_succeeded']
 		if key == 'editor':
 			assert result.metadata['selection_length'] == len(before)
+
+
+async def test_controlled_editor_replaces_its_keyboard_selection(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/controlled-replacement',
+		"""
+		<div id="editor" contenteditable="true">原有正文</div>
+		<script>
+			const editor = document.getElementById('editor');
+			let value = editor.textContent, start = value.length, end = value.length;
+			editor.addEventListener('keydown', event => {
+				if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+					start = 0;
+					end = value.length;
+				}
+			});
+			editor.addEventListener('beforeinput', event => {
+				if (!['insertText', 'deleteContentBackward'].includes(event.inputType)) return;
+				event.preventDefault();
+				if (event.inputType === 'deleteContentBackward' && start === end) start = Math.max(0, start - 1);
+				const incoming = event.data || '';
+				value = value.slice(0, start) + incoming + value.slice(end);
+				editor.textContent = value;
+				start += incoming.length;
+				end = start;
+				document.getSelection().collapse(editor.firstChild || editor, start);
+			});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	index, _ = (await indexed_nodes(jev_browser))['editor']
+	result = await Tools().registry.execute_action(
+		'input', {'index': index, 'text': '新的正文', 'clear': True}, browser_session=jev_browser
+	)
+	assert not result.error
+	assert await browser_eval(jev_browser, 'document.getElementById("editor").innerText') == '新的正文'
+
+
+@pytest.mark.parametrize('commit', [True, False])
+async def test_date_edit_commits_without_submitting_and_detects_rollback(jev_browser, httpserver, tmp_path, monkeypatch, commit):
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body="""
+		<form><div class="el-date-editor"><input id="date" aria-label="公布日期" value="2020-01-01"></div>
+			<button type="submit">保存</button></form>
+		<button type="button" id="leave">离开</button>
+		<script>
+			const field = document.getElementById('date');
+			window.commits = 0;
+			window.submissions = 0;
+			window.submitClicks = 0;
+			field.value = '2020-02-02';
+			let accepted = field.value;
+			field.addEventListener('keydown', event => {
+				if (event.key === 'Enter') { accepted = field.value; window.commits += 1; }
+			});
+			field.addEventListener('blur', () => field.value = accepted);
+			field.form.addEventListener('submit', event => { event.preventDefault(); window.submissions += 1; });
+			field.form.querySelector('button').addEventListener('click', () => { window.submitClicks += 1; });
+		</script>
+		""",
+	)
+	run = executor.runs[-1]
+	run.params.may_submit = False
+	run.params.inputs = '2025-08-11'
+	fake = FakeJev(
+		httpserver,
+		[{'operation': 'TYPE_TEXT', 'target': '公布日期'}, {'operation': 'CLICK', 'target': '离开'}, {'operation': 'STEP_DONE'}],
+	)
+	if not commit:
+		monkeypatch.setattr(state, 'commit_date_input', AsyncMock(return_value=True), raising=False)
+	try:
+		await routed(agent)
+		await routed(agent)
+		await routed(agent)
+		assert not fake.errors
+		evidence = await browser_eval(
+			jev_browser, '[window.commits, window.submissions, window.submitClicks, document.getElementById("date").value]'
+		)
+		assert evidence == ([1, 0, 0, '2025-08-11'] if commit else [0, 0, 0, '2020-02-02'])
+		assert run.actions[0].verified is commit
+		assert run.handback and run.handback.reason == ('step_done' if commit else 'action_error')
+		if not commit:
+			assert run.handback.reverted_inputs == ['[公布日期]']
+	finally:
+		await close_driver(agent)
 
 
 async def test_draft_editor_enter_adds_list_item_with_publish_button_on_page(jev_browser, httpserver, tmp_path):

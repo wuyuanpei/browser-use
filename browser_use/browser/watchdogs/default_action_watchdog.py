@@ -40,6 +40,10 @@ ScrollEvent.model_rebuild()
 UploadFileEvent.model_rebuild()
 
 
+class _RichTextReplacementError(BrowserError):
+	"""A replacement that may have edited the field cannot use page typing as a fallback."""
+
+
 class DefaultActionWatchdog(BaseWatchdog):
 	"""Handles default browser actions like click, type, and scroll using CDP."""
 
@@ -489,6 +493,8 @@ class DefaultActionWatchdog(BaseWatchdog):
 						self.logger.info(f'⌨️ Typed "{event.text}" into element with index {index_for_logging}')
 					self.logger.debug(f'Element xpath: {element_node.xpath}')
 					return input_metadata  # Return coordinates if available
+				except _RichTextReplacementError:
+					raise
 				except Exception as e:
 					if not event.clear and event.text:
 						# An append needs the original field and its caret, even if focus moved elsewhere.
@@ -2067,6 +2073,56 @@ class DefaultActionWatchdog(BaseWatchdog):
 					raise BrowserError('The editable target changed during input.')
 		return True
 
+	async def _replace_rich_text(self, object_id: str, cdp_session, text: str, modifiers: int) -> int:
+		send, session_id = cdp_session.cdp_client.send, cdp_session.session_id
+		await self._dispatch_key_event(cdp_session, 'keyDown', 'a', modifiers)
+		await self._dispatch_key_event(cdp_session, 'keyUp', 'a', modifiers)
+		selected = await send.Runtime.callFunctionOn(
+			params={
+				'objectId': object_id,
+				'functionDeclaration': """async function() {
+					const doc = this.ownerDocument;
+					await new Promise(resolve => doc.defaultView.requestAnimationFrame(resolve));
+					const selection = doc.getSelection();
+					if (!this.isConnected || doc.activeElement !== this || !selection || selection.rangeCount !== 1
+						|| selection.isCollapsed || !this.contains(selection.anchorNode) || !this.contains(selection.focusNode)) {
+						return null;
+					}
+					const selectedText = selection.getRangeAt(0).toString();
+					return selectedText === this.textContent ? selectedText.length : null;
+				}""",
+				'awaitPromise': True,
+				'returnByValue': True,
+			},
+			session_id=session_id,
+		)
+		selection_length = selected.get('result', {}).get('value')
+		if not isinstance(selection_length, int):
+			raise BrowserError('Could not select the entire editable target with the keyboard.')
+		if text:
+			await send.Input.insertText(params={'text': text}, session_id=session_id)
+		else:
+			await self._dispatch_key_event(cdp_session, 'keyDown', 'Backspace')
+			await self._dispatch_key_event(cdp_session, 'keyUp', 'Backspace')
+		after = await send.Runtime.callFunctionOn(
+			params={
+				'objectId': object_id,
+				'functionDeclaration': """async function() {
+					await new Promise(resolve => this.ownerDocument.defaultView.requestAnimationFrame(resolve));
+					return this.isConnected ? [this.textContent, this.innerText] : [];
+				}""",
+				'awaitPromise': True,
+				'returnByValue': True,
+			},
+			session_id=session_id,
+		)
+		values = after.get('result', {}).get('value', [])
+		# Chromium may encode typed spaces as nonbreaking spaces in editable DOM text.
+		expected = text.replace('\r\n', '\n').replace('\xa0', ' ')
+		if not any(isinstance(value, str) and value.replace('\xa0', ' ') == expected for value in values):
+			raise BrowserError('The editable target did not keep the complete replacement text.')
+		return selection_length
+
 	async def _input_text_element_node_impl(
 		self, element_node: EnhancedDOMTreeNode, text: str, clear: bool = True, is_sensitive: bool = False
 	) -> dict | None:
@@ -2196,12 +2252,29 @@ class DefaultActionWatchdog(BaseWatchdog):
 				editable = await cdp_session.cdp_client.send.Runtime.callFunctionOn(
 					params={
 						'objectId': object_id,
-						'functionDeclaration': 'function() { return this.isContentEditable === true; }',
+						'functionDeclaration': """function() {
+							const editable = this.isContentEditable === true;
+							const whole = editable && !this.parentElement?.isContentEditable &&
+								(this.textContent.length > 0 || !!this.querySelector('img,video,audio,canvas,iframe,[contenteditable="false"]'));
+							const modifiers = /Mac/i.test(this.ownerDocument.defaultView.navigator.platform) ? 4 : 2;
+							return {editable, whole, modifiers};
+						}""",
 						'returnByValue': True,
 					},
 					session_id=cdp_session.session_id,
 				)
-				is_rich_editable = editable.get('result', {}).get('value') is True
+				editor = editable.get('result', {}).get('value', {})
+				is_rich_editable = editor.get('editable') is True
+				if clear and editor.get('whole'):
+					try:
+						length = await self._replace_rich_text(object_id, cdp_session, text, editor['modifiers'])
+					except BrowserError as exc:
+						raise _RichTextReplacementError(str(exc)) from exc
+					except Exception as exc:
+						raise _RichTextReplacementError('Could not finish replacing the editable target.') from exc
+					if diagnostic is not None:
+						diagnostic.update(clear_path='keyboard_select_all', selection_length=None if protected else length)
+					return await finish_metadata('replace_selection')
 
 			# Step 3: Clear existing text if requested (only for regular inputs that support typing)
 			if clear:
@@ -2477,6 +2550,8 @@ class DefaultActionWatchdog(BaseWatchdog):
 			# Return coordinates metadata if available
 			return await finish_metadata('keyboard_events')
 
+		except _RichTextReplacementError:
+			raise
 		except Exception as e:
 			self.logger.error(f'Failed to input text via CDP: {type(e).__name__}: {e}')
 			raise BrowserError(f'Failed to input text into element: {repr(element_node)}')

@@ -1179,7 +1179,7 @@ def _is_toolbar_scope(node: EnhancedDOMTreeNode) -> bool:
 		return True
 	classes = node.attributes.get('class', '').lower().split()
 	return any(
-		'toolbar' in part.split('-') or part in {'ql-formats', 'format-bar'} or 'format-bar' in part or 'editor-menus' in part
+		'toolbar' in part or part in {'ql-formats', 'format-bar'} or 'format-bar' in part or 'editor-menus' in part
 		for part in classes
 	)
 
@@ -1193,9 +1193,12 @@ def _describe_toolbar_toggles(clicks: list[Candidate], nodes: dict[int, Enhanced
 		node = nodes[field.index]
 		if node.tag_name != 'button' and field.role != 'button':
 			continue
-		scope = next((parent for parent in _control_ancestors(node) if _is_toolbar_scope(parent)), None)
-		if scope is None:
+		matching_scopes = [parent for parent in _control_ancestors(node) if _is_toolbar_scope(parent)]
+		if not matching_scopes:
 			continue
+		# Prefer the outermost toolbar container so sub-sections (e.g. a 2-button bold/italic group)
+		# compare against the full toolbar baseline rather than flipping majority when both are active.
+		scope = matching_scopes[-1]
 		tokens = {part.lower() for part in node.attributes.get('class', '').split()}
 		if tokens & _TOOLBAR_ACTIVE_TOKENS:
 			field.states['pressed'] = True
@@ -1224,13 +1227,13 @@ def _describe_toolbar_toggles(clicks: list[Candidate], nodes: dict[int, Enhanced
 			if len(peers) < 3:
 				continue
 			sig_counts = Counter(sig for _, _, sig in peers)
-			if len(sig_counts) != 2:
+			if len(sig_counts) < 2:
 				continue
-			(default_sig, default_n), (active_sig, active_n) = sig_counts.most_common(2)
-			if default_n < 2 or default_n / len(peers) < 0.6 or active_n >= default_n:
+			default_sig, default_n = sig_counts.most_common(1)[0]
+			if default_n < 2 or default_n / len(peers) < 0.55:
 				continue
 			for field, _, sig in peers:
-				field.states['pressed'] = sig == active_sig
+				field.states['pressed'] = sig != default_sig
 
 
 def _swatch_rgb(node: EnhancedDOMTreeNode) -> tuple[int, int, int] | None:

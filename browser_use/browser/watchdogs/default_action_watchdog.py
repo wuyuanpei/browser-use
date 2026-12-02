@@ -1796,7 +1796,25 @@ class DefaultActionWatchdog(BaseWatchdog):
 							// Keep the existing caret here so the editor's active typing format survives.
 							if (!tail.toString()) return true;
 						}
-						selection.collapse(this, this.childNodes.length);
+						// Collapse onto the deepest trailing text leaf (or empty block <br>) so virtual-DOM
+						// editors (DraftJS/Slate/Lexical/ProseMirror) resolve the caret to the true end
+						// instead of snapping an outer-container offset back to 0.
+						let leaf = this;
+						while (leaf.lastChild) {
+							let child = leaf.lastChild;
+							while (child && child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim() && child.previousSibling) {
+								child = child.previousSibling;
+							}
+							if (!child || (child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim())) break;
+							leaf = child;
+						}
+						if (leaf.nodeType === Node.TEXT_NODE) {
+							selection.collapse(leaf, leaf.nodeValue.length);
+						} else if (leaf.tagName === 'BR' && leaf.parentNode && this.contains(leaf.parentNode)) {
+							selection.collapse(leaf.parentNode, Array.prototype.indexOf.call(leaf.parentNode.childNodes, leaf));
+						} else {
+							selection.collapse(this, this.childNodes.length);
+						}
 						return true;
 					}
 					if (typeof this.value !== 'string') return false;
@@ -2038,8 +2056,24 @@ class DefaultActionWatchdog(BaseWatchdog):
 						while (host.parentElement?.isContentEditable) host = host.parentElement;
 						if (restore && selection) {
 							if (!host.contains(doc.activeElement)) host.focus({preventScroll: true});
-							if (!this.contains(selection.anchorNode) || !this.contains(selection.focusNode))
-								selection.collapse(this, this.childNodes.length);
+							if (!this.contains(selection.anchorNode) || !this.contains(selection.focusNode)) {
+								let leaf = this;
+								while (leaf.lastChild) {
+									let child = leaf.lastChild;
+									while (child && child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim() && child.previousSibling) {
+										child = child.previousSibling;
+									}
+									if (!child || (child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim())) break;
+									leaf = child;
+								}
+								if (leaf.nodeType === Node.TEXT_NODE) {
+									selection.collapse(leaf, leaf.nodeValue.length);
+								} else if (leaf.tagName === 'BR' && leaf.parentNode && this.contains(leaf.parentNode)) {
+									selection.collapse(leaf.parentNode, Array.prototype.indexOf.call(leaf.parentNode.childNodes, leaf));
+								} else {
+									selection.collapse(this, this.childNodes.length);
+								}
+							}
 						}
 						return {text: [this.textContent, this.innerText], focused: !!selection && host.contains(doc.activeElement) &&
 							this.contains(selection.anchorNode) && this.contains(selection.focusNode)};

@@ -2,7 +2,7 @@
 
 from unittest.mock import AsyncMock, Mock
 
-from browser_use import Agent
+from browser_use import Agent, Tools
 from browser_use.agent.jev import decision, prompts, pruning, rules, state
 from browser_use.agent.jev.views import (
 	Candidate,
@@ -692,3 +692,83 @@ async def test_rich_text_handback_refreshes_format_after_toolbar_or_undo_click(j
 		assert 'unordered_list(1)=["第一项"]' in hb
 	finally:
 		await close_driver(agent)
+
+
+# ---------------------------------------------------------------------------
+# Iteration 5: Outermost toolbar scope & deepest text-leaf caret for virtual-DOM editors (#26)
+# ---------------------------------------------------------------------------
+
+
+async def test_toolbar_toggle_uses_outermost_toolbar_scope_when_subsection_all_active(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/toolbar-nested',
+		"""
+		<style>
+			.toolbarV3 { display: flex; gap: 12px; }
+			.toolbar-section { display: flex; gap: 4px; }
+			.css-3tq0b4 { color: #444; width: 32px; height: 32px; }
+			.css-12niijw { color: #056de8; width: 32px; height: 32px; }
+		</style>
+		<div class="toolbarV3">
+			<div class="mainArea">
+				<div class="toolbar-section">
+					<button type="button" aria-label="加粗" class="Button ToolbarButton css-12niijw"><svg width="12" height="12"></svg></button>
+					<button type="button" aria-label="斜体" class="Button ToolbarButton css-12niijw"><svg width="12" height="12"></svg></button>
+				</div>
+				<div class="toolbar-section">
+					<button type="button" aria-label="删除线" class="Button ToolbarButton css-3tq0b4"><svg width="12" height="12"></svg></button>
+					<button type="button" aria-label="引用" class="Button ToolbarButton css-3tq0b4"><svg width="12" height="12"></svg></button>
+					<button type="button" aria-label="代码" class="Button ToolbarButton css-3tq0b4"><svg width="12" height="12"></svg></button>
+					<button type="button" aria-label="无序列表" class="Button ToolbarButton css-3tq0b4"><svg width="12" height="12"></svg></button>
+				</div>
+			</div>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	by_name = {c.name: c for c in obs.candidates['CLICK']}
+	assert by_name['加粗'].states.get('pressed') is True
+	assert by_name['斜体'].states.get('pressed') is True
+	assert by_name['无序列表'].states.get('pressed') is False
+
+
+async def test_contenteditable_append_collapses_caret_on_deepest_text_leaf(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/draftjs-caret',
+		"""
+		<div id="ed" role="textbox" aria-label="正文" contenteditable="true" style="width:400px;height:120px;border:1px solid #ccc">
+			<div data-contents="true">
+				<div data-block="true">
+					<span data-offset-key="b0-0-0"><span id="leaf" data-text="true">写好故事的三个</span></span>
+				</div>
+			</div>
+		</div>
+		<script>
+			// Simulate DraftJS/Slate selection sync: collapsing onto the outer root div
+			// (which has no data-offset-key) snaps selection back to offset 0 of block 0.
+			document.addEventListener('selectionchange', () => {
+				const sel = document.getSelection();
+				if (sel && sel.anchorNode === ed) {
+					const t = document.getElementById('leaf').firstChild;
+					sel.collapse(t, 0);
+				}
+			});
+			// Start with caret at beginning (e.g. after undo/blur)
+			ed.focus();
+			document.getSelection().collapse(document.getElementById('leaf').firstChild, 0);
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	ed = next(c for c in obs.candidates['TYPE_TEXT'] if c.name == '正文')
+	res = await Tools().registry.execute_action(
+		'input', {'index': ed.index, 'text': '关键点', 'clear': False}, browser_session=jev_browser
+	)
+	assert not res.error
+	assert await browser_eval(jev_browser, 'ed.innerText.trim()') == '写好故事的三个关键点'

@@ -509,6 +509,14 @@ def is_date_input(node: EnhancedDOMTreeNode) -> bool:
 	)
 
 
+def same_document_instance(a: tuple[str, float, str], b: tuple[str, float, str]) -> bool:
+	"""Check whether two captured document tokens refer to the same live DOM document (invariant to SPA hash/query changes)."""
+	if a[:2] != b[:2]:
+		return False
+	pa, pb = urlsplit(a[2]), urlsplit(b[2])
+	return (pa.scheme.lower(), pa.netloc.lower(), pa.path) == (pb.scheme.lower(), pb.netloc.lower(), pb.path)
+
+
 async def same_live_document(browser: BrowserSession, document: tuple[str, float, str]) -> bool:
 	"""Verify the live focused tab still hosts the same document instance independent of snapshot alignment."""
 	target, epoch, url = document
@@ -519,7 +527,10 @@ async def same_live_document(browser: BrowserSession, document: tuple[str, float
 		page = await tab.cdp_client.send.Runtime.evaluate(
 			params={'expression': '[performance.timeOrigin, location.href]', 'returnByValue': True}, session_id=tab.session_id
 		)
-		return page['result'].get('value') == [epoch, url]
+		val = page['result'].get('value')
+		if not isinstance(val, list) or len(val) != 2 or not isinstance(val[1], str):
+			return False
+		return same_document_instance(document, (target, val[0], val[1]))
 	except Exception as exc:
 		logger.debug('Could not verify live document for target %s: %s', target, exc)
 		return False
@@ -1014,8 +1025,82 @@ def _describe_unlabeled_icons(clicks: list[Candidate], nodes: dict[int, Enhanced
 							if symbol := href.lstrip('#').removeprefix('icon-').strip():
 								hint = _short(symbol, 40)
 								break
+				if not hint:
+					cls_blob = ' '.join(
+						part
+						for elem in (node, *descendants[:4])
+						if (part := elem.attributes.get('class', ''))
+					).lower()
+					if any(
+						token in cls_blob
+						for token in ('split-btn-right', 'dropdown-trigger', 'down-icon', 'arrow-down', 'caret')
+					):
+						hint = 'dropdown'
 				if hint:
 					field.context['icon_hint'] = hint
+
+
+_TOOLBAR_ACTIVE_TOKENS = frozenset({'active', 'is-active', 'ql-active', 'btn-active', 'pressed', 'is-pressed'})
+_CSS_HASH_CLASS_RE = re.compile(r'^(?:css|sc|emotion)-[0-9a-zA-Z]+$|^(?=.*\d)[A-Za-z0-9]{12,}$|^[A-Za-z0-9]{18,}$')
+
+
+def _is_toolbar_scope(node: EnhancedDOMTreeNode) -> bool:
+	if node.attributes.get('role') == 'toolbar':
+		return True
+	classes = node.attributes.get('class', '').lower().split()
+	return any(
+		'toolbar' in part.split('-') or part in {'ql-formats', 'format-bar'} or 'format-bar' in part or 'editor-menus' in part
+		for part in classes
+	)
+
+
+def _describe_toolbar_toggles(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
+	"""Expose toggle pressed state on toolbar buttons using explicit active classes or homogeneous CSS-in-JS state diffs."""
+	scopes: dict[int, list[tuple[Candidate, EnhancedDOMTreeNode]]] = defaultdict(list)
+	for field in clicks:
+		if field.index is None or 'pressed' in field.states:
+			continue
+		node = nodes[field.index]
+		if node.tag_name != 'button' and field.role != 'button':
+			continue
+		scope = next((parent for parent in _control_ancestors(node) if _is_toolbar_scope(parent)), None)
+		if scope is None:
+			continue
+		tokens = {part.lower() for part in node.attributes.get('class', '').split()}
+		if tokens & _TOOLBAR_ACTIVE_TOKENS:
+			field.states['pressed'] = True
+			continue
+		scopes[id(scope)].append((field, node))
+
+	for group in scopes.values():
+		if len(group) < 3:
+			continue
+		# Group homogeneous sibling toggle buttons by stable non-hash base classes + tag (subpixel-safe).
+		by_base: dict[tuple[str, tuple[str, ...]], list[tuple[Candidate, EnhancedDOMTreeNode, tuple[str, ...]]]] = (
+			defaultdict(list)
+		)
+		for field, node in group:
+			if not field.rect or not field.name:
+				continue
+			classes = node.attributes.get('class', '').split()
+			if not classes:
+				continue
+			base = tuple(sorted(c for c in classes if not _CSS_HASH_CLASS_RE.match(c)))
+			if not base:
+				continue
+			sig = tuple(sorted(classes))
+			by_base[(node.tag_name, base)].append((field, node, sig))
+		for peers in by_base.values():
+			if len(peers) < 3:
+				continue
+			sig_counts = Counter(sig for _, _, sig in peers)
+			if len(sig_counts) != 2:
+				continue
+			(default_sig, default_n), (active_sig, active_n) = sig_counts.most_common(2)
+			if default_n < 2 or default_n / len(peers) < 0.6 or active_n >= default_n:
+				continue
+			for field, _, sig in peers:
+				field.states['pressed'] = sig == active_sig
 
 
 def _item_shape(node: EnhancedDOMTreeNode) -> tuple[str, str | None, tuple[str, ...] | None]:
@@ -1111,7 +1196,23 @@ def same_click_surface(first: EnhancedDOMTreeNode, second: EnhancedDOMTreeNode) 
 	return False
 
 
-def _drop_click_wrappers(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> list[Candidate]:
+_GENERIC_CONTAINER_TAGS = frozenset({'div', 'span', 'section', 'main', 'article', 'form', 'header', 'footer', 'nav', 'aside'})
+_GENERIC_CONTAINER_ROLES = frozenset({'div', 'span', 'generic', 'none', 'presentation', 'group', 'region', 'toolbar'})
+
+
+def _clipped_area(outer: dict[str, int], inner: dict[str, int]) -> int:
+	x1 = max(outer['x'], inner['x'])
+	y1 = max(outer['y'], inner['y'])
+	x2 = min(outer['x'] + outer['w'], inner['x'] + inner['w'])
+	y2 = min(outer['y'] + outer['h'], inner['y'] + inner['h'])
+	return max(0, x2 - x1) * max(0, y2 - y1)
+
+
+def _drop_click_wrappers(
+	clicks: list[Candidate],
+	nodes: dict[int, EnhancedDOMTreeNode],
+	viewport: tuple[int, int] | None = None,
+) -> list[Candidate]:
 	# Nested layout elements can describe the same click several times. Keep the inner
 	# surface only when the outer candidate's click point is already inside it.
 	indexed = {id(nodes[candidate.index]): candidate for candidate in clicks if candidate.index is not None}
@@ -1265,6 +1366,51 @@ def _drop_click_wrappers(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTr
 			for node_id in chain:
 				if node_id != keep_id:
 					removed.add(unlabeled_ids[node_id].key)
+	# Drop unlabeled generic layout containers wrapping multiple clickable controls when either:
+	# (a) the container spans most of the viewport (clicking its center blindly hits an inner control), or
+	# (b) its clickable descendants partition >=85% of its area and cover its center (e.g. split-button wrappers).
+	post_chain = [c for c in clicks if c.key not in removed and c.index is not None]
+	direct_clickable_descendants: dict[int, list[Candidate]] = defaultdict(list)
+	post_by_id = {id(nodes[c.index]): c for c in post_chain if c.index is not None}
+	for c in post_chain:
+		assert c.index is not None
+		anc = nodes[c.index].parent
+		while anc is not None:
+			if id(anc) in post_by_id:
+				direct_clickable_descendants[id(anc)].append(c)
+				break
+			anc = anc.parent
+	vw, vh = viewport or (0, 0)
+	for nid, container in post_by_id.items():
+		if (
+			container.editable
+			or container.risky_effect
+			or container.is_submit
+			or container.rect is None
+			or container.index is None
+		):
+			continue
+		node = nodes[container.index]
+		if node.tag_name not in _GENERIC_CONTAINER_TAGS or container.role not in _GENERIC_CONTAINER_ROLES:
+			continue
+		kids = [k for k in direct_clickable_descendants.get(nid, ()) if k.rect is not None and k.index is not None]
+		if len(kids) < 2:
+			continue
+		c_area = container.rect['w'] * container.rect['h']
+		if c_area <= 0:
+			continue
+		has_explicit_label = bool(node.attributes.get('aria-label') or node.attributes.get('aria-labelledby'))
+		oversized = (
+			not has_explicit_label
+			and vw > 0
+			and vh > 0
+			and container.rect['w'] >= 0.6 * vw
+			and container.rect['h'] >= 0.45 * vh
+		)
+		covered = sum(_clipped_area(container.rect, k.rect) for k in kids if k.rect is not None)
+		center_in_child = any(_covers_click(nodes[k.index], node) for k in kids if k.index is not None)
+		if oversized or (not container.name and covered >= 0.85 * c_area and center_in_child):
+			removed.add(container.key)
 	return [candidate for candidate in clicks if candidate.key not in removed]
 
 
@@ -1892,7 +2038,9 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 				candidates['SCROLL_DOWN'].append(field)
 	_audit_unindexed_controls(summary, audit, visible_labels, width, height, detailed_audit)
 	before_wrappers = candidates['CLICK']
-	clicks = candidates['CLICK'] = _drop_click_wrappers(before_wrappers, summary.dom_state.selector_map)
+	clicks = candidates['CLICK'] = _drop_click_wrappers(
+		before_wrappers, summary.dom_state.selector_map, viewport=(width, height)
+	)
 	if len(clicks) < len(before_wrappers):
 		kept = {candidate.key for candidate in clicks}
 		for candidate in before_wrappers:
@@ -1909,6 +2057,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 				)
 	_describe_repeated_controls(clicks, summary.dom_state.selector_map)
 	_describe_unlabeled_icons(clicks, summary.dom_state.selector_map)
+	_describe_toolbar_toggles(clicks, summary.dom_state.selector_map)
 	tabs: list[dict[str, str]] = []
 	for tab in summary.tabs:
 		if tab.target_id != browser_session.agent_focus_target_id:

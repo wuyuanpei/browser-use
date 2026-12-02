@@ -3,11 +3,12 @@
 from unittest.mock import AsyncMock, Mock
 
 from browser_use import Agent
-from browser_use.agent.jev import decision, prompts, pruning, state
+from browser_use.agent.jev import decision, prompts, pruning, rules, state
 from browser_use.agent.jev.views import (
 	Candidate,
 	DelegateSubgoalParams,
 	Handback,
+	JevChecks,
 	JevSettings,
 	SubgoalRun,
 )
@@ -373,3 +374,147 @@ def test_render_handback_reports_candidate_limit_omitted():
 	assert 'Candidate limit omitted 83 visible clickable control(s) on this page.' in text
 	plain = prompts.render_handback(run, False)
 	assert 'Candidate limit omitted' not in plain
+
+
+# ---------------------------------------------------------------------------
+# Iteration 2: Real-site downstream blockers (#12, #26, #31, #68, #90)
+# ---------------------------------------------------------------------------
+
+
+async def test_rich_text_enter_not_blocked_by_publish_button_under_enforce(jev_browser, httpserver, tmp_path):
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		goal='填写文章草稿无序列表，不要发布。',
+		checks=JevChecks(default='enforce'),
+		body="""
+		<div id="editor" role="textbox" aria-label="正文" contenteditable="true"><ul><li><br></li></ul></div>
+		<button type="button" onclick="window.published = true">发布</button>
+		<script>editor.focus(); document.getSelection().collapse(editor.querySelector('li'), 0);</script>
+		""",
+	)
+	executor.runs[-1].params.may_submit = False
+	executor.helpers.text = AsyncMock(return_value='人物要立住')
+	FakeJev(httpserver, [{'operation': 'TYPE_TEXT', 'target': '正文'}, {'operation': 'PRESS_ENTER'}])
+	try:
+		assert (await routed(agent)).model_output is not None
+		res = await routed(agent)
+		assert res.model_output is not None, executor.runs[-1].handback
+		assert await browser_eval(jev_browser, "editor.querySelectorAll('li').length") == 2
+		assert await browser_eval(jev_browser, 'window.published === true') is False
+	finally:
+		await close_driver(agent)
+
+
+def test_enter_effect_still_guards_chat_send_button():
+	chat = Candidate(key='1', kind='element', role='textbox', name='消息', editable=True, rich_text=True)
+	send_btn = Candidate(key='2', kind='element', role='button', name='发送', risky_effect='send')
+	pub_btn = Candidate(key='3', kind='element', role='button', name='发布', risky_effect='publish')
+	assert rules.enter_effect(chat, [send_btn]) == ('send', send_btn)
+	assert rules.enter_effect(chat, [pub_btn]) is None
+
+
+async def test_spa_hash_mutation_during_type_still_verifies_typed_text(jev_browser, httpserver, tmp_path):
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body="""
+		<div id="compose" role="textbox" aria-label="输入正文" contenteditable="true" style="width:400px;height:120px"></div>
+		<script>
+			compose.addEventListener('input', () => {
+				if (!location.hash.includes('mailid=')) {
+					location.hash = '#/compose?mailid=ZD0002_test';
+				}
+			});
+		</script>
+		""",
+	)
+	executor.helpers.text = AsyncMock(return_value='奥创：这是一封')
+	FakeJev(httpserver, [{'operation': 'TYPE_TEXT', 'target': '输入正文'}, {'operation': 'STEP_DONE'}])
+	try:
+		await routed(agent)
+		await routed(agent)
+		rec = executor.runs[-1].executed_actions[0]
+		assert rec.status == 'executed_ok', rec.error
+		assert rec.verified is True
+	finally:
+		await close_driver(agent)
+
+
+async def test_unlabeled_full_page_and_split_button_wrappers_dropped_with_dropdown_hint(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/wrappers',
+		"""
+		<style>
+			.page-container { width: 100vw; height: 90vh; position: relative; }
+			.toolbar { display: flex; gap: 8px; padding: 10px; }
+			.xmail-ui-split-btn { display: flex; width: 44px; height: 28px; cursor: pointer; }
+			.ui-split-btn-left { width: 28px; height: 28px; cursor: pointer; }
+			.ui-split-btn-right { width: 16px; height: 28px; cursor: pointer; }
+		</style>
+		<div id="page-wrap" class="page-container" onclick="window.bgClick = true">
+			<div class="toolbar" role="toolbar">
+				<div id="split-wrap" class="xmail-ui-split-btn" onclick="window.splitClick = true">
+					<div id="color-apply" class="ui-split-btn-left" onclick="window.applyColor = true">
+						<svg width="16" height="16"><rect width="16" height="16"/></svg>
+					</div>
+					<div id="color-drop" class="ui-split-btn-right" onclick="window.openPalette = true">
+						<svg width="10" height="10"><path d="M1 3 L5 7 L9 3"/></svg>
+					</div>
+				</div>
+				<button type="button" id="submit-btn" onclick="window.submitted = true">确定</button>
+			</div>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	clicks = obs.candidates['CLICK']
+	ids = {
+		summary.dom_state.selector_map[c.index].attributes.get('id')
+		for c in clicks
+		if c.index is not None
+	}
+	assert 'page-wrap' not in ids
+	assert 'split-wrap' not in ids
+	assert {'color-apply', 'color-drop', 'submit-btn'} <= ids
+	drop = next(c for c in clicks if c.index is not None and summary.dom_state.selector_map[c.index].attributes.get('id') == 'color-drop')
+	assert drop.context.get('icon_hint') == 'dropdown'
+
+
+async def test_toolbar_toggle_buttons_expose_pressed_state_from_css_in_js_classes(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/toolbar-toggle',
+		"""
+		<style>
+			.css-off { color: #444; background: transparent; width: 32px; height: 32px; }
+			.css-on { color: #056de8; background: #e8f2ff; width: 32px; height: 32px; }
+		</style>
+		<div class="toolbar-section" role="toolbar">
+			<button id="b-bold" type="button" aria-label="加粗" class="Button ToolbarButton css-off"><svg width="14" height="14"></svg></button>
+			<button id="b-italic" type="button" aria-label="斜体" class="Button ToolbarButton css-off"><svg width="14" height="14"></svg></button>
+			<button id="b-strike" type="button" aria-label="删除线" class="Button ToolbarButton css-off"><svg width="14" height="14"></svg></button>
+			<button id="b-list" type="button" aria-label="无序列表" class="Button ToolbarButton css-off"><svg width="14" height="14"></svg></button>
+			<button id="b-quote" type="button" aria-label="引用" class="Button ToolbarButton css-off"><svg width="14" height="14"></svg></button>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary0 = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs0 = await state.observe(jev_browser, summary0, JevSettings(), 1)
+	bold0 = next(c for c in obs0.candidates['CLICK'] if c.name == '加粗')
+	assert not bold0.states.get('pressed')
+
+	await browser_eval(jev_browser, "document.getElementById('b-bold').className = 'Button ToolbarButton css-on'")
+	await browser_eval(jev_browser, "document.getElementById('b-italic').className = 'Button ToolbarButton css-on'")
+	summary1 = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs1 = await state.observe(jev_browser, summary1, JevSettings(), 2)
+	by_name = {c.name: c for c in obs1.candidates['CLICK']}
+	assert by_name['加粗'].states.get('pressed') is True
+	assert by_name['斜体'].states.get('pressed') is True
+	assert by_name['无序列表'].states.get('pressed') is False

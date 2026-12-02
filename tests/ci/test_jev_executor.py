@@ -1970,7 +1970,7 @@ async def test_typing_may_include_votes_for_focusing_the_same_field(jev_browser,
 	try:
 		run = executor.active_run
 		assert run is not None
-		run.params.inputs = 'keyword'
+		run.params.inputs = 'Other=keyword' if case == 'unexpected_newline' else 'keyword'
 		monkeypatch.setattr(executor.helpers, 'text', provide_text)
 		result = await routed(agent)
 		assert not fake.errors

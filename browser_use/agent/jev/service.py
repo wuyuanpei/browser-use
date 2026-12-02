@@ -108,6 +108,15 @@ class _TypedField:
 
 
 @dataclass(frozen=True)
+class _TrackedDate:
+	field: _TypedField
+	action: ActionRecord
+	label: str
+	initial: str
+	value: str
+
+
+@dataclass(frozen=True)
 class _ReviewedClick:
 	document: tuple[str, float, str]
 	node: EnhancedDOMTreeNode
@@ -320,6 +329,7 @@ class JevExecutor:
 		self.pending_record: ActionRecord | None = None
 		self._record_target: Candidate | None = None
 		self._typed_field: _TypedField | None = None
+		self._date_inputs: dict[tuple[str | None, int], _TrackedDate] = {}
 		self._reviewed_click: _ReviewedClick | None = None
 		self._handback_message: str | None = None
 		self._source: _SOURCE = 'llm'
@@ -632,6 +642,7 @@ class JevExecutor:
 			rejected_fingerprint=previous.handback.fingerprint if rejected and previous and previous.handback else None,
 		)
 		self.runs.append(run)
+		self._date_inputs.clear()
 		previous_reason = previous.handback.reason if previous and previous.handback else None
 		if policy == 'smart':
 			if run.review_delegation and declared is None:
@@ -817,6 +828,7 @@ class JevExecutor:
 		*,
 		navigation: list[dict[str, Any]] | None = None,
 		alignment_attempts: list[dict[str, Any]] | None = None,
+		reverted_inputs: list[str] | None = None,
 	) -> RouteResult:
 		reason, detail = stop
 		self._finish_escalation('handed_back')
@@ -827,6 +839,7 @@ class JevExecutor:
 			fingerprint=obs.fingerprint if obs else None,
 			evidence_key=self._evidence_key if obs else None,
 			new_text=run.new_text.copy(),
+			reverted_inputs=reverted_inputs or [],
 			operation=choice.operation if choice else None,
 			operation_probability=choice.operation_probability if choice else None,
 			target_label=choice.target.element()[:120] if choice and choice.target else None,
@@ -859,7 +872,8 @@ class JevExecutor:
 			'handback',
 			self.step,
 			run_id=run.id,
-			**result.model_dump(exclude={'step'}),
+			**result.model_dump(exclude={'step', 'reverted_inputs'}),
+			**({'reverted_inputs': reverted_inputs} if reverted_inputs else {}),
 			**({'observed_navigation': navigation} if navigation else {}),
 			actions_used=len(run.executed_actions),
 			actions_discarded=sum(r.status == 'discarded' for r in run.actions),
@@ -1456,7 +1470,7 @@ class JevExecutor:
 
 	def _enter_field(self, summary: BrowserStateSummary, obs: Observation) -> Candidate | None:
 		typed = self._typed_field
-		if typed is None or typed.document != state.captured_document(summary):
+		if typed is None or typed.document != state.captured_document(summary) or state.is_date_input(typed.node):
 			return None
 		for candidate in obs.candidates['TYPE_TEXT']:
 			if candidate.index is None or not candidate.states.get('focused'):
@@ -1808,6 +1822,11 @@ class JevExecutor:
 			self._seen_evidence.add(key)
 			run.new_evidence = True
 		await self._complete_record(run, obs, browser_state_summary, previous)
+		reverted_inputs = await self._check_reverted_dates(browser_state_summary)
+		if reverted_inputs:
+			run.applied = any(action.applied for action in run.executed_actions)
+			detail = 'The page reverted the entered date in: ' + ', '.join(reverted_inputs)
+			return self._handback(run, ('action_error', detail), obs, reverted_inputs=reverted_inputs)
 		if (scroll := obs.scroll_observation) and scroll.page_suppressed:
 			self.trace.write(
 				'scroll_page_suppressed',
@@ -2153,7 +2172,7 @@ class JevExecutor:
 			record.status = 'discarded'
 			self._emit_result()
 
-	def on_executed(self, agent: 'Agent', results: list[ActionResult]):
+	async def on_executed(self, agent: 'Agent', results: list[ActionResult]):
 		self._planner_page_action = False
 		if self._source == 'llm':
 			output = agent.state.last_model_output
@@ -2191,11 +2210,55 @@ class JevExecutor:
 			error = result.extracted_content or 'Dropdown selection failed'
 		record.status = 'executed_failed' if error else 'executed_ok'
 		record.error = error
+		if error and record.operation == 'TYPE_TEXT':
+			record.verified = False
 		if not error and record.operation == 'TYPE_TEXT' and isinstance(index, int):
 			document = state.captured_document(self._routed_observation)
 			summary = self._routed_observation
 			node = summary.dom_state.selector_map.get(index) if summary else None
 			self._typed_field = _TypedField(document, node) if document is not None and node is not None else None
+			if self._typed_field is not None and state.is_date_input(self._typed_field.node):
+				await self._commit_typed_date(self._typed_field, record)
+
+	async def _commit_typed_date(self, field: _TypedField, record: ActionRecord) -> None:
+		browser = self.agent.browser_session
+		if not await state.commit_date_input(browser, field.node, field.document):
+			record.status = 'executed_failed'
+			record.verified = False
+			record.error = 'The focused date input could not be committed.'
+			return
+		value = await state.typed_target_value(browser, field.node)
+		target = self._record_target
+		if value is not None and target is not None:
+			key = (field.node.frame_id, field.node.backend_node_id)
+			self._date_inputs[key] = _TrackedDate(field, record, target.name, target.value or '', value)
+
+	async def _check_reverted_dates(self, summary: BrowserStateSummary) -> list[str]:
+		document = state.captured_document(summary)
+		if document is None:
+			return []
+		reverted = []
+		for key, tracked in list(self._date_inputs.items()):
+			if tracked.field.document[:2] != document[:2]:
+				del self._date_inputs[key]
+				continue
+			current = await state.typed_target_value(self.agent.browser_session, tracked.field.node)
+			if current is not None and current != tracked.value and current in {'', tracked.initial}:
+				tracked.action.verified = False
+				tracked.action.applied = False
+				tracked.action.field_value_changed = False
+				label = f'[{tracked.label}]'
+				reverted.append(label)
+				self.trace.write(
+					'date_input_reverted',
+					self.step,
+					run_id=tracked.action.run_id,
+					action_n=tracked.action.n,
+					verified=False,
+					label=label,
+				)
+				del self._date_inputs[key]
+		return reverted
 
 	async def _complete_record(
 		self, run: SubgoalRun, obs: Observation, summary: BrowserStateSummary, previous: Observation | None

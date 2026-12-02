@@ -1320,7 +1320,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			raise
 		self.state.last_result = result
 		if self._jev is not None:
-			self._jev.on_executed(self, result)
+			await self._jev.on_executed(self, result)
 
 	async def _post_process(self) -> None:
 		"""Handle post-action processing like download tracking and result logging"""

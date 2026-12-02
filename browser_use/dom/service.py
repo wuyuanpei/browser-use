@@ -466,31 +466,35 @@ class DomService:
 						const roles = /^(button|link|tab|menuitem|checkbox|radio|switch|option|combobox|textbox)$/;
 						const events = ['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup'];
 						const explicit = [], inferred = [];
+						const limit = %d;
+						let explicitCount = 0;
 						for (const el of document.querySelectorAll('*')) {
 							try {
 								if (el.matches(native) || roles.test(el.getAttribute('role') || '') ||
 									el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
 								const r = el.getBoundingClientRect();
-								if (r.width < 16 || r.height < 16 || r.width * r.height >= 0.35 * vw * vh ||
-									Math.min(vw, r.right) - Math.max(0, r.left) < 8 ||
-									Math.min(vh, r.bottom) - Math.max(0, r.top) < 8) continue;
+								if (r.width < 16 || r.height < 16 || r.width * r.height >= 0.35 * vw * vh) continue;
 								const style = getComputedStyle(el);
 								if (style.visibility !== 'visible' || style.pointerEvents === 'none') continue;
 								const listeners = typeof getEventListeners === 'function' ? getEventListeners(el) : {};
 								const direct = typeof el.onclick === 'function' || events.some(event => listeners[event]?.length);
+								const react = Object.keys(el).find(k => k.startsWith('__reactProps$') || k.startsWith('__reactEventHandlers$'));
+								const props = react && el[react];
+								const hasHandler = direct ||
+									['onClick', 'onMouseDown', 'onPointerDown'].some(k => typeof props?.[k] === 'function') ||
+									Object.getOwnPropertySymbols(el).some(s => s.description === '_vei' &&
+										(el[s]?.onClick || el[s]?.onMousedown)) || el._vei?.onClick || el._vei?.onMousedown;
+								// Scroll position affects which controls to expose, not whether the page exceeds the listener budget.
+								if (hasHandler && ++explicitCount > limit) return null;
+								if (Math.min(vw, r.right) - Math.max(0, r.left) < 8 ||
+									Math.min(vh, r.bottom) - Math.max(0, r.top) < 8) continue;
 								// An explicit listener may own a nested placeholder link or other native child.
 								if (!direct && el.querySelector('button,a[href],input,select,textarea')) continue;
 								const text = (el.innerText || el.getAttribute('aria-label') || '').trim();
 								if (!(text.length >= 1 && text.length <= 40) && !el.querySelector('svg,img,i,[class*="icon"]')) continue;
-								const react = Object.keys(el).find(k => k.startsWith('__reactProps$') || k.startsWith('__reactEventHandlers$'));
-								const props = react && el[react];
-								if (direct ||
-									['onClick', 'onMouseDown', 'onPointerDown'].some(k => typeof props?.[k] === 'function') ||
-									Object.getOwnPropertySymbols(el).some(s => s.description === '_vei' &&
-										(el[s]?.onClick || el[s]?.onMousedown)) || el._vei?.onClick || el._vei?.onMousedown) {
+								if (hasHandler) {
 									explicit.push(el);
-									if (explicit.length === %d) break;
-								} else if (inferred.length < %d && style.cursor === 'pointer' && el.children.length <= 3 &&
+								} else if (inferred.length < limit && style.cursor === 'pointer' && el.children.length <= 3 &&
 									el.parentElement && getComputedStyle(el.parentElement).cursor !== 'pointer') {
 									inferred.push(el);
 								}
@@ -499,10 +503,10 @@ class DomService:
 							}
 						}
 
-						return explicit.concat(inferred).slice(0, %d);
+						return explicit.concat(inferred).slice(0, limit);
 					})()
 					"""
-					% ((_MAX_JS_CLICK_LISTENER_ELEMENTS,) * 3),
+					% _MAX_JS_CLICK_LISTENER_ELEMENTS,
 					'includeCommandLineAPI': True,  # enables getEventListeners()
 					'returnByValue': False,  # Return object references, not values
 				},

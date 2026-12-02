@@ -252,7 +252,10 @@ async def test_enter_outcome_on_real_form(httpserver: HTTPServer, tmp_path: Path
 	if checks == 'record':
 		assert any(e['name'] == 'risky_action' and e['outcome'] == 'would_block' for e in res.by_event('check'))
 	summary_roles = res.by_event('usage_summary')[-1]['roles']
-	assert summary_roles['risk']['calls'] == int(confirm) and summary_roles['text']['calls'] == 1
+	assert summary_roles['risk']['calls'] == int(confirm) and summary_roles['text']['calls'] == int(page == 'compose')
+	assert [record['source'] for record in res.by_event('text_value_source')] == [
+		'text_helper' if page == 'compose' else 'inputs_literal'
+	]
 	assert summary_roles['planner']['calls'] == 2
 
 

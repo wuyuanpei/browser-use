@@ -1132,6 +1132,7 @@ async def test_repeated_type_text_uses_one_text_helper_and_one_jev_request(jev_b
 		('周报', False, '周报', 0),
 		('周报', True, 'From helper', 1),
 		('主题=甲; 主题=乙', True, 'From helper', 1),
+		('先设置日期，随后输入周报', False, 'From helper', 1),
 	],
 )
 async def test_literal_typing_uses_only_unambiguous_values(

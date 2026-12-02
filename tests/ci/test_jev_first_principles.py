@@ -10,6 +10,7 @@ from browser_use.agent.jev.views import (
 	Handback,
 	JevChecks,
 	JevSettings,
+	Observation,
 	SubgoalRun,
 )
 from tests.ci.conftest import create_mock_llm
@@ -790,3 +791,45 @@ def test_resolve_input_literal_defers_rich_text_with_extra_unmatched_segments_or
 	)
 	assert decision.resolve_input_literal(single_seg_inputs, filled_body, [title, filled_body]) is None
 	assert decision.resolve_input_literal('写好故事的三个', filled_body, [filled_body]) is None
+
+
+def test_operation_target_exposes_pressed_checked_selected_expanded_states():
+	bold = Candidate(key='1', kind='element', role='button', name='加粗', states={'pressed': False})
+	italic = Candidate(key='2', kind='element', role='button', name='斜体', states={'pressed': True})
+	chk = Candidate(key='3', kind='element', role='checkbox', name='两高工作文件', states={'checked': True})
+	mixed = Candidate(key='4', kind='element', role='checkbox', name='司法解释', states={'indeterminate': True})
+	tab = Candidate(key='5', kind='element', role='tab', name='全部', states={'selected': True})
+	menu = Candidate(key='6', kind='element', role='button', name='列表', states={'expanded': True})
+	obs = Observation(
+		step=1,
+		url='https://example.org',
+		title='Editor',
+		scroll={'y': 0},
+		visible_text='Editor',
+		links=[],
+		candidates={'CLICK': [bold, italic, chk, mixed, tab, menu]},
+		tabs=[],
+		can_go_back=False,
+		is_pdf=False,
+		state_error=None,
+		fingerprint='fp',
+	)
+	run = SubgoalRun(
+		id='sg1',
+		identity='id',
+		max_actions=6,
+		started_step=1,
+		params=DelegateSubgoalParams(objective='关闭斜体', completion='斜体关闭'),
+		start_url='https://example.org',
+		start_site='example.org',
+	)
+	q = decision.build_questions(obs, run, ['CLICK'])
+	targets = q['operation']['criteria']['CLICK']['current_targets']
+	assert targets == [
+		'[1] button "加粗"',
+		'[2] button "斜体" (pressed)',
+		'[3] checkbox "两高工作文件" (checked)',
+		'[4] checkbox "司法解释" (indeterminate)',
+		'[5] tab "全部" (selected)',
+		'[6] button "列表" (expanded)',
+	]

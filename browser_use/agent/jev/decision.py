@@ -226,8 +226,14 @@ def _limit_targets(targets: list[Candidate], maximum: int, goal_terms: set[str])
 
 def _operation_target(candidate: Candidate) -> str:
 	label = candidate.element()
+	notes: list[str] = []
 	if candidate.editable and candidate.states.get('focused'):
-		label += ' (editable and already focused)'
+		notes.append('editable and already focused')
+	for state_name in ('pressed', 'checked', 'indeterminate', 'selected', 'expanded'):
+		if candidate.states.get(state_name) is True:
+			notes.append(state_name)
+	if notes:
+		label += f' ({", ".join(notes)})'
 	return label
 
 

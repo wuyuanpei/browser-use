@@ -665,6 +665,7 @@ def test_resolve_input_literal_keeps_goal_parentheses_and_matches_unique_rich_te
 	goal = '标题写方案A（测试版），正文写你好世界。'
 	assert decision.resolve_input_literal('标题=方案A（测试版）；正文=你好世界', title, [title, body], goal=goal) == '方案A（测试版）'
 	assert decision.resolve_input_literal('标题=方案A（测试版）；正文=你好世界', body, [title, body], goal=goal) == '你好世界'
+	assert decision.resolve_input_literal('正文=- 人物要立住', body, [title, body], goal=goal) is None
 
 
 async def test_rich_text_handback_refreshes_format_after_toolbar_or_undo_click(jev_browser, httpserver, tmp_path):

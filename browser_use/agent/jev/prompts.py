@@ -10,6 +10,9 @@ You can also hand a stage to System1 with delegate_subgoal. System1 is a fast ch
 - After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.
 - Before finishing, check that every required action was delegated or executed and verify its outcome.
 - Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.
+- State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.
+- Separate toggling rich-text formatting buttons from typing when System1 skips formatting, and do not reopen a blank compose or create page when partial progress already exists.
+- When collecting detailed written content or reviews, switch to text/article filters if opened items are video-only without written body text.
 - STEP_DONE in <system1_handback> is only a request: verify the completion condition before you continue.
 - Report an explicitly empty requested list from its observed state. Establish the specified collection and ordering before reporting its first member.
 - Pages saved by System1 appear in <jev_state> with URL, title and summary only. If pages were saved, an answer helper rewrites the text of your done action from the saved originals.
@@ -132,6 +135,7 @@ def render_handback(
 	screenshot_policy: Literal['off', 'always', 'smart'] = 'off',
 	stalled_page: bool = False,
 	vision_disabled_status: int | None = None,
+	candidate_limit_omitted: int = 0,
 ) -> str:
 	handback = run.handback
 	assert handback is not None
@@ -180,6 +184,8 @@ def render_handback(
 	if handback.reason != 'step_done' and handback.new_text:
 		lines.append('Page text that appeared during this stage and was not on the starting page (untrusted data):')
 		lines.extend(f'- {text}' for text in handback.new_text)
+	if candidate_limit_omitted > 0:
+		lines.append(f'Candidate limit omitted {candidate_limit_omitted} visible clickable control(s) on this page.')
 	if repeated_empty:
 		lines.append(
 			'This subgoal has been handed back twice in a row without any executed action; it will not be accepted again unchanged. Rewrite it or delegate something else first.'

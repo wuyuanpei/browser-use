@@ -27,6 +27,9 @@ System1 is a choice model. At each observation it picks one offered operation an
 - After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.
 - Before finishing, check that every required action was delegated or executed and verify its outcome.
 - Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.
+- State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.
+- Separate toggling rich-text formatting buttons from typing when System1 skips formatting, and do not reopen a blank compose or create page when partial progress already exists.
+- When collecting detailed written content or reviews, switch to text/article filters if opened items are video-only without written body text.
 - objective: the current stage only, stated as a result. Never write element indices, selectors, coordinates or click sequences. System1 chooses the controls, and indices change between steps.
 - completion: a condition directly visible on the page.
 - inputs: every value System1 must type or select, spelled exactly as the task requires.

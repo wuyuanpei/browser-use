@@ -296,6 +296,7 @@ class JevExecutor:
 		self._confidence_rechecked: set[str] = set()
 		self._evidence_key: str | None = None
 		self._last_candidate_audit: list[CandidateOmission] = []
+		self._last_candidate_limit_omitted: int = 0
 		self._diagnostic_omissions: list[DiagnosticOmission] = []
 		self._candidate_probe: asyncio.Task[None] | None = None
 		self.pending_record: ActionRecord | None = None
@@ -610,7 +611,7 @@ class JevExecutor:
 			rejected_fingerprint=previous.handback.fingerprint if rejected and previous and previous.handback else None,
 		)
 		self.runs.append(run)
-		self._date_inputs.clear()
+		self._last_candidate_limit_omitted = 0
 		previous_reason = previous.handback.reason if previous and previous.handback else None
 		if policy == 'smart':
 			if run.review_delegation and declared is None:
@@ -864,6 +865,11 @@ class JevExecutor:
 			stalled_page=stalled_page,
 			screenshot_policy=self.settings.screenshot_policy,
 			vision_disabled_status=self._vision_disabled['status'] if self._vision_disabled else None,
+			candidate_limit_omitted=(
+				self._last_candidate_limit_omitted
+				if reason in {'no_effect', 'loop_repeat', 'loop_revisit', 'unable', 'unable_probability'}
+				else 0
+			),
 		)
 		if navigation:
 			links = json.dumps(navigation, ensure_ascii=False)
@@ -1636,13 +1642,17 @@ class JevExecutor:
 		for candidate in obs.candidates['CLICK']:
 			if candidate.key not in kept_clicks:
 				add('CLICK', candidate, 'pruned')
+		limit_omitted = 0
 		for operation in offered:
 			if operation not in selected:
 				continue
 			kept = {candidate.key for candidate in selected[operation]}
 			for candidate in decision._targets(offered_obs, operation, registered):
 				if candidate.key not in kept:
+					if operation == 'CLICK':
+						limit_omitted += 1
 					add(operation, candidate, 'candidate_limit')
+		self._last_candidate_limit_omitted = limit_omitted
 		if omitted and omitted != self._last_candidate_audit:
 			self.trace.write('candidate_audit', self.step, omitted=[row.model_dump() for row in omitted])
 		self._last_candidate_audit = omitted
@@ -1882,6 +1892,22 @@ class JevExecutor:
 		assert choice is not None
 		target = choice.target
 		append = decision.resolve_text_mode(run.params.text_mode, target) == 'append'
+		if (
+			not append
+			and choice.operation == 'TYPE_TEXT'
+			and target is not None
+			and target.rich_text
+			and run.params.text_mode == 'replace'
+			and any(
+				prev.operation == 'TYPE_TEXT'
+				and prev.target_key == target.key
+				and prev.verified is True
+				and prev.bu_action.get('input', {}).get('clear') is True
+				and prev.text != text
+				for prev in run.executed_actions
+			)
+		):
+			append = True
 		bu_action = decision.to_bu_action(choice.operation, target, text, append=append)
 		action = agent.ActionModel.model_validate(bu_action)
 		output = agent.AgentOutput(
@@ -2046,6 +2072,18 @@ class JevExecutor:
 			return
 		value = await state.typed_target_value(browser, field.node)
 		target = self._record_target
+		expected = (record.text or '').strip()
+		if (
+			not state.is_date_range_input(field.node)
+			and expected
+			and value is not None
+			and value.strip() in {'', (target.value or '').strip()}
+			and value.strip() != expected
+		):
+			record.status = 'executed_failed'
+			record.verified = False
+			record.error = 'The date input reverted after commit/blur; check the required date format or select a day from the calendar.'
+			return
 		if value is not None and target is not None:
 			key = (field.node.frame_id, field.node.backend_node_id)
 			self._date_inputs[key] = _TrackedDate(field, record, target.name, target.value or '', value)
@@ -2109,8 +2147,15 @@ class JevExecutor:
 		if record.operation == 'TYPE_TEXT' and record.status == 'executed_ok' and self.settings.verify_typed_text:
 			field = self._typed_field
 			actual = None
-			if field and field.document == state.captured_document(summary):
-				actual = await state.typed_target_value(self.agent.browser_session, field.node)
+			if field:
+				captured = state.captured_document(summary)
+				same_doc = (
+					field.document == captured
+					if captured is not None
+					else await state.same_live_document(self.agent.browser_session, field.document)
+				)
+				if same_doc:
+					actual = await state.typed_target_value(self.agent.browser_session, field.node)
 
 			def normalized_value(value: str) -> str:
 				return ' '.join(re.sub(r'[\u200b-\u200d\ufeff]', '', value).split())
@@ -2122,7 +2167,7 @@ class JevExecutor:
 			navigated = bool(
 				obs.url and not obs.state_error and rules.document_key(obs.url) != rules.document_key(record.url_before)
 			)
-			if not navigated:
+			if not navigated and (current is not None or not obs.state_error):
 				if replace or not expected:
 					record.verified = current == expected
 				else:

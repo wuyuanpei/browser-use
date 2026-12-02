@@ -44,6 +44,11 @@ def _fake_browser_harness_tools(tmp_path: Path, skill_text: str) -> Path:
 		encoding='utf-8',
 	)
 	browser_harness.chmod(0o755)
+	if os.name == 'nt':
+		for script in (uv, browser_harness):
+			script.with_suffix('.cmd').write_text(
+				f'@"{sys.executable}" "%~dp0{script.name}" %*\n', encoding='utf-8', newline='\r\n'
+			)
 	return bin_dir
 
 
@@ -113,6 +118,9 @@ def test_browser_use_cli_installs_browser_harness_package_skill(tmp_path):
 	uv_args = tmp_path / 'uv-args.txt'
 	env = os.environ.copy()
 	env['HOME'] = str(home)
+	env['XDG_CONFIG_HOME'] = str(home / '.config')
+	if os.name == 'nt':
+		env['USERPROFILE'] = str(home)
 	env['PATH'] = os.pathsep.join(part for part in (str(bin_dir), env.get('PATH', '')) if part)
 	env['PYTHONPATH'] = os.pathsep.join(part for part in (str(ROOT), env.get('PYTHONPATH', '')) if part)
 	env['UV_TOOL_INSTALL_ARGS_FILE'] = str(uv_args)

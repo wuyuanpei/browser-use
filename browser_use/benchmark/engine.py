@@ -606,11 +606,8 @@ class BrowserUseRun:
 		self._check_cancelled()
 		upload_fixtures = []
 		if self._chrome is not None:
-			if settings.poc_mode:
-				browser = await self._chrome.begin_case(allow_fixture_upload=True)
-				upload_fixtures = self._chrome.upload_fixtures()
-			else:
-				browser = await self._chrome.begin_case()
+			browser = await self._chrome.begin_case(allow_fixture_upload=True)
+			upload_fixtures = self._chrome.upload_fixtures()
 			mode = settings.execution_mode if settings.jev is not None and self._jev_dir is not None else 'direct'
 			tools = _attached_tools(self._chrome.excluded_tools, mode)
 		else:

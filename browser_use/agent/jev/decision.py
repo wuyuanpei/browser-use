@@ -592,6 +592,24 @@ def _field_label(value: str) -> str:
 	return ''.join(unicodedata.normalize('NFKC', value).casefold().split())
 
 
+_FIELD_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+	('search', 'query', '搜索', '检索', '查找'),
+	('title', 'subject', '标题', '主题'),
+	('recipient', 'to', '收件人'),
+	('comment', 'reply', '评论', '回复'),
+	('body', 'content', '正文', '内容'),
+)
+
+
+def _labels_match(key: str, labels: set[str]) -> bool:
+	if any(key in label or label in key for label in labels):
+		return True
+	for group in _FIELD_SYNONYM_GROUPS:
+		if any(tok in key for tok in group) and any(tok in label for label in labels for tok in group):
+			return True
+	return False
+
+
 def resolve_input_literal(inputs: str | None, target: Candidate, fields: list[Candidate]) -> str | None:
 	if not inputs or not inputs.strip():
 		return None
@@ -605,20 +623,28 @@ def resolve_input_literal(inputs: str | None, target: Candidate, fields: list[Ca
 			target.name,
 			target.placeholder,
 			target.aria_label,
-			*(target.context.get(key) for key in ('section', 'table_row', 'form')),
+			*(target.context.get(key) for key in ('section', 'table_row', 'form', 'field_hint')),
 		)
 		if value and (label := _field_label(value))
 	}
-	matched = []
+	pairs: list[tuple[str, str]] = []
+	matched: list[str] = []
 	for item in re.split(r'[;；\r\n]+', inputs):
 		if not item.strip():
 			continue
 		pair = re.split(r'[=＝]', item, maxsplit=1)
 		if len(pair) != 2 or not (key := _field_label(pair[0])):
 			return None
-		if any(key in label or label in key for label in labels):
-			matched.append(pair[1].strip())
-	return matched[0] if len(matched) == 1 else None
+		val = pair[1].strip()
+		pairs.append((key, val))
+		if _labels_match(key, labels):
+			matched.append(val)
+	if len(matched) == 1:
+		return matched[0]
+	# Single unnamed editable field on the page with a single key=value input (e.g. bare note title input).
+	if not matched and len(pairs) == 1 and len(fields) == 1 and fields[0].key == target.key and not target.name:
+		return pairs[0][1]
+	return None
 
 
 def to_bu_action(

@@ -850,11 +850,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		self._jev.finish_only = False
 		if self._jev.settings.mode == 'isolated':
 			planner_actions = ['delegate_subgoal', 'finish']
-			if (
-				self._jev.settings.poc_mode
-				and self.available_file_paths
-				and 'upload_file' in self.tools.registry.registry.actions
-			):
+			if self.available_file_paths and 'upload_file' in self.tools.registry.registry.actions:
 				planner_actions.append('upload_file')
 			self.PlannerDoneAgentOutput = self._output_model_for_actions(
 				create_model(include_actions=['finish'], page_url=page_url)

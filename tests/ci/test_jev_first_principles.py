@@ -1,0 +1,375 @@
+"""Regression tests for first-principles Jev harness fixes (#12, #26, #31, #33, #52, #68, #90)."""
+
+from unittest.mock import AsyncMock, Mock
+
+from browser_use import Agent
+from browser_use.agent.jev import decision, prompts, pruning, state
+from browser_use.agent.jev.views import (
+	Candidate,
+	DelegateSubgoalParams,
+	Handback,
+	JevSettings,
+	SubgoalRun,
+)
+from tests.ci.conftest import create_mock_llm
+from tests.ci.jev_support import FakeJev, browser_eval, serve_page
+from tests.ci.jev_support import jev_browser as _jev_browser_fixture  # noqa: F401
+from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
+from tests.ci.test_jev_alignment import native_summary, viewport
+from tests.ci.test_jev_executor import close_driver, routed, start_stage
+
+
+# ---------------------------------------------------------------------------
+# P0-1: Snapshot alignment counter-only drift + readback decoupling (#26, #52)
+# ---------------------------------------------------------------------------
+
+
+async def test_enforce_alignment_allows_counter_only_text_churn(monkeypatch):
+	before = viewport(text='Title\n00:01 / 01:30\nBody text')
+	after = viewport(text='Title\n00:02 / 01:30\nBody text')
+	monkeypatch.setattr(state, 'read_visible_text', AsyncMock(side_effect=[before, after]))
+	browser = Mock()
+	summary = native_summary()
+	browser.get_browser_state_summary = AsyncMock(return_value=summary)
+	result = await state.capture_aligned_state(
+		browser, include_recent_events=False, alignment_mode='enforce', include_screenshot=False
+	)
+	assert result is summary
+	assert not result.state_error
+	assert result.jev_viewport == after
+	assert result.jev_alignment_drift is not None
+	browser.update_cached_selector_map.assert_not_called()
+
+
+async def test_typed_readback_does_not_falsely_fail_on_unaligned_observation(jev_browser, httpserver, tmp_path, monkeypatch):
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body='<div id="editor" role="textbox" aria-label="正文" contenteditable="true">写好故事的三个</div>',
+	)
+	run = executor.runs[-1]
+	run.params.text_mode = 'append'
+	run.params.inputs = '关键点'
+	FakeJev(httpserver, [{'operation': 'TYPE_TEXT', 'target': '正文'}])
+	try:
+		step1 = await routed(agent)
+		assert step1.model_output is not None
+		assert await browser_eval(jev_browser, 'editor.innerText') == '写好故事的三个关键点'
+		# Simulate an UnalignedState on the next observation (e.g. non-counter dynamic text churn).
+		unaligned = state.UnalignedState(
+			url=httpserver.url_for('/page'),
+			title='Page',
+			tabs=[],
+			dom_state=state.SerializedDOMState(None, {}),
+			screenshot=None,
+			state_error='Page changed while taking its DOM snapshot. Observe again before choosing an element.',
+			jev_viewport=None,
+			jev_screenshot_deferred=False,
+			alignment_attempts=[{'attempt': 1, 'components': ['text'], 'ignored_components': [], 'text': {'before_changed_lines': 1, 'after_changed_lines': 1}}],
+		)
+		await executor.route(agent, unaligned)
+		(record,) = run.executed_actions
+		assert record.status == 'executed_ok'
+		assert record.error is None
+		assert record.verified is True
+	finally:
+		await close_driver(agent)
+
+
+# ---------------------------------------------------------------------------
+# P0-2: Hidden checkbox proxy binding, tri-state mixed, unlabeled icon dedup (#12, #68, #90)
+# ---------------------------------------------------------------------------
+
+
+async def test_element_plus_zero_rect_checkbox_binds_semantics_and_row_text_to_visible_label(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/cascader',
+		"""
+		<style>
+			.el-cascader-node { display: flex; align-items: center; height: 34px; width: 200px; }
+			.el-checkbox { display: inline-flex; align-items: center; width: 14px; height: 32px; position: relative; }
+			.el-checkbox__inner { display: inline-block; width: 14px; height: 14px; border: 1px solid #999; }
+			.el-checkbox__original { opacity: 0; position: absolute; width: 0; height: 0; margin: 0; }
+		</style>
+		<ul role="menu">
+			<li class="el-cascader-node" role="menuitem" id="row-decision">
+				<label class="el-checkbox" id="lbl-decision">
+					<span class="el-checkbox__input">
+						<span class="el-checkbox__inner" id="inner-decision"></span>
+						<input type="checkbox" class="el-checkbox__original" id="orig-decision" />
+					</span>
+				</label>
+				<span class="el-cascader-node__label">法规性决定</span>
+			</li>
+		</ul>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	checkboxes = [c for c in obs.candidates['CLICK'] if c.role == 'checkbox']
+	assert len(checkboxes) == 1
+	assert checkboxes[0].name == '法规性决定'
+	assert checkboxes[0].rect is not None and checkboxes[0].rect['w'] > 0 and checkboxes[0].rect['h'] > 0
+
+
+async def test_aria_checked_mixed_is_indeterminate_not_checked_true(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/mixed-checkbox',
+		"""
+		<ul>
+			<li role="menuitem">
+				<label><span id="parent-chk" role="checkbox" tabindex="0" aria-checked="mixed"
+					style="display:inline-block;width:14px;height:14px;border:1px solid #000"></span></label>
+				<span>司法解释</span>
+			</li>
+		</ul>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	chk = next(
+		c
+		for c in obs.candidates['CLICK']
+		if c.index is not None and summary.dom_state.selector_map[c.index].attributes.get('id') == 'parent-chk'
+	)
+	assert chk.states.get('indeterminate') is True
+	assert chk.states.get('checked') is not True
+
+
+async def test_unlabeled_concentric_icon_wrappers_collapse_without_merging_siblings(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/toolbar',
+		"""
+		<style>
+			.bar { display: flex; gap: 8px; }
+			.wrap { width: 36px; height: 28px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+			.btn { width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+			.ico { width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+		</style>
+		<div class="bar" role="toolbar">
+			<div class="wrap" id="icon1-wrap" data-tooltip="字体颜色" onclick="window.clicked='color'">
+				<div class="btn" id="icon1-btn"><div class="ico"><svg width="16" height="16"><path d="M0 0h16v16z"/></svg></div></div>
+			</div>
+			<div class="wrap" id="icon2-wrap" onclick="window.clicked='bold'">
+				<div class="btn" id="icon2-btn"><div class="ico"><svg width="16" height="16"><path d="M0 0h16v16z"/></svg></div></div>
+			</div>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	# Each 4-layer icon collapses to 1 candidate; the two sibling icons remain 2 distinct candidates.
+	toolbar_clicks = [c for c in obs.candidates['CLICK'] if c.rect and c.rect['y'] < 60]
+	assert len(toolbar_clicks) == 2
+	assert toolbar_clicks[0].rect['x'] != toolbar_clicks[1].rect['x']
+	assert toolbar_clicks[0].context.get('icon_hint') == '字体颜色'
+
+
+# ---------------------------------------------------------------------------
+# P0-3: Modal occlusion pruning runs even when len(clicks) <= max_candidates (#52)
+# ---------------------------------------------------------------------------
+
+
+async def test_modal_overlay_prunes_occluded_background_cards_under_candidate_limit(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/modal-under-limit',
+		"""
+		<style>
+			html, body { overflow: hidden; height: 600px; margin: 0; }
+			#bg-card { position: absolute; left: 550px; top: 100px; width: 200px; height: 60px; }
+			#backdrop { position: fixed; inset: 0; background: transparent; z-index: 10; }
+			#dialog { position: fixed; left: 50px; top: 50px; width: 400px; height: 300px; background: white; z-index: 20; }
+		</style>
+		<a id="bg-card" href="#card">Background Card</a>
+		<div id="backdrop"></div>
+		<div id="dialog" role="dialog" aria-label="Note detail">
+			<button id="close-btn">Close</button>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	assert len(obs.candidates['CLICK']) <= 200
+	assert 'Background Card' in {c.name for c in obs.candidates['CLICK']}
+	audit = {}
+	filtered, stats = await pruning.prune_click_targets(jev_browser, summary, obs, maximum=200, audit=audit)
+	kept_names = {c.name for c in filtered}
+	assert 'Close' in kept_names
+	assert 'Background Card' not in kept_names
+	assert stats['occluded'] >= 1
+
+
+# ---------------------------------------------------------------------------
+# P1-1: Date commit blur survival & cross-subgoal rollback tracking (#90)
+# ---------------------------------------------------------------------------
+
+
+async def test_single_date_input_detects_blur_revert_immediately(jev_browser, httpserver, tmp_path):
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body="""
+		<div class="el-date-editor"><input id="d1" aria-label="开始日期" type="text"></div>
+		<button type="button" id="other">其他</button>
+		<script>
+			const d1 = document.getElementById('d1');
+			d1.addEventListener('blur', () => { d1.value = ''; });
+		</script>
+		""",
+	)
+	run = executor.runs[-1]
+	run.params.inputs = '2016-04-02'
+	FakeJev(httpserver, [{'operation': 'TYPE_TEXT', 'target': '开始日期'}])
+	try:
+		await routed(agent)
+		assert run.actions[0].status == 'executed_failed'
+		assert run.actions[0].verified is False
+	finally:
+		await close_driver(agent)
+
+
+async def test_date_rollback_tracking_persists_across_subgoals_on_same_document(jev_browser, httpserver, tmp_path):
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body="""
+		<div class="el-date-editor el-range-editor"><input class="el-range-input" id="r1" aria-label="开始日期" type="text"></div>
+		<button type="button" id="next">下一步</button>
+		<script>
+			const r1 = document.getElementById('r1');
+			r1.addEventListener('blur', () => { r1.value = ''; });
+		</script>
+		""",
+	)
+	run1 = executor.runs[-1]
+	run1.params.inputs = '2026-01-01'
+	FakeJev(
+		httpserver,
+		[{'operation': 'TYPE_TEXT', 'target': '开始日期'}, {'operation': 'STEP_DONE'}, {'operation': 'CLICK', 'target': '下一步'}],
+	)
+	try:
+		await routed(agent)  # type into el-range-input (kept focused)
+		await routed(agent)  # STEP_DONE -> handback sg1
+		assert run1.handback and run1.handback.reason == 'step_done'
+		# Start sg2 on the SAME document
+		await executor.delegate(
+			DelegateSubgoalParams(objective='点下一步', completion='已点', reason='继续'),
+			jev_browser,
+		)
+		await routed(agent)  # CLICK 下一步 blurs r1 -> r1 clears to ''
+		await routed(agent)  # Next observation must detect the cross-subgoal date revert!
+		run2 = executor.runs[-1]
+		assert run2.handback and run2.handback.reason == 'action_error'
+		assert run2.handback.reverted_inputs == ['[开始日期]']
+	finally:
+		await close_driver(agent)
+
+
+# ---------------------------------------------------------------------------
+# P1-2: Decouple upload_file from poc_mode (#33)
+# ---------------------------------------------------------------------------
+
+
+async def test_isolated_mode_exposes_upload_file_when_available_file_paths_set_without_poc_mode(tmp_path):
+	sample = tmp_path / 'eval.txt'
+	sample.write_text('hello', encoding='utf-8')
+	agent_with = Agent(
+		task='Upload eval.txt',
+		llm=create_mock_llm(),
+		use_judge=False,
+		available_file_paths=[str(sample)],
+		jev=JevSettings(jev_api_key='test', mode='isolated', poc_mode=False, trace_path=tmp_path / 't1.jsonl'),
+	)
+	agent_without = Agent(
+		task='Read page',
+		llm=create_mock_llm(),
+		use_judge=False,
+		jev=JevSettings(jev_api_key='test', mode='isolated', poc_mode=False, trace_path=tmp_path / 't2.jsonl'),
+	)
+	try:
+		schema_with = agent_with._planner_output_format().model_json_schema()
+		schema_without = agent_without._planner_output_format().model_json_schema()
+		assert 'upload_file' in str(schema_with)
+		assert 'upload_file' not in str(schema_without)
+	finally:
+		await agent_with.eventbus.stop(clear=True, timeout=3)
+		await agent_with._jev.aclose()
+		await agent_without.eventbus.stop(clear=True, timeout=3)
+		await agent_without._jev.aclose()
+
+
+# ---------------------------------------------------------------------------
+# P1-3: Field hints, single-field literal matching, and rich-text multi-segment replace (#52, #31, #26)
+# ---------------------------------------------------------------------------
+
+
+async def test_search_textarea_with_trending_placeholder_retains_field_hint_and_matches_literal(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/xhs-search',
+		'<div class="search-input"><textarea id="search-input-in-feeds" name="aiSearchTextarea" placeholder="朋友圈背景图"></textarea></div>',
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	(field,) = obs.candidates['TYPE_TEXT']
+	assert 'field_hint' in field.context
+	assert 'search' in field.context['field_hint'].lower()
+	assert decision.resolve_input_literal('搜索框=平价粉底液测评', field, [field]) == '平价粉底液测评'
+
+
+def test_multi_field_mismatch_still_defers_to_text_helper():
+	end_date = Candidate(key='687', kind='element', role='textbox', name='结束日期', placeholder='结束日期', editable=True)
+	title = Candidate(key='671', kind='element', role='textbox', name='法律标题', placeholder='法律标题', editable=True)
+	assert decision.resolve_input_literal('法律法规分类=法规性决定', end_date, [title, end_date]) is None
+
+
+async def test_rich_text_replace_mode_appends_second_distinct_segment_in_same_subgoal(jev_browser, httpserver, tmp_path):
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body='<div id="editor" role="textbox" aria-label="正文" contenteditable="true">旧脏正文</div>',
+	)
+	run = executor.runs[-1]
+	run.params.text_mode = 'replace'
+	executor.helpers.text = AsyncMock(side_effect=['第一段', '第二段'])
+	FakeJev(
+		httpserver,
+		[{'operation': 'TYPE_TEXT', 'target': '正文'}, {'operation': 'TYPE_TEXT', 'target': '正文'}],
+	)
+	try:
+		await routed(agent)
+		assert await browser_eval(jev_browser, 'editor.innerText') == '第一段'
+		await routed(agent)
+		assert await browser_eval(jev_browser, 'editor.innerText') == '第一段第二段'
+	finally:
+		await close_driver(agent)
+
+
+def test_render_handback_reports_candidate_limit_omitted():
+	run = SubgoalRun(
+		id='sg1',
+		identity='id-1',
+		params=DelegateSubgoalParams(objective='点击下载按钮', completion='下载按钮已点击', reason='下载文件'),
+		max_actions=10,
+		started_step=1,
+		start_url='https://example.test/doc',
+		start_site='example.test',
+		handback=Handback(reason='unable', detail='target not in candidates', step=4),
+	)
+	text = prompts.render_handback(run, False, candidate_limit_omitted=83)
+	assert 'Candidate limit omitted 83 visible clickable control(s) on this page.' in text
+	plain = prompts.render_handback(run, False)
+	assert 'Candidate limit omitted' not in plain

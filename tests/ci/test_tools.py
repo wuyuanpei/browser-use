@@ -11,6 +11,7 @@ from pytest_httpserver import HTTPServer
 
 from browser_use.agent.views import ActionResult
 from browser_use.browser import BrowserSession
+from browser_use.browser.events import NavigateToUrlEvent
 from browser_use.browser.profile import BrowserProfile
 from browser_use.filesystem.file_system import FileSystem
 from browser_use.tools.service import Tools
@@ -252,22 +253,23 @@ class TestToolsIntegration:
 		assert 'navigate' in excluded_tools.registry.registry.actions
 		assert 'click' in excluded_tools.registry.registry.actions
 
-	async def test_search_action(self, tools, browser_session, base_url):
-		"""Test the search action."""
+	async def test_search_action(self, tools, browser_session, base_url, monkeypatch):
+		"""Check the search URL, then navigate Chromium to the local results fixture."""
 
-		await browser_session.get_current_page_url()
+		def local_search_navigation(*, url, new_tab):
+			assert url == 'https://duckduckgo.com/?q=Python+web+automation'
+			assert new_tab is False
+			return NavigateToUrlEvent(url=f'{base_url}/search?{url.split("?", 1)[1]}', new_tab=new_tab)
 
-		# Execute search action - it will actually navigate to our search results page
+		monkeypatch.setattr('browser_use.tools.service.NavigateToUrlEvent', local_search_navigation)
 		result = await tools.search(query='Python web automation', browser_session=browser_session)
 
-		# Verify the result
 		assert isinstance(result, ActionResult)
+		assert result.error is None
 		assert result.extracted_content is not None
 		assert 'Searched' in result.extracted_content and 'Python web automation' in result.extracted_content
 
-		# For our test purposes, we just verify we're on some URL
-		current_url = await browser_session.get_current_page_url()
-		assert current_url is not None and 'Python' in current_url
+		assert await browser_session.get_current_page_url() == f'{base_url}/search?q=Python+web+automation'
 
 	async def test_done_action(self, tools, browser_session, base_url):
 		"""Test that DoneAction completes a task and reports success or failure."""

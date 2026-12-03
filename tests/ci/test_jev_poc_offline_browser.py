@@ -367,7 +367,7 @@ async def test_dispatch_drops_recycled_label_and_allows_counter_change(jev_brows
 		await close_driver(agent)
 
 
-async def test_later_http_400_degrades_only_the_failed_image_decision(jev_browser, httpserver, tmp_path):
+async def test_later_http_413_degrades_only_the_failed_image_decision(jev_browser, httpserver, tmp_path):
 	fake = _VisionJev(
 		httpserver,
 		[
@@ -381,7 +381,7 @@ async def test_later_http_400_degrades_only_the_failed_image_decision(jev_browse
 		assert (await routed(agent)).model_output
 		httpserver.expect_oneshot_request(
 			'/v1/systemone', method='POST', headers={'TypeSafe-Danger-Zone-Images': 'true'}
-		).respond_with_data(status=400)
+		).respond_with_data(status=413)
 		assert (await routed(agent)).model_output
 		assert not (await routed(agent)).model_output
 		assert executor.runs[-1].handback.reason == 'step_done'
@@ -390,7 +390,7 @@ async def test_later_http_400_degrades_only_the_failed_image_decision(jev_browse
 			(request.mimetype, reply.status_code) for request, reply in httpserver.log if request.path == '/v1/systemone'
 		] == [
 			('multipart/form-data', 200),
-			('multipart/form-data', 400),
+			('multipart/form-data', 413),
 			('application/json', 200),
 			('multipart/form-data', 200),
 		]

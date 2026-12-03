@@ -1069,3 +1069,111 @@ def test_candidate_element_surfaces_color_or_icon_hint_only_when_unnamed():
 	assert swatch.element() == '[1610] div "" color="orange (#ff8800)"'
 	assert icon.element() == '[1520] div "" hint="dropdown"'
 	assert named.element() == '[10] button "保存"'
+
+
+# ---------------------------------------------------------------------------
+# V2 Pillar 2: Execution & Progress Soundness (2A-2B)
+# ---------------------------------------------------------------------------
+
+
+async def test_dispatch_allows_editable_and_checkbox_clicks_while_still_blocking_recycled_buttons(jev_browser, httpserver, tmp_path):
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body="""
+		<ul><li><input id="cb" type="checkbox" value="on" /><span>同意服务协议</span></li></ul>
+		<div id="ed" role="textbox" contenteditable="true" style="width:300px;height:100px;border:1px solid #ccc">已输入的正文内容</div>
+		<button id="btn" type="button">保存</button>
+		""",
+	)
+	FakeJev(
+		httpserver,
+		[
+			{'operation': 'CLICK', 'target': '同意服务协议'},
+			{'operation': 'CLICK', 'target': '已输入的正文内容'},
+			{'operation': 'CLICK', 'target': '保存'},
+		],
+	)
+	try:
+		# 1. Checkbox named from row text with value="on" must NOT be discarded as text-changed.
+		assert (await routed(agent, execute=False)).model_output is not None
+		assert await executor.on_dispatch(agent) is None
+		assert executor.pending_record is not None and executor.pending_record.status == 'dispatched'
+		await executor.on_executed(agent, [state.Observation is not None and __import__('browser_use.agent.views', fromlist=['ActionResult']).ActionResult()])
+		# 2. Editable rich-text div whose innerText changes before dispatch must NOT be discarded.
+		assert (await routed(agent, execute=False)).model_output is not None
+		await browser_eval(jev_browser, "document.getElementById('ed').textContent = '完全不同的草稿内容'")
+		assert await executor.on_dispatch(agent) is None
+		assert executor.pending_record is not None and executor.pending_record.status == 'dispatched'
+		await executor.on_executed(agent, [__import__('browser_use.agent.views', fromlist=['ActionResult']).ActionResult()])
+		# 3. Negative safety: a button whose label genuinely mutates ("保存" -> "删除") MUST still be discarded.
+		assert (await routed(agent, execute=False)).model_output is not None
+		await browser_eval(jev_browser, "document.getElementById('btn').textContent = '删除'")
+		err = await executor.on_dispatch(agent)
+		assert err is not None and err.error and err.error.startswith('The click target text changed')
+	finally:
+		await close_driver(agent)
+
+
+def test_meaningful_fingerprint_distinguishes_unlabeled_matrix_checkbox_and_radio_counts():
+	def make_obs(text: str, clicks: list[Candidate]) -> Observation:
+		return Observation(
+			step=1,
+			url='https://example.org/survey',
+			title='Survey',
+			scroll={'y': 0},
+			visible_text=text,
+			links=[],
+			candidates={'CLICK': clicks},
+			tabs=[],
+			can_go_back=False,
+			is_pdf=False,
+			state_error=None,
+			fingerprint='fp',
+		)
+
+	# 1 checked + 2 unchecked vs 2 checked + 1 unchecked unlabeled checkboxes
+	obs_one = make_obs(
+		'在线 101',
+		[
+			Candidate(key='1', kind='element', role='checkbox', name='', states={'checked': True}),
+			Candidate(key='2', kind='element', role='checkbox', name='', states={'checked': False}),
+			Candidate(key='3', kind='element', role='checkbox', name='', states={'checked': False}),
+		],
+	)
+	obs_two = make_obs(
+		'在线 101',
+		[
+			Candidate(key='1', kind='element', role='checkbox', name='', states={'checked': True}),
+			Candidate(key='2', kind='element', role='checkbox', name='', states={'checked': True}),
+			Candidate(key='3', kind='element', role='checkbox', name='', states={'checked': False}),
+		],
+	)
+	obs_counter_only = make_obs(
+		'在线 102',
+		[
+			Candidate(key='1', kind='element', role='checkbox', name='', states={'checked': True}),
+			Candidate(key='2', kind='element', role='checkbox', name='', states={'checked': False}),
+			Candidate(key='3', kind='element', role='checkbox', name='', states={'checked': False}),
+		],
+	)
+	assert state.meaningful_fingerprint(obs_one) != state.meaningful_fingerprint(obs_two)
+	assert state.meaningful_fingerprint(obs_one) == state.meaningful_fingerprint(obs_counter_only)
+
+	# Switching selected column in a matrix radio row (same 1-checked/1-unchecked count, different table_column)
+	radio_a = make_obs(
+		'Matrix',
+		[
+			Candidate(key='1', kind='element', role='radio', name='', states={'checked': True}, context={'table_row': 'Q1', 'table_column': '满意'}),
+			Candidate(key='2', kind='element', role='radio', name='', states={'checked': False}, context={'table_row': 'Q1', 'table_column': '不满意'}),
+		],
+	)
+	radio_b = make_obs(
+		'Matrix',
+		[
+			Candidate(key='1', kind='element', role='radio', name='', states={'checked': False}, context={'table_row': 'Q1', 'table_column': '满意'}),
+			Candidate(key='2', kind='element', role='radio', name='', states={'checked': True}, context={'table_row': 'Q1', 'table_column': '不满意'}),
+		],
+	)
+	assert state.meaningful_fingerprint(radio_a) != state.meaningful_fingerprint(radio_b)

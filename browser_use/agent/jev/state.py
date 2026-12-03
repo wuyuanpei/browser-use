@@ -739,23 +739,47 @@ async def commit_date_input(browser: BrowserSession, node: EnhancedDOMTreeNode, 
 		return False
 
 
-async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode) -> str | None:
-	return await _read_node_value(
+async def live_click_names(browser: BrowserSession, node: EnhancedDOMTreeNode) -> list[str] | None:
+	raw = await _read_node_value(
 		browser,
 		node,
 		r"""function() {
 			if (!this.isConnected) return null;
+			const names = [];
+			const add = v => { if (typeof v === 'string' && v.trim()) names.push(v); };
 			const labelledBy = (this.getAttribute('aria-labelledby') || '').split(/\s+/)
 				.map(id => this.ownerDocument.getElementById(id)?.textContent || '').join(' ').trim();
-			const labels = Array.from(this.labels || [])
-				.map(label => label.innerText || label.textContent || '').join(' ').trim();
-			const isInputButton = this.tagName === 'INPUT' &&
-				['button', 'submit', 'reset', 'image'].includes((this.type || '').toLowerCase());
-			return labelledBy || labels || this.getAttribute('aria-label') || this.getAttribute('placeholder') ||
-				this.getAttribute('title') || this.getAttribute('alt') || (this.innerText || '').trim() ||
-				(isInputButton ? (this.value || '').trim() : '');
+			add(labelledBy);
+			if (this.labels && this.labels.length) {
+				add(Array.from(this.labels).map(l => l.innerText || l.textContent || '').join(' '));
+			}
+			add(this.getAttribute('aria-label'));
+			add(this.getAttribute('placeholder'));
+			add(this.getAttribute('title'));
+			add(this.getAttribute('alt'));
+			add(this.innerText);
+			if (this.tagName === 'INPUT' && ['button', 'submit', 'reset', 'image'].includes((this.type || '').toLowerCase())) {
+				add(this.value);
+			}
+			return JSON.stringify(names);
 		}""",
 	)
+	if raw is None:
+		return None
+	try:
+		parsed = json.loads(raw)
+	except ValueError:
+		return None
+	if not isinstance(parsed, list):
+		return None
+	return [cleaned for item in parsed if isinstance(item, str) and (cleaned := _clean_label(item, 200))]
+
+
+async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode) -> str | None:
+	names = await live_click_names(browser, node)
+	if names is None:
+		return None
+	return names[0] if names else ''
 
 
 async def still_focused(browser: BrowserSession, node: EnhancedDOMTreeNode, document: tuple[str, float, str]) -> bool:
@@ -1988,18 +2012,28 @@ def progress_lines(text: str) -> list[str]:
 
 def meaningful_fingerprint(obs: Observation) -> str:
 	"""Compare task progress without treating changing counters or DOM IDs as activity."""
-	controls = {
-		json.dumps([c.role, re.sub(r'\d+', '#', c.name), c.href, c.value, _result_states(c)], sort_keys=True)
+	controls = sorted(
+		json.dumps(
+			[
+				c.role,
+				re.sub(r'\d+', '#', c.name),
+				c.href,
+				c.value,
+				_result_states(c),
+				[c.context.get(k) for k in ('row', 'table_row', 'table_column', 'group')],
+			],
+			sort_keys=True,
+		)
 		for items in obs.candidates.values()
 		for c in items
-	}
+	)
 	payload = [
 		rules.document_key(obs.url),
 		obs.title,
 		obs.scroll['y'] // 10,
 		sorted(t['url'] for t in obs.tabs),
 		progress_lines(obs.visible_text),
-		sorted(controls),
+		controls,
 	]
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()[:16]
 

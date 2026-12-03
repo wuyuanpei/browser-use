@@ -1907,11 +1907,17 @@ class JevExecutor:
 					self._emit_result()
 					return ActionResult(error=record.error)
 			target = self._record_target
-			if record.operation == 'CLICK' and target and target.kind == 'element' and target.index is not None:
+			if (
+				record.operation == 'CLICK'
+				and target
+				and target.kind == 'element'
+				and target.index is not None
+				and not (target.editable or target.rich_text)
+			):
 				summary = self._routed_observation
 				node = summary.dom_state.selector_map.get(target.index) if summary else None
-				if node is not None and (live := await state.live_click_name(agent.browser_session, node)):
-					if _live_name_changed(target.name, live):
+				if node is not None and (live_names := await state.live_click_names(agent.browser_session, node)):
+					if all(_live_name_changed(target.name, live) for live in live_names):
 						record.status = 'discarded'
 						record.error = 'The click target text changed before dispatch. Observe the page again.'
 						self._emit_result()

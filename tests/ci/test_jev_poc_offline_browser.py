@@ -267,11 +267,12 @@ async def test_dispatch_drops_recycled_label_and_allows_counter_change(jev_brows
 	try:
 		assert (await routed(agent, execute=False)).model_output
 		await browser_eval(jev_browser, "row.textContent = '广告推广'")
-		assert (await executor.on_dispatch(agent)).error.startswith('The click target text changed')
+		blocked = await executor.on_dispatch(agent)
+		assert blocked is not None and blocked.error is not None and blocked.error.startswith('The click target text changed')
 		assert (await routed(agent, execute=False)).model_output
 		await browser_eval(jev_browser, "inbox.textContent = '收件箱 (4)'")
 		assert await executor.on_dispatch(agent) is None
-		assert executor.pending_record.status == 'dispatched'
+		assert executor.pending_record is not None and executor.pending_record.status == 'dispatched'
 	finally:
 		await close_driver(agent)
 
@@ -293,7 +294,7 @@ async def test_later_http_413_degrades_only_the_failed_image_decision(jev_browse
 		).respond_with_data(status=413)
 		assert (await routed(agent)).model_output
 		assert not (await routed(agent)).model_output
-		assert executor.runs[-1].handback.reason == 'step_done'
+		assert executor.runs[-1].handback is not None and executor.runs[-1].handback.reason == 'step_done'
 		assert not fake.errors
 		assert [
 			(request.mimetype, reply.status_code) for request, reply in httpserver.log if request.path == '/v1/systemone'

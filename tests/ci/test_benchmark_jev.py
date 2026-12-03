@@ -255,7 +255,7 @@ def test_post_action_observation_failure_does_not_replay_an_action(monkeypatch, 
 	run._choose = lambda: pytest.fail('An incomplete observation should not trigger another prediction or action')
 	observations = []
 
-	def observe(phase='step', reason=None):
+	def observe(phase: str = 'step', reason: str | None = None, *, include_preview: bool = True) -> None:
 		observations.append(phase)
 		if len(observations) == 1:
 			raise engine.PageObservationUnavailable('Browser document is unavailable', 'owned-tab')

@@ -121,7 +121,7 @@ class ModelHelpers:
 		return None
 
 	async def summary(self, page: dict, *, original_goal: str = '') -> str:
-		payload = {'page': page}
+		payload: dict[str, Any] = {'page': page}
 		if original_goal:
 			payload['original_goal'] = original_goal
 		response = await asyncio.wait_for(

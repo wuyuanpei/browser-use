@@ -100,6 +100,7 @@ async def test_planner_checks_original_capture_after_leaving_source(httpserver, 
 	assert not fake.errors and history.is_done() and history.is_successful() is daily
 	assert history.final_result() == answer
 	assert predict.await_count == 2
+	assert predict.await_args is not None
 	messages = [m.content for m in predict.await_args.args[0] if isinstance(m.content, str)]
 	evidence = next((m for m in messages if m.startswith('Saved capture evidence')), '')
 	assert evidence, 'Planner must receive the saved original text in its finish decision'

@@ -3,7 +3,7 @@
 import math
 import os
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
@@ -261,12 +261,13 @@ def runtime_settings(
 	except ValueError:
 		raise ValueError('PLANNER_MAX_TOKENS must be a positive integer') from None
 
+	raw_confidence_check = (os.getenv('BROWSER_USE_BENCHMARK_JEV_CONFIDENCE_CHECK', '').strip().lower() or None) if jev else None
 	return RunSettings(
 		profile=profile,
 		execution_mode=mode,
 		screenshot_policy=policy,
 		candidate_pipeline=candidate_pipeline,
-		confidence_check=(os.getenv('BROWSER_USE_BENCHMARK_JEV_CONFIDENCE_CHECK', '').strip().lower() or None) if jev else None,
+		confidence_check=cast(Literal['enforce', 'record'] | None, raw_confidence_check),
 		poc_mode=jev is not None and os.getenv('BROWSER_USE_BENCHMARK_JEV_POC_MODE', '').strip().lower() in {'1', 'true'},
 		record_target_offered=jev is not None
 		and os.getenv('BROWSER_USE_BENCHMARK_JEV_RECORD_TARGET_OFFERED', '').strip().lower() in {'1', 'true'},

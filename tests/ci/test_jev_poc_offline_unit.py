@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -148,9 +149,9 @@ async def test_deferred_screenshot_requires_the_aligned_document(monkeypatch):
 
 @pytest.mark.parametrize(('status', 'disabled'), [(413, False), (400, True), (415, True)])
 def test_missing_reason_and_later_image_rejection(status, disabled):
-	assert DelegateSubgoalParams(objective='Read', completion='Visible').reason == 'Read'
+	assert DelegateSubgoalParams.model_validate({'objective': 'Read', 'completion': 'Visible'}).reason == 'Read'
 	executor = SimpleNamespace(trace=Mock(), usage=Mock(), step=2, _vision_disabled=None)
-	JevExecutor._disable_vision(executor, SimpleNamespace(id='sg1'), status)
+	JevExecutor._disable_vision(cast(Any, executor), cast(Any, SimpleNamespace(id='sg1')), status)
 	assert (executor._vision_disabled is not None) is disabled
 
 
@@ -199,6 +200,7 @@ async def test_finish_distinguishes_omitted_review_from_unverified_requirements(
 		jev=JevSettings(poc_mode=mode, jev_api_key='local-test', trace_path=tmp_path / 'trace.jsonl'),
 	)
 	executor = agent._jev
+	assert executor is not None
 	try:
 		executor.captures.records.append(Mock())
 		result = await agent.tools.registry.execute_action(
@@ -246,6 +248,7 @@ async def test_poc_preserves_planner_result_if_answer_helper_fails(tmp_path):
 		jev=JevSettings(poc_mode=True, jev_api_key='local-test', trace_path=tmp_path / 'trace.jsonl'),
 	)
 	executor = agent._jev
+	assert executor is not None
 	item = SimpleNamespace(
 		result=[result],
 		metadata=SimpleNamespace(step_number=1),
@@ -256,11 +259,14 @@ async def test_poc_preserves_planner_result_if_answer_helper_fails(tmp_path):
 	executor.helpers.answer = AsyncMock(side_effect=RuntimeError('test gateway failure'))
 	try:
 		await executor._finalize_current(
-			SimpleNamespace(
-				history=SimpleNamespace(history=[item]),
-				task=agent.task,
-				browser_session=Mock(agent_focus_target_id='tab'),
-				state=SimpleNamespace(last_result=[result]),
+			cast(
+				Any,
+				SimpleNamespace(
+					history=SimpleNamespace(history=[item]),
+					task=agent.task,
+					browser_session=Mock(agent_focus_target_id='tab'),
+					state=SimpleNamespace(last_result=[result]),
+				),
 			)
 		)
 		executor.helpers.answer.assert_awaited_once()

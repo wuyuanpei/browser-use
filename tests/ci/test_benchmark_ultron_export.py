@@ -251,7 +251,12 @@ def test_paired_summary_applies_timeout_and_reports_all_incomplete_judgments(tmp
 			'batch_kind': 'formal_eval',
 			'counts': {'goal_mismatch_vs_ultron': 5},
 			'cases': [
-				{'case_id': t['id'], 'ultron_case_id': t['ultron_case_id'], 'has_trace': t['ultron_case_id'] != ids[3]}
+				{
+					'case_id': t['id'],
+					'ultron_case_id': t['ultron_case_id'],
+					'has_trace': t['ultron_case_id'] != ids[3],
+					'goal_matches_catalog': True,
+				}
 				for t in TASKS
 				if t.get('ultron_case_id')
 			],
@@ -422,3 +427,37 @@ def test_bu_requires_complete_manifest_and_gates_unknown_latency(tmp_path, capsy
 	with pytest.raises(SystemExit):
 		ultron_summary.main(args + ['--allow-unknown-latency'])
 	assert 'historical_backfill' in capsys.readouterr().err
+
+
+def test_formal_summary_rejects_attempts_that_ran_a_different_goal(tmp_path, capsys):
+	import pytest
+
+	from browser_use.benchmark import ultron_summary
+
+	catalog = {t['id']: t['goal'] for t in ultron_export.aligned_tasks()}
+	same, changed, unknown = '73_xiaoyi_57_2_5', '109_xiaoyi_5_19', '72_xiaoyi_57_2_4'
+	rows = []
+	for case_id, goal in [(same, catalog[same]), (changed, '旧题面：填写就好，不要发布。'), (unknown, None)]:
+		folder = tmp_path / 'runs' / case_id / 'attempt-01'
+		write(folder / 'trace.json', {**({'goal': goal} if goal else {}), 'history': []})
+		rows.append({'case_id': case_id, 'attempt_dir': str(folder), 'elapsed_s': 10})
+	write(tmp_path / 'attempts.json', rows)
+	bu, out = tmp_path / 'bu', tmp_path / 'report'
+	ultron_export.main(['--attempts', str(tmp_path / 'attempts.json'), '--out', str(bu)])
+	cases = {c['ultron_case_id']: c for c in read(bu / 'export_manifest.json')['cases']}
+	assert (cases['57_2_5']['goal_matches_catalog'], cases['5_19']['goal_matches_catalog']) == (True, False)
+	assert cases['57_2_4']['goal_matches_catalog'] is None and cases['57_2_2']['goal_matches_catalog'] is None
+	for uid in cases:
+		write(bu / uid / 'judge.json', {'task_id': uid, 'status': 'success'})
+	args = ['--bu', str(bu), '--out', str(out)]
+	with pytest.raises(SystemExit):
+		ultron_summary.main(args)
+	err = capsys.readouterr().err
+	listed = err.split(': ', 1)[1].split(', ')
+	assert sorted(x.strip() for x in listed) == ['57_2_4', '5_19'] and '--origin' in err
+	assert not out.exists()
+	ultron_summary.main(args + ['--allow-goal-mismatch'])
+	report = read(out / 'summary.json')
+	assert sorted(report['goal_mismatch_case_ids']) == ['57_2_4', '5_19']
+	header = (out / 'summary.md').read_text(encoding='utf-8').split('| 指标')[0]
+	assert '非正式可比' in header and '5_19' in header

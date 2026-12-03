@@ -81,6 +81,7 @@ def markdown(report, sides):
 		lines.extend([report['batch_note'], ''])
 	for label, key in [
 		('真实轨迹耗时未知（历史演练放行）', 'unknown_latency_case_ids'),
+		('执行题面与正式题集不同或未知（非正式可比）', 'goal_mismatch_case_ids'),
 		('执行日期与判据基准日不同', 'run_date_mismatch_ids'),
 	]:
 		if report[key]:
@@ -142,6 +143,13 @@ def markdown(report, sides):
 	return '\n'.join(lines) + '\n'
 
 
+def catalog_match(case):
+	if 'goal_matches_catalog' in case:
+		return case['goal_matches_catalog']
+	executed = case.get('executed_goal')  # Manifests exported before goal_matches_catalog existed.
+	return executed == case.get('catalog_task') if executed else None
+
+
 def bu_manifest(root, tasks):
 	path = root / 'export_manifest.json'
 	manifest = read_json(path)
@@ -183,6 +191,17 @@ def summarize(args):
 		errors.append('--allow-unknown-latency requires a BU historical_backfill manifest')
 	if unknown and not args.allow_unknown_latency:
 		errors.append('BU real attempts with unknown latency: ' + ', '.join(unknown))
+	# A formal score is comparable only if the agent received the catalog question.
+	goal_mismatch = (
+		[c['ultron_case_id'] for c in manifest['cases'] if c['has_trace'] and catalog_match(c) is not True]
+		if manifest.get('batch_kind') == 'formal_eval'
+		else []
+	)
+	if goal_mismatch and not args.allow_goal_mismatch:
+		errors.append(
+			'BU formal attempts whose executed goal differs from the catalog or is unknown '
+			'(check that --origin and --eval-file match the run): ' + ', '.join(goal_mismatch)
+		)
 	if errors:
 		raise ValueError('\n'.join(errors))
 	count = manifest.get('counts', {}).get('goal_mismatch_vs_ultron')
@@ -196,6 +215,7 @@ def summarize(args):
 		batch_note=note,
 		goal_mismatch_vs_ultron=count,
 		unknown_latency_case_ids=unknown,
+		goal_mismatch_case_ids=goal_mismatch,
 		run_date_mismatch_ids=manifest.get('run_date_mismatch_ids', []),
 		warnings=manifest.get('warnings', []),
 	)
@@ -234,6 +254,11 @@ def main(argv=None):
 		'--allow-unknown-latency',
 		action='store_true',
 		help='Allow real attempts with unknown latency in BU historical backfills only.',
+	)
+	parser.add_argument(
+		'--allow-goal-mismatch',
+		action='store_true',
+		help='Score formal attempts whose executed goal differs from the catalog; they are listed as not comparable.',
 	)
 	parser.add_argument('--bu', type=Path)
 	parser.add_argument('--ultron', type=Path)

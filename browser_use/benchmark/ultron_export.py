@@ -380,7 +380,11 @@ def export(args):
 		case = render_case(task, attempt, files, args.include_run_date_header)
 		ultron_task = read_json(archive[uid] / 'result.json')['task'] if uid in archive else None
 		executed = case['executed_goal']
-		case.update(ultron_task=ultron_task, goal_matches_ultron=(executed == ultron_task if executed and ultron_task else None))
+		case.update(
+			ultron_task=ultron_task,
+			goal_matches_ultron=(executed == ultron_task if executed and ultron_task else None),
+			goal_matches_catalog=(executed == task['goal'] if executed else None),
+		)
 		cases.append(case)
 		query = {'ultron': ultron_task, 'catalog': task['goal'], 'executed': executed or task['goal']}[query_source]
 		queries.append({'id': uid, 'task': query})

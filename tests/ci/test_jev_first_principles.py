@@ -1177,3 +1177,39 @@ def test_meaningful_fingerprint_distinguishes_unlabeled_matrix_checkbox_and_radi
 		],
 	)
 	assert state.meaningful_fingerprint(radio_a) != state.meaningful_fingerprint(radio_b)
+
+
+# ---------------------------------------------------------------------------
+# V2 Pillar 3: Precision Guardrails (3A-3B)
+# ---------------------------------------------------------------------------
+
+
+def test_risky_effect_excludes_settings_suffixes_while_guarding_real_submissions():
+	# Non-submission settings/options/help suffixes are safe UI controls.
+	for safe_label in ('发布设置', '发送设置', '发布权限', '发布规则', 'publish settings', 'send options', 'payment config'):
+		assert rules.risky_effect('button', safe_label) is None, safe_label
+	# Real submission / destructive verb+object controls MUST remain guarded!
+	assert rules.risky_effect('button', '发布') == 'publish'
+	assert rules.risky_effect('button', '发布草稿') == 'publish'
+	assert rules.risky_effect('button', '发布文章') == 'publish'
+	assert rules.risky_effect('button', '发送') == 'send'
+	assert rules.risky_effect('button', '发送邮件') == 'send'
+	assert rules.risky_effect('button', '删除记录') == 'delete'
+	assert rules.risky_effect('button', '删除历史') == 'delete'
+	assert rules.risky_effect('button', 'publish now') == 'publish'
+
+
+def test_enter_effect_allows_multiline_document_editors_while_guarding_compact_chat():
+	send_btn = Candidate(key='99', kind='element', role='button', name='发送', risky_effect='send')
+	iframe_body = Candidate(
+		key='1', kind='element', role='textbox', name='iframe body', tag='body', editable=True, rich_text=True, rect={'x': 0, 'y': 0, 'w': 600, 'h': 100}
+	)
+	tall_email_div = Candidate(
+		key='2', kind='element', role='textbox', name='正文', tag='div', editable=True, rich_text=True, rect={'x': 0, 'y': 0, 'w': 600, 'h': 260}
+	)
+	compact_chat = Candidate(
+		key='3', kind='element', role='textbox', name='输入消息', tag='div', editable=True, rich_text=True, rect={'x': 0, 'y': 0, 'w': 400, 'h': 48}
+	)
+	assert rules.enter_effect(iframe_body, [send_btn]) is None
+	assert rules.enter_effect(tall_email_div, [send_btn]) is None
+	assert rules.enter_effect(compact_chat, [send_btn]) == ('send', send_btn)

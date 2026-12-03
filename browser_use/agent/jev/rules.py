@@ -26,6 +26,12 @@ _EFFECT_LABELS = {
 	'booking': ('确认预订', '预订', 'confirm booking', 'book now', 'reserve'),
 }
 _SETTING_NAME = re.compile(r'(?:(?:启用|开启|停用|禁用).+功能|(?:enable|disable) .+)')
+_NON_SUBMISSION_SUFFIX = re.compile(
+	r'^(?:[\s:：\-_/·•]*(?:设置|选项|配置|偏好|权限|规则|规范|说明|帮助)|'
+	r'[\s:：\-_/·•]+(?:settings?|options?|config(?:uration)?|preferences?|permissions?|rules?|help))$',
+	re.IGNORECASE,
+)
+_MULTILINE_EDITOR_MIN_HEIGHT = 140
 SEND_EFFECTS = frozenset({'send', 'publish', 'share'})
 _SITE_FAMILIES = (
 	frozenset({'taobao.com', 'tmall.com'}),
@@ -126,6 +132,8 @@ def risky_effect(role: str, name: str, extra_labels: list[str] | None = None) ->
 					or remainder[0].isspace()
 					or unicodedata.category(remainder[0]).startswith('P')
 				):
+					if remainder and _NON_SUBMISSION_SUFFIX.fullmatch(remainder):
+						return None
 					return effect
 	if _SETTING_NAME.fullmatch(normalized):
 		return 'account_setting'
@@ -140,6 +148,10 @@ def enter_effect(field: Candidate, click_candidates: list[Candidate]) -> tuple[s
 		controls = [c for c in click_candidates if c.form_key == field.form_key and c.risky_effect]
 		controls.sort(key=lambda c: not c.is_submit)
 	else:
+		if field.rich_text and (
+			field.tag in {'body', 'html'} or (field.rect is not None and field.rect['h'] >= _MULTILINE_EDITOR_MIN_HEIGHT)
+		):
+			return None
 		allowed = {'send'} if field.rich_text else SEND_EFFECTS
 		controls = [c for c in click_candidates if c.dialog_key == field.dialog_key and c.risky_effect in allowed]
 	for control in controls:

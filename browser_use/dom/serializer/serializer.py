@@ -452,6 +452,31 @@ class DOMTreeSerializer:
 
 		return self._clickable_cache[cache_key]
 
+	@staticmethod
+	def _visible_text(node: EnhancedDOMTreeNode) -> str:
+		if not node.snapshot_node or not node.is_visible or not node.node_value:
+			return ''
+		text = node.node_value.strip()
+		if len(text) != 1:
+			return text
+		if not text.isalnum():
+			return ''
+
+		# Single-character choices are meaningful near a control, but noisy in ordinary page text.
+		ancestor = node.parent
+		roles = {'radio', 'checkbox', 'option', 'button'}
+		for _ in range(3):
+			if ancestor is None or ancestor.tag_name in {'html', 'body', '#document'}:
+				break
+			if (
+				ancestor.tag_name in {'label', 'button', 'option'}
+				or (ancestor.attributes or {}).get('role', '').lower() in roles
+				or (ancestor.ax_node and (ancestor.ax_node.role or '').lower() in roles)
+			):
+				return text
+			ancestor = ancestor.parent
+		return ''
+
 	def _create_simplified_tree(self, node: EnhancedDOMTreeNode, depth: int = 0) -> SimplifiedNode | None:
 		"""Step 1: Create a simplified tree with enhanced element detection."""
 
@@ -551,11 +576,8 @@ class DOMTreeSerializer:
 				# Return if meaningful or has meaningful children
 				if is_visible or is_scrollable or simplified.children:
 					return simplified
-		elif node.node_type == NodeType.TEXT_NODE:
-			# Include meaningful text nodes
-			is_visible = node.snapshot_node and node.is_visible
-			if is_visible and node.node_value and node.node_value.strip() and len(node.node_value.strip()) > 1:
-				return SimplifiedNode(original_node=node, children=[])
+		elif node.node_type == NodeType.TEXT_NODE and self._visible_text(node):
+			return SimplifiedNode(original_node=node, children=[])
 
 		return None
 
@@ -1164,15 +1186,7 @@ class DOMTreeSerializer:
 		elif node.original_node.node_type == NodeType.TEXT_NODE:
 			# Include visible text that isn't fully covered by another element
 			# painted on top of it (e.g. text underneath an open modal/dropdown).
-			is_visible = node.original_node.snapshot_node and node.original_node.is_visible
-			if (
-				is_visible
-				and not node.ignored_by_paint_order
-				and node.original_node.node_value
-				and node.original_node.node_value.strip()
-				and len(node.original_node.node_value.strip()) > 1
-			):
-				clean_text = node.original_node.node_value.strip()
+			if not node.ignored_by_paint_order and (clean_text := DOMTreeSerializer._visible_text(node.original_node)):
 				formatted_text.append(f'{depth_str}{clean_text}')
 
 		# Process children (for non-shadow elements)

@@ -73,6 +73,22 @@ async def browser_session():
 class TestDOMSerializer:
 	"""Test DOM serializer with complex scenarios."""
 
+	async def test_single_character_control_text_in_planner_dom(self, browser_session: BrowserSession, http_server: HTTPServer):
+		http_server.expect_request('/short-text').respond_with_data(
+			"""
+			<button><span><span>A</span></span></button><div role="option"><span>7</span></div>
+			<label><span>|</span></label><button>·</button>
+			<div>1</div><span>男</span><button><span><span><span>Z</span></span></span></button>
+			<p>Plain text</p>
+			""",
+			content_type='text/html; charset=utf-8',
+		)
+		await browser_session.navigate_to(http_server.url_for('/short-text'))
+		state = await browser_session.get_browser_state_summary(include_screenshot=False)
+		text_lines = {line.strip() for line in state.dom_state.llm_representation().splitlines()}
+		assert {'A', '7', 'Plain text'} <= text_lines
+		assert text_lines.isdisjoint({'|', '·', '1', '男', 'Z'})
+
 	async def test_dom_serializer_with_shadow_dom_and_iframes(self, browser_session, base_url):
 		"""Test DOM serializer extracts elements from shadow DOM, same-origin iframes, and cross-origin iframes.
 

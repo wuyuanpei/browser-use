@@ -80,7 +80,9 @@ async def _delegated(server, tmp_path, monkeypatch, declared, *, checks=None, ch
 	)
 
 	async def observe(_browser, _summary, _settings, step):
-		return obs.model_copy(update={'step': step, 'fingerprint': 'saved' if step == changed_step else obs.fingerprint})
+		if step == changed_step:
+			return obs.model_copy(update={'step': step, 'fingerprint': 'saved', 'visible_text': '草稿\n已更新\n保存\n预览'})
+		return obs.model_copy(update={'step': step})
 
 	monkeypatch.setattr(state, 'observe', observe)
 	monkeypatch.setattr(BrowserSession, 'get_current_page_url', AsyncMock(return_value=obs.url))

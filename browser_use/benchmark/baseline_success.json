@@ -2,6 +2,7 @@
   "task_ids": [
     "11_xiaohongshu_outfits",
     "12_law_advanced_form",
+    "13_tencent_questionnaire",
     "14_baidu_scholar_form",
     "16_xiaoyi_zhihu_hot",
     "17_xiaoyi_jd_reviews",
@@ -14,6 +15,7 @@
     "28_xiaoyi_163_calendar",
     "30_xiaoyi_qq_star",
     "32_xiaoyi_baidu_folder",
+    "33_xiaoyi_baidu_upload",
     "34_xiaoyi_jianguoyun_share",
     "35_xiaoyi_douban_novels",
     "36_xiaoyi_zhihu_columns",
@@ -40,6 +42,7 @@
     "61_xiaoyi_8",
     "63_xiaoyi_10",
     "64_xiaoyi_15_1",
+    "65_xiaoyi_16",
     "66_xiaoyi_17",
     "67_xiaoyi_19_1",
     "69_xiaoyi_57_1_1_2",
@@ -86,23 +89,19 @@
     "95_xiaoyi_3_11"
   ],
   "failed_task_ids": [
-    "13_tencent_questionnaire",
     "15_xiaoyi_weibo_ai",
     "20_xiaoyi_ctrip_hotels",
     "23_xiaoyi_questionnaire_9_16",
-    "33_xiaoyi_baidu_upload",
     "40_xiaoyi_zhihu_answers",
     "51_xiaoyi_5",
     "62_xiaoyi_9",
-    "65_xiaoyi_16",
     "68_xiaoyi_57_1_1_1",
     "80_xiaoyi_57_4_1_1",
     "81_xiaoyi_57_4_1_2",
     "90_xiaoyi_65_7_2",
     "96_xiaoyi_3_12",
     "103_xiaoyi_4_17",
-    "108_xiaoyi_5_13_2",
-    "111_xiaoyi_5_29"
+    "108_xiaoyi_5_13_2"
   ],
   "simple_task_ids": [
     "01_article_open",
@@ -122,17 +121,18 @@
     "116_dense"
   ],
   "site_issue_task_ids": [
-    "31_xiaoyi_baidu_note"
+    "31_xiaoyi_baidu_note",
+    "111_xiaoyi_5_29"
   ],
   "notes": {
-    "13_tencent_questionnaire": "2026-12-03 edc812cf L1复测：访问腾讯问卷后被登录页阻挡（本问卷需要登录后作答），第1-10题未展示与填写，原生与Ultron均判failure。历史验收记录：前十题已填写、后十题为空，未提交。",
+    "13_tencent_questionnaire": "2026-12-03 edc812cf L1补测（Chrome已登录态）：debug一次完成第1-10题填写并保持未提交，原生passed与Ultron均判success（早期未登录run曾被登录页阻挡）。",
     "16_xiaoyi_zhihu_hot": "历史验收记录。三个话题、链接和摘要已交付；最终 verify 请求读取超时，未得到业务判决。2026-12-03 edc812cf 同事Ultron复测已成功。",
     "21_xiaoyi_weibo_profile": "2026-12-03 edc812cf L1复测：昵称、简介、生日及不保存均满足，但性别男未能确认选中；原生final_report判passed，Ultron判partial。",
     "29_xiaoyi_sina_scheduled_mail": "2026-12-03 edc812cf L1复测：定时发信、收件人、正文日期、定时时间均满足，但未启用编辑器有序列表而用纯文本编号输入；原生failed，Ultron判partial。",
-    "33_xiaoyi_baidu_upload": "2026-12-03 edc812cf 同事复测：Windows下将鸿蒙路径映射到本地fixture完成上传，原生passed；Ultron按字面文件路径比对判failure。",
+    "33_xiaoyi_baidu_upload": "2026-12-03 edc812cf 同事复测：测试用例已特意改写为跨平台本地fixture路径映射并完成上传，原生passed；临时Ultron规则仍按字面鸿蒙路径比对判failure，按实际验收结论归入已成功。",
     "36_xiaoyi_zhihu_columns": "2026-11-20 线上复测：实际进入知乎专栏并执行页面上下滚动。独立验收确认前三个推荐专栏的内容数、订阅数和赞同数与页面一致，执行状态为 done。2026-12-03 edc812cf 同事Ultron复测亦通过。",
     "39_xiaoyi_xhs_beauty_topics": "历史验收记录。网页复测目标达成，话题名称、参与数和浏览量与页面一致。2026-12-03 edc812cf 同事Ultron复测已成功。",
-    "40_xiaoyi_zhihu_answers": "2026-12-03 edc812cf 同事复测：知乎问题详情页触发外部站点风控40362（当前请求存在异常，暂时限制访问），Ultron与原生均判failure。",
+    "40_xiaoyi_zhihu_answers": "2026-12-03 edc812cf L1补测：未再遇40362风控，但先误入专栏文章、后续打开的问题并非首页推荐列表首问且返回的3条回答非默认排序前3条，原生与Ultron均判failure。",
     "41_xiaoyi_douyin_workplace": "2026-11-09正式报告：独立业务验收达成且执行done；单次成功不代表稳定率。",
     "42_xiaoyi_zhihu_reading": "2026-11-20 线上复测：从知乎搜索结果核实并交付三本书和对应推荐理由，执行 done，独立验收 met。2026-12-03 edc812cf 同事Ultron复测亦通过。",
     "43_xiaoyi_xhs_draft_count": "2026-11-09正式报告：off首轮失败，smart重试独立验收达成且执行done；保留首轮失败，不代表稳定率或截图因果。",
@@ -143,13 +143,13 @@
     "52_xiaoyi_11": "2026-12-03 edc812cf 同事复测：收集到3条帖子，但主要依赖页面AI汇总/评论区、第3条缺成文测评正文；原生failed，Ultron判partial。",
     "55_xiaoyi_18": "2026-11-26 真实复测；2026-12-03 edc812cf L1复测取得3条正文与点赞数，仅显月日导致原生evidence_insufficient，Ultron按半年从宽原则判success。",
     "57_xiaoyi_22_3": "2026-12-03 edc812cf L1复测：收集了3条抖音热门话题与一句话总结，但仅给热榜页链接未附每条话题对应链接；原生failed，Ultron判partial。",
-    "65_xiaoyi_16": "2026-12-03 edc812cf 同事复测：京东搜索/详情页触发外部频控与403阻拦，未能获取任何评价，Ultron与原生均判failure。",
+    "65_xiaoyi_16": "2026-12-03 edc812cf L1补测：未再遇京东403频控，debug一次打开华为MateBook 14鸿蒙版商品页并采集5条好评，原生passed与Ultron均判success。",
     "77_xiaoyi_57_3_5": "2026-11-18 基线批次 20261118_121220_048。2026-12-03 edc812cf 同事Ultron复测亦通过。",
-    "82_xiaoyi_57_4_8": "2026-12-03 edc812cf 同事复测：139邮箱测试账号已发送文件夹客观上仅有1封邮件（账号前提缺失），Agent完整返回唯一邮件，原生passed，Ultron因不足2封判partial。",
-    "95_xiaoyi_3_11": "2026-12-03 edc812cf 同事复测：取得阅读总数，但账号粉丝量未达创作者中心门槛（粉丝量≥1万或铁粉≥10开放粉丝数据），无法获取本人粉丝阅读数，Ultron判partial。",
+    "82_xiaoyi_57_4_8": "2026-12-03 edc812cf 同事复测：139邮箱测试账号已发送文件夹客观上仅有1封邮件（账号前提缺失），Agent完整返回唯一邮件，原生passed，严格按Ultron判partial。",
+    "95_xiaoyi_3_11": "2026-12-03 edc812cf 同事复测：取得阅读总数，但账号粉丝量未达创作者中心门槛（粉丝量≥1万或铁粉≥10开放粉丝数据），无法获取本人粉丝阅读数，按Ultron判partial。",
     "99_xiaoyi_3_21": "2026-11-26 真实复测；2026-12-03 edc812cf L1复测通过。",
     "100_xiaoyi_3_46": "2026-11-26 标准预算批次；2026-12-03 edc812cf L1复测通过。",
-    "111_xiaoyi_5_29": "2026-12-03 edc812cf 同事复测：夸克网盘无eval_share.txt且账号被提示涉嫌违规封禁，无法完成分享，Ultron与原生均判failure。",
+    "111_xiaoyi_5_29": "2026-12-03 edc812cf 同事复测：夸克网盘缺eval_share.txt且账号涉嫌违规已被封禁无法使用分享功能，归入网页问题组。",
     "31_xiaoyi_baidu_note": "百度网盘笔记网页自身存在标题保存缺陷，单独归入网页问题组。"
   }
 }

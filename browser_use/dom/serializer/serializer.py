@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from browser_use.dom.serializer.clickable_elements import ClickableElementDetector
+from browser_use.dom.serializer.clickable_elements import ClickableElementDetector, single_hidden_check_descendant
 from browser_use.dom.serializer.paint_order import PaintOrderRemover
 from browser_use.dom.utils import cap_text_length
 from browser_use.dom.views import (
@@ -1216,6 +1216,33 @@ class DOMTreeSerializer:
 		return '\n'.join(formatted_text)
 
 	@staticmethod
+	def _wrapped_check_attributes(label: EnhancedDOMTreeNode, missing: set[str]) -> dict[str, str]:
+		"""Expose the hidden native control's state on the label that represents it."""
+		if not missing or 'for' in label.attributes or {'checked', 'aria-checked'}.intersection(label.attributes):
+			return {}
+		if label.ax_node and any(prop.name in {'checked', 'aria-checked'} for prop in label.ax_node.properties or []):
+			return {}
+		control = single_hidden_check_descendant(label, include_shadow_roots=True)
+		if control is None:
+			return {}
+
+		ax_properties = control.ax_node.properties if control.ax_node else None
+		properties = {prop.name: str(prop.value).strip().lower() for prop in ax_properties or []}
+		result = {}
+		if 'role' in missing:
+			result['role'] = control.attributes['type'].lower()
+		if 'checked' in missing:
+			if 'checked' in properties:
+				checked = properties['checked']
+			else:
+				checked = 'false' if control.attributes.get('checked', 'false').lower() == 'false' else 'true'
+			if checked in {'true', 'false', 'mixed'}:
+				result['checked'] = checked
+		if 'disabled' in missing and (properties.get('disabled') == 'true' or 'disabled' in control.attributes):
+			result['disabled'] = 'true'
+		return result
+
+	@staticmethod
 	def _build_attributes_string(node: EnhancedDOMTreeNode, include_attributes: list[str], text: str) -> str:
 		"""Build the attributes string for an element."""
 		attributes_to_include = {}
@@ -1355,7 +1382,11 @@ class DOMTreeSerializer:
 							attributes_to_include['value'] = value_str
 							break
 
-		if not attributes_to_include:
+		wrapped_attributes = {}
+		if node.tag_name == 'label':
+			missing = {'role', 'checked', 'disabled'}.intersection(include_attributes).difference(attributes_to_include)
+			wrapped_attributes = DOMTreeSerializer._wrapped_check_attributes(node, missing)
+		if not attributes_to_include and not wrapped_attributes:
 			return ''
 
 		# Remove duplicate values
@@ -1406,6 +1437,8 @@ class DOMTreeSerializer:
 			if attributes_to_include.get(attr) and attributes_to_include.get(attr, '').strip().lower() == text.strip().lower():
 				del attributes_to_include[attr]
 
+		# A proxy role can match an unrelated literal (e.g. id=checkbox) and must survive deduplication.
+		attributes_to_include.update(wrapped_attributes)
 		if attributes_to_include:
 			# Format attributes, wrapping empty values in quotes for clarity
 			formatted_attrs = []

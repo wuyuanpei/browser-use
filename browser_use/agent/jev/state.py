@@ -36,6 +36,7 @@ from browser_use.agent.jev.views import (
 )
 from browser_use.browser.session import BrowserSession
 from browser_use.browser.views import BrowserStateSummary
+from browser_use.dom.serializer.clickable_elements import single_hidden_check_descendant
 from browser_use.dom.views import EnhancedDOMTreeNode, SerializedDOMState
 
 logger = logging.getLogger(__name__)
@@ -836,49 +837,11 @@ _PROXY_SKIP_TAGS = frozenset(
 _PROXY_SKIP_ROLES = frozenset({'menuitem', 'option', 'treeitem', 'listitem', 'row', 'button', 'link', 'textbox', 'combobox'})
 
 
-def _is_hidden_check_input(node: EnhancedDOMTreeNode) -> bool:
-	if node.tag_name != 'input':
-		return False
-	kind = node.attributes.get('type', 'text').lower()
-	if kind not in {'checkbox', 'radio'}:
-		return False
-	rect = node.absolute_position
-	if rect is None or rect.width <= 0 or rect.height <= 0:
-		return True
-	styles = node.snapshot_node.computed_styles if node.snapshot_node else None
-	if styles and (
-		float(styles.get('opacity') or '1') <= 0
-		or styles.get('display') == 'none'
-		or styles.get('visibility') in {'hidden', 'collapse'}
-	):
-		return True
-	return node.is_visible is False
-
-
-def _single_hidden_check_descendant(scope: EnhancedDOMTreeNode, *, max_depth: int = 3) -> EnhancedDOMTreeNode | None:
-	found: list[EnhancedDOMTreeNode] = []
-	stack: list[tuple[EnhancedDOMTreeNode, int]] = [(child, 1) for child in reversed(scope.children)]
-	while stack:
-		child, depth = stack.pop()
-		if child.tag_name in {'button', 'a', 'select', 'textarea'}:
-			return None
-		if child.tag_name == 'input':
-			if _is_hidden_check_input(child):
-				found.append(child)
-				if len(found) > 1:
-					return None
-			else:
-				return None
-		elif depth < max_depth:
-			stack.extend((grandchild, depth + 1) for grandchild in reversed(child.children))
-	return found[0] if len(found) == 1 else None
-
-
 def _hidden_control_target(node: EnhancedDOMTreeNode) -> EnhancedDOMTreeNode | None:
 	"""Bind a visible <label> or visual checkbox box to its single hidden native checkbox/radio input."""
 	if node.tag_name in _PROXY_SKIP_TAGS or node.attributes.get('role') in _PROXY_SKIP_ROLES:
 		return None
-	if target := _single_hidden_check_descendant(node):
+	if target := single_hidden_check_descendant(node):
 		return target
 	# Custom UI kits often put <span class="...__inner"> beside the hidden <input> inside a <label>.
 	if node.tag_name == 'span' and not _short(node.get_all_children_text(max_depth=2), 20):
@@ -887,7 +850,7 @@ def _hidden_control_target(node: EnhancedDOMTreeNode) -> EnhancedDOMTreeNode | N
 			if parent is None:
 				break
 			if parent.tag_name in {'label', 'span'}:
-				if target := _single_hidden_check_descendant(parent):
+				if target := single_hidden_check_descendant(parent):
 					return target
 				if parent.tag_name == 'label':
 					break

@@ -73,6 +73,51 @@ async def browser_session():
 class TestDOMSerializer:
 	"""Test DOM serializer with complex scenarios."""
 
+	async def test_wrapped_check_controls_in_planner_dom(self, browser_session: BrowserSession, http_server: HTTPServer):
+		http_server.expect_request('/check-controls').respond_with_data(
+			"""
+			<style>label { display: block } .hidden-control { position: absolute; opacity: 0 }</style>
+			<label id="male"><input class="hidden-control" type="radio" name="gender" checked><span>男</span></label>
+			<label id="female"><input class="hidden-control" type="radio" name="gender"><span>女</span></label>
+			<label id="partial"><span id="box">Box<input class="hidden-control" type="checkbox" checked disabled></span></label>
+			<label id="visible"><input id="native" type="checkbox" checked>Visible</label>
+			<label id="explicit" for="other"><input id="other" type="checkbox" hidden checked>Explicit</label>
+			<label id="empty-for" for=""><input type="checkbox" hidden checked>Empty association</label>
+			<label id="multiple"><input type="checkbox" hidden checked><input type="radio" hidden>Multiple</label>
+			<label id="link"><input type="checkbox" hidden checked><a href="#help">Help</a></label>
+			<label id="declared" aria-checked="false"><input type="checkbox" hidden checked>Declared</label>
+			<label id="fallback"><input type="checkbox" hidden checked>Fallback</label>
+			<script>document.querySelector('#partial input').indeterminate = true</script>
+			""",
+			content_type='text/html; charset=utf-8',
+		)
+		await browser_session.navigate_to(http_server.url_for('/check-controls'))
+		state = await browser_session.get_browser_state_summary(include_screenshot=False)
+		lines = state.dom_state.llm_representation().splitlines()
+
+		def element_line(element_id: str) -> str:
+			return next(line for line in lines if f'id={element_id}' in line.split())
+
+		for element_id, selected, name in [('male', 'true', '男'), ('female', 'false', '女')]:
+			line = element_line(element_id)
+			assert '<label ' in line and 'role=radio' in line and f'checked={selected}' in line
+			assert 'disabled=' not in line
+			assert lines[lines.index(line) + 1].strip() == name
+
+		partial = element_line('partial')
+		assert '<label ' in partial and {'role=checkbox', 'checked=mixed', 'disabled=true'} <= set(partial.split())
+		assert 'checked=' not in element_line('box')
+		assert 'checked=true' in element_line('fallback')
+		assert 'checked=true' in element_line('native')
+		assert 'Explicit' in {line.strip() for line in lines}
+		assert all('id=explicit' not in line.split() for line in lines)
+		for element_id in ('visible', 'empty-for', 'multiple', 'link', 'declared'):
+			line = element_line(element_id)
+			assert ' checked=' not in line and ' role=' not in line
+		assert 'aria-checked=false' in element_line('declared')
+		filtered = state.dom_state.llm_representation(include_attributes=['id'])
+		assert all(attribute not in filtered for attribute in (' role=', ' checked=', ' disabled='))
+
 	async def test_single_character_control_text_in_planner_dom(self, browser_session: BrowserSession, http_server: HTTPServer):
 		http_server.expect_request('/short-text').respond_with_data(
 			"""

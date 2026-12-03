@@ -1831,7 +1831,7 @@ async def test_confident_click_operation_checks_the_ambiguous_target_again(jev_b
 async def test_click_review_groups_only_the_same_native_pointer_event(jev_browser, httpserver, tmp_path, monkeypatch, separate):
 	from browser_use.agent.jev import state
 
-	monkeypatch.setattr(state, '_drop_click_wrappers', lambda clicks, _nodes: clicks)
+	monkeypatch.setattr(state, '_drop_click_wrappers', lambda clicks, _nodes, **_kwargs: clicks)
 	step = {'operation': 'CLICK', 'target': {'contains_same_label': 'true'}}
 	fake = FakeJev(httpserver, [{**step, 'target_p': 0.55}, step])
 	width = '50%' if separate else '100%'
@@ -1878,7 +1878,7 @@ async def test_planner_resolves_a_persisting_control_label_split(jev_browser, ht
 	from browser_use.agent.jev import state
 	from browser_use.agent.jev.helpers import ClickTargetReply
 
-	monkeypatch.setattr(state, '_drop_click_wrappers', lambda clicks, _nodes: clicks)
+	monkeypatch.setattr(state, '_drop_click_wrappers', lambda clicks, _nodes, **_kwargs: clicks)
 	step = {'operation': 'CLICK', 'target': {'contains_same_label': 'true'}, 'target_p': 0.55}
 	fake = FakeJev(httpserver, [step, step])
 	url = '<style>.control{cursor:pointer;width:280px;height:32px}.caption{display:block;width:50%;height:32px}</style>'

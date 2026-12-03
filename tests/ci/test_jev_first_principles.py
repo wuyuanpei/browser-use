@@ -1150,3 +1150,49 @@ def test_enter_effect_allows_multiline_document_editors_while_guarding_compact_c
 	assert rules.enter_effect(iframe_body, [send_btn]) is None
 	assert rules.enter_effect(tall_email_div, [send_btn]) is None
 	assert rules.enter_effect(compact_chat, [send_btn]) == ('send', send_btn)
+
+
+# ---------------------------------------------------------------------------
+# V2 Pillar 4: Resilient smart Mode (4B-4C; 4A retired by PR #4 L1-only)
+# ---------------------------------------------------------------------------
+
+
+async def test_capture_deferred_screenshot_allows_counter_only_drift_and_rejects_real_drift(monkeypatch):
+	base = viewport(text='Title\n00:01 / 01:30\nBody')
+	tick = viewport(text='Title\n00:02 / 01:30\nBody')
+	mutated = viewport(text='Title\n00:02 / 01:30\nCompletely new modal')
+	browser = Mock()
+	browser.agent_focus_target_id = 'tab'
+	browser.take_screenshot = AsyncMock(return_value=b'jpg-bytes')
+	summary = native_summary()
+	summary.jev_viewport = base
+
+	# Counter-only text drift (00:01 -> 00:02) succeeds and returns base64 image.
+	monkeypatch.setattr(state, 'read_visible_text', AsyncMock(side_effect=[tick, tick]))
+	encoded = await state.capture_deferred_screenshot(browser, summary, include_regions=True)
+	assert encoded is not None and len(encoded) > 0
+
+	# Negative safety: substantive text drift MUST still reject the deferred screenshot.
+	monkeypatch.setattr(state, 'read_visible_text', AsyncMock(side_effect=[tick, mutated]))
+	assert await state.capture_deferred_screenshot(browser, summary, include_regions=True) is None
+
+
+async def test_capture_aligned_state_waits_briefly_on_same_document_retry_preserving_two_attempts(monkeypatch):
+	v0 = viewport(text='Loading...')
+	v1 = viewport(text='Hydrated content')
+	v2 = viewport(text='Hydrated content')
+	read = AsyncMock(side_effect=[v0, v1, v2])
+	sleeps: list[float] = []
+
+	async def fake_sleep(delay: float):
+		sleeps.append(delay)
+
+	monkeypatch.setattr(state, 'read_visible_text', read)
+	monkeypatch.setattr(state.asyncio, 'sleep', fake_sleep)
+	browser = Mock()
+	s1, s2 = native_summary(), native_summary()
+	browser.get_browser_state_summary = AsyncMock(side_effect=[s1, s2])
+	result = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode='enforce')
+	assert result is s2
+	assert read.await_count == 3
+	assert sleeps == [0.35]

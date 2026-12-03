@@ -356,6 +356,8 @@ async def capture_aligned_state(
 				summary.jev_screenshot_deferred = True
 			return summary
 		rejected.append(comparison)
+		if attempt == 1 and before.get('document') == after.get('document') and before.get('url') == after.get('url'):
+			await asyncio.sleep(0.35)
 		before = after
 
 	# These selectors must not survive a capture made across two versions of the page.
@@ -374,6 +376,13 @@ async def capture_aligned_state(
 	return UnalignedState(**data, alignment_attempts=rejected)
 
 
+def _deferred_screenshot_aligned(viewport: dict[str, Any], sample: dict[str, Any]) -> bool:
+	if _alignment(sample) == _alignment(viewport):
+		return True
+	comparison = _alignment_attempt(1, viewport, sample, viewport.get('url', ''))
+	return bool(sample.get('url')) and _counter_only_text_drift(viewport, sample, comparison)
+
+
 async def capture_deferred_screenshot(
 	browser: BrowserSession, summary: BrowserStateSummary, *, include_regions: bool
 ) -> str | None:
@@ -383,11 +392,11 @@ async def capture_deferred_screenshot(
 	if viewport['target_id'] != browser.agent_focus_target_id:
 		return None
 	before = await read_visible_text(browser, include_regions=include_regions)
-	if _alignment(before) != _alignment(viewport):
+	if not _deferred_screenshot_aligned(viewport, before):
 		return None
 	image = await browser.take_screenshot()
 	after = await read_visible_text(browser, include_regions=include_regions)
-	if _alignment(after) != _alignment(viewport):
+	if not _deferred_screenshot_aligned(viewport, after):
 		return None
 	return b64encode(image).decode('ascii')
 

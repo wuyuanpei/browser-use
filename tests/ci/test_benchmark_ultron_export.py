@@ -103,6 +103,7 @@ def test_adapted_export_matches_local_catalog_and_flags_run_dates(tmp_path):
 			str(root),
 			'--criteria-mode',
 			'ultron-1127-adapted',
+			'--allow-date-anchored-criteria',
 			'--origin',
 			'http://localhost:9000',
 			'--eval-file',
@@ -244,7 +245,18 @@ def test_paired_summary_applies_timeout_and_reports_all_incomplete_judgments(tmp
 			write(
 				root / uid / 'execution_metrics.json', {'latency': {'available': seconds is not None, 'total_seconds': seconds}}
 			)
-	write(bu / 'export_manifest.json', {'batch_kind': 'formal_eval', 'counts': {'goal_mismatch_vs_ultron': 5}, 'cases': []})
+	write(
+		bu / 'export_manifest.json',
+		{
+			'batch_kind': 'formal_eval',
+			'counts': {'goal_mismatch_vs_ultron': 5},
+			'cases': [
+				{'case_id': t['id'], 'ultron_case_id': t['ultron_case_id'], 'has_trace': t['ultron_case_id'] != ids[3]}
+				for t in TASKS
+				if t.get('ultron_case_id')
+			],
+		},
+	)
 	args = ['--bu', str(bu), '--ultron', str(ultron), '--out', str(out)]
 	ultron_summary.main(args)
 	report = read(out / 'summary.json')
@@ -262,3 +274,151 @@ def test_paired_summary_applies_timeout_and_reports_all_incomplete_judgments(tmp
 		ultron_summary.main(['--ultron', str(ultron), '--out', str(tmp_path / 'invalid')])
 	error = capsys.readouterr().err
 	assert ids[1] in error and ids[2] in error and not (tmp_path / 'invalid').exists()
+
+
+def test_unmeasured_attempt_preserves_timing_and_input_provenance(tmp_path):
+	import hashlib
+
+	case_id = '73_xiaoyi_57_2_5'
+	folder = tmp_path / 'batch' / case_id / 'attempt-01'
+	trace = folder / 'trace.json'
+	write(trace, {'goal': '旧题面', 'elapsed_ms': 350000, 'history': []})
+	source = tmp_path / 'attempts.json'
+	write(source, [{'case_id': case_id, 'attempt_dir': str(folder)}])
+	for variant in ('missing', 'no-match', 'matched'):
+		if variant != 'missing':
+			write(
+				folder.parents[1] / 'summary.json',
+				{
+					'attempts': [
+						{'task_id': case_id, 'repeat': 2 if variant == 'no-match' else 1, 'started_at': '2026-11-26T18:00:00Z'}
+					]
+				},
+			)
+			write(folder.parents[1] / 'manifest.json', {'suite_version': 'earlier'})
+		out = tmp_path / variant
+		ultron_export.main(['--attempts', str(source), '--out', str(out)])
+		manifest = read(out / 'export_manifest.json')
+		case = next(c for c in manifest['cases'] if c['has_trace'])
+		metric = read(out / '57_2_5' / 'execution_metrics.json')['latency']
+		assert metric['total_seconds'] is None and metric['available'] is False
+		assert case['elapsed_source'] is None
+		reason = {
+			'missing': 'summary.json not found',
+			'no-match': 'No matching attempt',
+			'matched': 'execution_elapsed_ms missing',
+		}[variant]
+		assert reason in metric['unavailable_reason'] == case['elapsed_unavailable_reason']
+		assert case['executed_suite_version'] == ('unknown' if variant == 'missing' else 'earlier')
+		assert case['input_sha256']['trace.json'] == hashlib.sha256(trace.read_bytes()).hexdigest()
+		assert case['run_date'] == ('2026-11-27' if variant == 'matched' else None)
+		assert manifest['query_source_by_case']['57_2_5'] == 'catalog'
+		assert case['executed_goal'] == '旧题面' and case['catalog_task'] != '旧题面'
+
+
+def test_criteria_dates_compare_to_original_question_and_actual_run_day(tmp_path, capsys):
+	import pytest
+
+	from browser_use.benchmark.tasks import TASKS
+
+	root, out = tmp_path / 'archive', tmp_path / 'out'
+	make_archive(root)
+	ids = ['65_5_2', '65_3_2', '65_7_2', '65_8_2', '65_1_1', '65_3_1', '57_3_1_2']
+
+	def seed(uid, task, description):
+		folder = root / '1' / uid
+		write(folder / 'result.json', {'task': task})
+		p = folder / 'step3_prompt.txt'
+		before, rest = p.read_text(encoding='utf-8').split('判定标准：\n')
+		criteria, tail = rest.split('\n\n## Agent执行轨迹')
+		items = json.loads(criteria)
+		items.append({'description': description})
+		p.write_text(
+			before + '判定标准：\n' + json.dumps(items, ensure_ascii=False) + '\n\n## Agent执行轨迹' + tail, encoding='utf-8'
+		)
+
+	seed(ids[0], '只填11-20题', '跳过1-10，基准日期2026/11/27')
+	seed(ids[1], '只填9-16题', '跳过1-8')
+	seed(ids[2], '填2016年4月2日与8月11号', '2016-04-02 和8月11日')
+	seed(ids[3], '2026年1月1日', '20260101')
+	seed(ids[4], '1980年2月3号', '1980/02/03')
+	seed(ids[5], '2026年8月15号', '2026-08-15')
+	seed('9', '12月1日', '必须是2030-12-01')
+	rows = []
+	for uid, stamp in [(ids[0], '2026-11-26T14:00:00Z'), (ids[-1], '2026-11-26T18:00:00Z')]:
+		task = next(t for t in TASKS if t.get('ultron_case_id') == uid)
+		folder = tmp_path / uid / task['id'] / 'attempt-01'
+		write(folder / 'trace.json', {'goal': '实际题面', 'history': []})
+		write(folder.parents[1] / 'summary.json', {'attempts': [{'task_id': task['id'], 'repeat': 1, 'started_at': stamp}]})
+		rows.append({'case_id': task['id'], 'attempt_dir': str(folder)})
+	source = tmp_path / 'attempts.json'
+	write(source, rows)
+	args = ['--attempts', str(source), '--ultron-trace', str(root), '--criteria-mode', 'ultron-1127-adapted', '--out', str(out)]
+	with pytest.raises(SystemExit):
+		ultron_export.main(args)
+	err = capsys.readouterr().err
+	assert '65_5_2' in err and '57_3_1_2' in err and '--criteria-mode none' in err
+	assert not out.exists()
+	ultron_export.main([*args, '--allow-date-anchored-criteria'])
+	m = read(out / 'export_manifest.json')
+	assert set(m['date_hardcoded_criteria_ids']) == {'65_5_2', '57_3_1_2', '9'}
+	assert m['date_anchored_criteria_allowed'] and m['run_dates'] == ['2026-11-26', '2026-11-27']
+	assert m['run_date_mismatch_ids'] == ['65_5_2'] and '跨日' in ' '.join(m['warnings'])
+
+
+def test_bu_requires_complete_manifest_and_gates_unknown_latency(tmp_path, capsys):
+	import pytest
+
+	from browser_use.benchmark import ultron_summary
+	from browser_use.benchmark.tasks import TASKS
+
+	bu, out = tmp_path / 'bu', tmp_path / 'report'
+	cases = [
+		{'ultron_case_id': t['ultron_case_id'], 'case_id': t['id'], 'has_trace': True} for t in TASKS if t.get('ultron_case_id')
+	]
+	first, second, placeholder = [c['ultron_case_id'] for c in cases[:3]]
+	cases[2]['has_trace'] = False
+	for c in cases:
+		uid = c['ultron_case_id']
+		known = uid not in (first, placeholder)
+		write(bu / uid / 'judge.json', {'status': 'failure' if uid == placeholder else 'success'})
+		write(bu / uid / 'execution_metrics.json', {'latency': {'available': known, 'total_seconds': 2 if known else None}})
+	args = ['--bu', str(bu), '--out', str(out)]
+	with pytest.raises(SystemExit):
+		ultron_summary.main(args)
+	assert 'export_manifest.json' in capsys.readouterr().err
+	manifest = {'batch_kind': 'historical_backfill', 'cases': cases, 'run_date_mismatch_ids': [second], 'warnings': ['跨日测试']}
+	write(bu / 'export_manifest.json', {**manifest, 'cases': cases[1:] + [cases[1]]})
+	with pytest.raises(SystemExit):
+		ultron_summary.main(args)
+	err = capsys.readouterr().err
+	assert first in err and second in err
+	write(bu / 'export_manifest.json', manifest)
+	write(bu / second / 'judge.json', {'status': 'judge_failure'})
+	with pytest.raises(SystemExit):
+		ultron_summary.main(args)
+	err = capsys.readouterr().err
+	assert first in err and second in err and not out.exists()
+	write(bu / second / 'judge.json', {'status': 'partial'})
+	# Older prepared exports labeled post-evaluation elapsed_ms as available.
+	write(
+		bu / first / 'execution_metrics.json',
+		{
+			'latency': {'available': True, 'total_seconds': 350},
+			'sources': [{'kind': 'trace.elapsed_ms_fallback', 'includes_post_execution_eval': True}],
+		},
+	)
+	with pytest.raises(SystemExit):
+		ultron_summary.main(args)
+	assert first in capsys.readouterr().err
+	ultron_summary.main(args + ['--allow-unknown-latency'])
+	report = read(out / 'summary.json')
+	assert report['unknown_latency_case_ids'] == [first]
+	assert report['cases'][0]['bu']['seconds'] is None and report['cases'][0]['bu']['effective_status'] == 'success'
+	assert report['run_date_mismatch_ids'] == [second] and report['warnings'] == ['跨日测试']
+	header = (out / 'summary.md').read_text(encoding='utf8').split('| 指标')[0]
+	assert first in header and second in header and '跨日测试' in header
+	write(bu / 'export_manifest.json', {**manifest, 'batch_kind': 'formal_eval'})
+	with pytest.raises(SystemExit):
+		ultron_summary.main(args + ['--allow-unknown-latency'])
+	assert 'historical_backfill' in capsys.readouterr().err

@@ -12,7 +12,7 @@ from .ultron_export import aligned_tasks, case_directories, json_bytes, read_jso
 STATUSES = ('success', 'partial', 'failure')
 
 
-def read_verdict(folder, uid):
+def read_verdict(folder, uid, side):
 	judge = read_json(folder / 'judge.json')
 	metrics = read_json(folder / 'execution_metrics.json')
 	for artifact in (judge, metrics):
@@ -23,6 +23,9 @@ def read_verdict(folder, uid):
 		raise ValueError(f'invalid judge status {status!r}')
 	latency = metrics['latency']
 	seconds = latency['total_seconds'] if latency['available'] else None
+	# Pre-fix BU exports marked the post-evaluation clock as a measured duration.
+	if side == 'bu' and any(source.get('kind') == 'trace.elapsed_ms_fallback' for source in metrics.get('sources', [])):
+		seconds = None
 	if seconds is not None and (type(seconds) not in (float, int) or not math.isfinite(seconds) or seconds < 0):
 		raise ValueError(f'invalid duration {seconds!r}')
 	over = seconds is not None and seconds > 345
@@ -43,7 +46,7 @@ def read_side(root, ids, errors, side):
 		try:
 			if uid not in folders:
 				raise ValueError('missing judge.json')
-			results[uid] = read_verdict(folders[uid], uid)
+			results[uid] = read_verdict(folders[uid], uid, side)
 		except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
 			errors.append(f'{side}/{uid}: {exc}')
 	return results
@@ -76,6 +79,14 @@ def markdown(report, sides):
 	lines = ['# Ultron 99 题评测汇总', '']
 	if report['batch_note']:
 		lines.extend([report['batch_note'], ''])
+	for label, key in [
+		('真实轨迹耗时未知（历史演练放行）', 'unknown_latency_case_ids'),
+		('执行日期与判据基准日不同', 'run_date_mismatch_ids'),
+	]:
+		if report[key]:
+			lines.extend([f'{label}：' + ', '.join(report[key]), ''])
+	for warning in report['warnings']:
+		lines.extend([warning, ''])
 	lines.extend(['| 指标 | ' + ' | '.join(sides) + ' |', '| --- |' + ' ---: |' * len(sides)])
 	fields = [
 		('主指标', 'main_rate'),
@@ -131,6 +142,30 @@ def markdown(report, sides):
 	return '\n'.join(lines) + '\n'
 
 
+def bu_manifest(root, tasks):
+	path = root / 'export_manifest.json'
+	manifest = read_json(path)
+	if not isinstance(manifest, dict) or not isinstance(manifest.get('cases'), list):
+		raise ValueError(f'{path}: expected cases array')
+	expected = {t['ultron_case_id']: t['id'] for t in tasks}
+	seen = set()
+	problems = []
+	for row in manifest['cases']:
+		uid = row.get('ultron_case_id') if isinstance(row, dict) else None
+		if not isinstance(uid, str) or uid not in expected:
+			problems.append(f'unknown case {uid!r}')
+			continue
+		if uid in seen:
+			problems.append(f'duplicate {uid}')
+		seen.add(uid)
+		if row.get('case_id') != expected[uid] or type(row.get('has_trace')) is not bool:
+			problems.append(f'{uid}: invalid case_id or has_trace')
+	problems.extend(f'missing {uid}' for uid in expected if uid not in seen)
+	if problems:
+		raise ValueError(f'{path}: ' + ', '.join(problems))
+	return manifest
+
+
 def summarize(args):
 	if not (args.bu or args.ultron):
 		raise ValueError('Specify --bu or --ultron')
@@ -138,18 +173,32 @@ def summarize(args):
 	ids = [t['ultron_case_id'] for t in tasks]
 	errors = []
 	sides = {name: read_side(root, ids, errors, name) for name, root in [('bu', args.bu), ('ultron', args.ultron)] if root}
+	manifest = bu_manifest(args.bu, tasks) if args.bu else {}
+	unknown = [
+		c['ultron_case_id']
+		for c in manifest.get('cases', [])
+		if c['has_trace'] and c['ultron_case_id'] in sides['bu'] and sides['bu'][c['ultron_case_id']]['seconds'] is None
+	]
+	if args.allow_unknown_latency and manifest.get('batch_kind') != 'historical_backfill':
+		errors.append('--allow-unknown-latency requires a BU historical_backfill manifest')
+	if unknown and not args.allow_unknown_latency:
+		errors.append('BU real attempts with unknown latency: ' + ', '.join(unknown))
 	if errors:
 		raise ValueError('\n'.join(errors))
-	manifest = {}
-	if args.bu and (args.bu / 'export_manifest.json').is_file():
-		manifest = read_json(args.bu / 'export_manifest.json')
 	count = manifest.get('counts', {}).get('goal_mismatch_vs_ultron')
 	batch = manifest.get('batch_kind')
 	note = '历史回填演练，不能作为新版 99 题正式对标结果。' if batch == 'historical_backfill' else ''
 	if count is not None:
 		note += f'执行题面与 Ultron 原文不同的有 {count} 题。'
 	report: dict = {name: statistics(rows) for name, rows in sides.items()}
-	report.update(batch_kind=batch, batch_note=note, goal_mismatch_vs_ultron=count)
+	report.update(
+		batch_kind=batch,
+		batch_note=note,
+		goal_mismatch_vs_ultron=count,
+		unknown_latency_case_ids=unknown,
+		run_date_mismatch_ids=manifest.get('run_date_mismatch_ids', []),
+		warnings=manifest.get('warnings', []),
+	)
 	references = {row['case_id']: row for row in manifest.get('cases', [])}
 	if args.from_ours_cases or args.attempts:
 		for row in read_json(args.from_ours_cases or args.attempts):
@@ -181,6 +230,11 @@ def summarize(args):
 
 def main(argv=None):
 	parser = argparse.ArgumentParser(description=__doc__)
+	parser.add_argument(
+		'--allow-unknown-latency',
+		action='store_true',
+		help='Allow real attempts with unknown latency in BU historical backfills only.',
+	)
 	parser.add_argument('--bu', type=Path)
 	parser.add_argument('--ultron', type=Path)
 	inputs = parser.add_mutually_exclusive_group()

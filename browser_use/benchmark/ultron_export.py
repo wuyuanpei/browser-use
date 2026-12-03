@@ -1,10 +1,12 @@
 """Export BU benchmark attempts for the Ultron prepared-trace judger."""
 
 import argparse
+import hashlib
 import json
 import math
 import re
 from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -63,12 +65,20 @@ def load_attempts(args, tasks):
 	return attempts, skipped
 
 
-def selected_labels(folder):
+def read_input(path: Path, hashes: dict[str, str]) -> bytes:
+	data = path.read_bytes()
+	hashes[path.name] = hashlib.sha256(data).hexdigest()
+	return data
+
+
+def selected_labels(folder, hashes):
 	labels = {}
 	events = folder / 'jev_trace.jsonl'
 	if events.is_file():
-		with events.open(encoding='utf-8-sig') as stream:
+		digest = hashlib.sha256()
+		with events.open('rb') as stream:
 			for line in stream:
+				digest.update(line)
 				if not line.strip():
 					continue
 				event = json.loads(line)
@@ -77,6 +87,7 @@ def selected_labels(folder):
 					if step in labels:
 						raise ValueError(f'{events}: ambiguous execute event for step {step}')
 					labels[step] = event.get('target_label')
+		hashes[events.name] = digest.hexdigest()
 	return labels
 
 
@@ -127,34 +138,36 @@ def trace_markdown(history, labels, header):
 	return header + ('\n\n'.join(blocks) or '未记录执行步骤') + '\n'
 
 
-def run_timing(attempt, trace):
+def run_timing(attempt, trace, hashes):
 	folder = attempt.attempt_dir
 	row = {}
+	reason = 'No run artifacts.'
 	if folder is not None:
 		summary = folder.parent.parent / 'summary.json'
+		reason = 'summary.json not found.'
 		if summary.is_file():
 			repeat = folder.name.removeprefix('attempt-')
-			candidates = [r for r in read_json(summary)['attempts'] if r['task_id'] == attempt.case_id]
+			candidates = [r for r in json.loads(read_input(summary, hashes))['attempts'] if r['task_id'] == attempt.case_id]
 			if repeat.isdigit():
 				candidates = [r for r in candidates if str(r.get('repeat')) == str(int(repeat))]
 			if len(candidates) > 1:
 				raise ValueError(f'Ambiguous attempt in {summary}: {attempt.case_id}/{folder.name}')
 			row = next(iter(candidates), {})
+			reason = 'execution_elapsed_ms missing in summary row.' if row else 'No matching attempt in summary.json.'
 		for source, value, scale in [
 			('manifest', attempt.execution_elapsed_ms, 1000),
 			('manifest', attempt.elapsed_s, 1),
 			('trace.execution_elapsed_ms', trace.get('execution_elapsed_ms'), 1000),
 			('run_summary.execution_elapsed_ms', row.get('execution_elapsed_ms'), 1000),
-			('trace.elapsed_ms_fallback', trace.get('elapsed_ms'), 1000),
 		]:
 			if value is not None:
 				if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
 					raise ValueError(f'Invalid elapsed time for {attempt.case_id}: {value}')
-				return value / scale, source, row
-	return None, None, row
+				return value / scale, source, row, None
+	return None, None, row, reason
 
 
-def execution_metrics(uid, trace, elapsed, source, run_row, has_trace):
+def execution_metrics(uid, trace, elapsed, source, run_row, has_trace, unavailable_reason):
 	usage = trace.get('token_usage') or {}
 	roles = trace.get('jev_usage_by_role') or {}
 
@@ -182,9 +195,7 @@ def execution_metrics(uid, trace, elapsed, source, run_row, has_trace):
 			'started_at': run_row.get('started_at'),
 			'ended_at': run_row.get('execution_ended_at'),
 			'components_seconds': {},
-			'unavailable_reason': None
-			if elapsed is not None
-			else ('Execution timing unavailable.' if has_trace else 'No run artifacts.'),
+			'unavailable_reason': unavailable_reason,
 		},
 		'tokens': {
 			'available': available,
@@ -206,7 +217,7 @@ def execution_metrics(uid, trace, elapsed, source, run_row, has_trace):
 			'basis': 'Execution roles and history excluding delegate_subgoal.' if has_trace else None,
 			'unavailable_reason': None if has_trace else 'No run artifacts.',
 		},
-		'sources': ([{'kind': source, 'includes_post_execution_eval': source == 'trace.elapsed_ms_fallback'}] if source else [])
+		'sources': ([{'kind': source, 'includes_post_execution_eval': False}] if source else [])
 		+ ([{'kind': 'trace.token_usage', 'cache_read_basis': 'other_cached_input_tokens'}] if usage else []),
 	}
 
@@ -214,17 +225,28 @@ def execution_metrics(uid, trace, elapsed, source, run_row, has_trace):
 def render_case(task, attempt, files, include_header):
 	uid = task['ultron_case_id']
 	folder = attempt.attempt_dir
-	trace = read_json(folder / 'trace.json') if folder is not None else {}
-	elapsed, source, run_row = run_timing(attempt, trace)
+	hashes = {}
+	trace = json.loads(read_input(folder / 'trace.json', hashes)) if folder is not None else {}
+	elapsed, source, run_row, reason = run_timing(attempt, trace, hashes)
+	version = trace.get('suite_version') or run_row.get('suite_version')
+	if folder is not None and not version:
+		manifest = folder.parent.parent / 'manifest.json'
+		if manifest.is_file():
+			version = json.loads(read_input(manifest, hashes)).get('suite_version')
+	run_date = None
+	if started := run_row.get('started_at'):
+		beijing = timezone(timedelta(hours=8))
+		stamp = datetime.fromisoformat(started)
+		run_date = (stamp if stamp.tzinfo else stamp.replace(tzinfo=beijing)).astimezone(beijing).date().isoformat()
 	header = ''
 	if include_header and run_row.get('started_at'):
 		header = f'执行时间: {run_row["started_at"]} — {run_row.get("execution_ended_at") or "未知"}\n\n'
 	answer = b''
 	if folder is not None:
-		markdown = trace_markdown(trace['history'], selected_labels(folder), header)
+		markdown = trace_markdown(trace['history'], selected_labels(folder, hashes), header)
 		result = folder / 'result.md'
 		if result.is_file():
-			answer = result.read_bytes()
+			answer = read_input(result, hashes)
 	else:
 		markdown = '未执行：无运行产物\n'
 	has_answer = bool(answer.decode('utf-8-sig').strip())
@@ -232,7 +254,7 @@ def render_case(task, attempt, files, include_header):
 		files[Path(uid, 'answer.md')] = answer
 	files[Path(uid, 'trace.md')] = markdown.encode()
 	files[Path(uid, 'execution_metrics.json')] = json_bytes(
-		execution_metrics(uid, trace, elapsed, source, run_row, folder is not None)
+		execution_metrics(uid, trace, elapsed, source, run_row, folder is not None, reason)
 	)
 	return {
 		'case_id': task['id'],
@@ -244,6 +266,10 @@ def render_case(task, attempt, files, include_header):
 		'catalog_task': task['goal'],
 		'elapsed_seconds': elapsed,
 		'elapsed_source': source,
+		'elapsed_unavailable_reason': reason,
+		'run_date': run_date,
+		'executed_suite_version': version or 'unknown',
+		'input_sha256': hashes,
 		'deepseek_verdict': (trace.get('evaluation') or {}).get('verdict', attempt.verdict),
 		'attempt_dir': str(folder) if folder is not None else None,
 	}
@@ -265,13 +291,39 @@ def case_directories(root: Path, ids, markers):
 	return found
 
 
-# The Nov 27 batch includes deadlines anchored to the following day(s).
-RUN_DATE = re.compile(r'(?:11月(?:27|28|29|30)(?:日|号)?|11-(?:27|28|29|30)|202611(?:27|28|29|30))')
+DATE_PATTERN = re.compile(
+	r'(?<!\d)(?:(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]'
+	r'|(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)|(\d{4})(\d{2})(\d{2})(?!\d))'
+)
+
+
+def concrete_dates(text):
+	"""Normalize calendar dates while retaining whether the year was specified."""
+	values = set()
+	for match in DATE_PATTERN.finditer(text):
+		parts = match.groups()
+		year, month, day = next(group for group in (parts[:3], parts[3:6], parts[6:]) if group[1] is not None)
+		try:
+			parsed = date(int(year or 2000), int(month), int(day))
+		except ValueError:
+			continue
+		values.add((int(year) if year else None, parsed.month, parsed.day))
+	return values
+
+
+def adds_calendar_date(criteria, original_task):
+	original = concrete_dates(original_task)
+	for year, month, day in concrete_dates(json.dumps(criteria, ensure_ascii=False)):
+		if not any((month, day) == (m, d) and (year == y or year is None) for y, m, d in original):
+			return True
+	return False
+
+
 OLD_UPLOAD = '/storage/Users/currentUser/appdata/el2/base/com.haitai.htbrowser/haps/eval.txt'
 MIRROR_PREFIX = 'https://40wq4sm89342.vicp.fun/job/WebAgent_Daily_Test/ws/daily_report/resources/'
 
 
-def read_criteria(folder, task, mode, eval_file):
+def read_criteria(folder, task, original_task, mode, eval_file):
 	prompt = (folder / 'step3_prompt.txt').read_text(encoding='utf-8-sig')
 	_, marker, body = prompt.partition('\n判定标准：\n')
 	if not marker:
@@ -280,7 +332,7 @@ def read_criteria(folder, task, mode, eval_file):
 	if not isinstance(criteria, list) or not criteria or not body[end:].startswith('\n\n## Agent执行轨迹'):
 		raise ValueError(f'{folder}: malformed criteria section')
 	category = read_json(folder / 'subjective_score.json')['category']
-	has_date = bool(RUN_DATE.search(json.dumps(criteria, ensure_ascii=False)))
+	has_date = adds_calendar_date(criteria, original_task)
 	if mode == 'ultron-1127-adapted':
 		old = new = None
 		uid = task['ultron_case_id']
@@ -301,7 +353,9 @@ def export(args):
 	tasks = aligned_tasks(args.origin)
 	batch = args.batch_kind or ('historical_backfill' if args.from_ours_cases else 'formal_eval')
 	mode = args.criteria_mode or ('ultron-1127' if batch == 'historical_backfill' else 'none')
-	query_source = args.query_source or ('ultron' if mode == 'ultron-1127' else 'catalog')
+	query_source = args.query_source or ('ultron' if batch == 'historical_backfill' else 'catalog')
+	if mode == 'ultron-1127' and batch != 'historical_backfill':
+		raise ValueError('ultron-1127 requires historical_backfill; use --criteria-mode none for formal evaluation')
 	if (mode != 'none' or query_source == 'ultron') and not args.ultron_trace:
 		raise ValueError('--ultron-trace is required for historical criteria or Ultron query text')
 	if args.from_ours_cases and batch != 'historical_backfill':
@@ -331,10 +385,28 @@ def export(args):
 		query = {'ultron': ultron_task, 'catalog': task['goal'], 'executed': executed or task['goal']}[query_source]
 		queries.append({'id': uid, 'task': query})
 		if mode != 'none':
-			category, criteria, has_date = read_criteria(archive[uid], task, mode, args.eval_file)
+			category, criteria, has_date = read_criteria(archive[uid], task, ultron_task, mode, args.eval_file)
 			analyses.append({'task_id': uid, 'task': query, 'category': category, 'criteria': criteria})
 			if has_date:
 				date_ids.append(uid)
+	if mode == 'ultron-1127-adapted' and date_ids and not args.allow_date_anchored_criteria:
+		raise ValueError(
+			f'Date-anchored criteria in {", ".join(date_ids)}. Use --criteria-mode none or explicitly pass --allow-date-anchored-criteria.'
+		)
+	run_dates = sorted({c['run_date'] for c in cases if c['run_date']})
+	criteria_day = args.criteria_run_date.isoformat()
+	mismatches = [
+		c['ultron_case_id'] for c in cases if c['ultron_case_id'] in date_ids and c['run_date'] and c['run_date'] != criteria_day
+	]
+	warnings = []
+	if batch == 'formal_eval' and len(run_dates) > 1:
+		warnings.append('跨日批次：Step 1 对全部题目使用同一份 context.txt，请核对每题的日期基准。')
+	if batch == 'formal_eval' and query_source == 'executed':
+		changed = [c['ultron_case_id'] for c in cases if c['executed_goal'] and c['executed_goal'] != c['catalog_task']]
+		if changed:
+			warnings.append(
+				'实际执行题面与正式题集不同，本批分数需核对题目等价性后才能用于正式对比。涉及题号 ' + ', '.join(changed)
+			)
 	if analyses:
 		files[Path('query_analysis.json')] = json_bytes(analyses)
 	files[Path('query.json')] = ''.join(json.dumps(q, ensure_ascii=False) + '\n' for q in queries).encode()
@@ -353,14 +425,23 @@ def export(args):
 	files[Path('export_manifest.json')] = json_bytes(
 		{
 			'schema_version': '1.0',
-			'suite_version': VERSION,
+			'exporter_suite_version': VERSION,
 			'batch_kind': batch,
 			'criteria_mode': mode,
 			'query_source': query_source,
+			'query_source_by_case': {
+				q['ultron_case_id']: ('catalog' if query_source == 'executed' and not q['executed_goal'] else query_source)
+				for q in cases
+			},
 			'origin': args.origin,
 			'eval_file': args.eval_file,
 			'counts': counts,
 			'date_hardcoded_criteria_ids': date_ids,
+			'date_anchored_criteria_allowed': bool(args.allow_date_anchored_criteria and mode == 'ultron-1127-adapted'),
+			'criteria_run_date': criteria_day if analyses else None,
+			'run_dates': run_dates,
+			'run_date_mismatch_ids': mismatches,
+			'warnings': warnings,
 			'skipped_unaligned': skipped,
 			'cases': cases,
 		}
@@ -375,7 +456,7 @@ def publish_export(root: Path, files: dict[Path, bytes]):
 	try:
 		lock.mkdir()
 	except FileExistsError as exc:
-		raise ValueError(f'Export already in progress at {root}; use a new --out directory') from exc
+		raise ValueError(f'Export lock exists: {lock}. Remove it manually only after confirming no export is running.') from exc
 	try:
 		if root.exists():
 			for path in root.rglob('*'):
@@ -418,11 +499,22 @@ def main(argv=None):
 		choices=['none', 'ultron-1127', 'ultron-1127-adapted'],
 		help='none omits stored criteria. Supply the actual execution date in the judger Step 1 context.',
 	)
+	parser.add_argument(
+		'--allow-date-anchored-criteria', action='store_true', help='Keep frozen dates when adapting historical criteria.'
+	)
+	parser.add_argument(
+		'--criteria-run-date',
+		type=date.fromisoformat,
+		default=date(2026, 11, 27),
+		help='Reference day of the criteria archive (YYYY-MM-DD); does not rewrite frozen criteria.',
+	)
 	parser.add_argument('--query-source', choices=['ultron', 'catalog', 'executed'])
 	parser.add_argument('--eval-file', default=str(FIXTURE_FILES / 'eval.txt'))
 	parser.add_argument('--ultron-trace', type=Path)
 	parser.add_argument('--include-run-date-header', action='store_true')
-	parser.add_argument('--out', type=Path, required=True)
+	parser.add_argument(
+		'--out', type=Path, required=True, help='Judge with --query <out>/query.json --trace <out> to reuse exported criteria.'
+	)
 	parser.add_argument('--origin', default=DEFAULT_ORIGIN)
 	try:
 		export(parser.parse_args(argv))

@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import re
+import unicodedata
 from base64 import b64encode
 from collections import Counter, defaultdict
 from collections.abc import Iterator
@@ -36,7 +37,7 @@ from browser_use.agent.jev.views import (
 )
 from browser_use.browser.session import BrowserSession
 from browser_use.browser.views import BrowserStateSummary
-from browser_use.dom.views import EnhancedDOMTreeNode, SerializedDOMState
+from browser_use.dom.views import EnhancedDOMTreeNode, NodeType, SerializedDOMState
 
 logger = logging.getLogger(__name__)
 
@@ -805,6 +806,14 @@ def _short(value: str | None, limit: int) -> str:
 	return ' '.join((value or '').split())[:limit]
 
 
+def _clean_label(value: str | None, limit: int = 120) -> str:
+	"""Strip Private Use Area iconfont glyphs (e.g. \\ue630) before normalizing a control label."""
+	if not value:
+		return ''
+	cleaned = ''.join(ch for ch in value if unicodedata.category(ch) != 'Co')
+	return ' '.join(cleaned.split())[:limit]
+
+
 def _role(node: EnhancedDOMTreeNode) -> str:
 	role = node.ax_node.role if node.ax_node else None
 	if role and role not in {'none', 'generic'}:
@@ -865,10 +874,50 @@ def _single_hidden_check_descendant(scope: EnhancedDOMTreeNode, *, max_depth: in
 	return found[0] if len(found) == 1 else None
 
 
-def _hidden_control_target(node: EnhancedDOMTreeNode) -> EnhancedDOMTreeNode | None:
+def _hidden_for_targets(selector_map: dict[int, EnhancedDOMTreeNode]) -> dict[int, EnhancedDOMTreeNode]:
+	"""Map visible <label for="X"> nodes in selector_map to their hidden native radio/checkbox <input id="X">."""
+	labels = [
+		node for node in selector_map.values() if node.tag_name == 'label' and node.attributes.get('for')
+	]
+	if not labels:
+		return {}
+	by_root: dict[int, dict[str, EnhancedDOMTreeNode]] = {}
+	result: dict[int, EnhancedDOMTreeNode] = {}
+	for label in labels:
+		root = label
+		while root.parent is not None:
+			if root.node_type == NodeType.DOCUMENT_FRAGMENT_NODE and root.shadow_root_type is not None:
+				break
+			if root.node_type == NodeType.DOCUMENT_NODE:
+				break
+			root = root.parent
+		inputs_by_id = by_root.get(id(root))
+		if inputs_by_id is None:
+			inputs_by_id = {}
+			stack = list(reversed(root.children))
+			while stack:
+				curr = stack.pop()
+				if curr.node_type == NodeType.DOCUMENT_NODE or (
+					curr.node_type == NodeType.DOCUMENT_FRAGMENT_NODE and curr.shadow_root_type is not None
+				):
+					continue
+				if curr.tag_name == 'input' and (input_id := curr.attributes.get('id')) and _is_hidden_check_input(curr):
+					inputs_by_id.setdefault(input_id, curr)
+				stack.extend(reversed(curr.children))
+			by_root[id(root)] = inputs_by_id
+		if (target := inputs_by_id.get(label.attributes['for'])) is not None:
+			result[id(label)] = target
+	return result
+
+
+def _hidden_control_target(
+	node: EnhancedDOMTreeNode, for_targets: dict[int, EnhancedDOMTreeNode] | None = None
+) -> EnhancedDOMTreeNode | None:
 	"""Bind a visible <label> or visual checkbox box to its single hidden native checkbox/radio input."""
 	if node.tag_name in _PROXY_SKIP_TAGS or node.attributes.get('role') in _PROXY_SKIP_ROLES:
 		return None
+	if for_targets and (target := for_targets.get(id(node))) is not None:
+		return target
 	if target := _single_hidden_check_descendant(node):
 		return target
 	# Custom UI kits often put <span class="...__inner"> beside the hidden <input> inside a <label>.
@@ -914,7 +963,9 @@ def _field_hint(node: EnhancedDOMTreeNode, name: str, placeholder: str | None) -
 	return hint
 
 
-def describe_name(node: EnhancedDOMTreeNode) -> tuple[str, str]:
+def describe_name(
+	node: EnhancedDOMTreeNode, for_targets: dict[int, EnhancedDOMTreeNode] | None = None
+) -> tuple[str, str]:
 	attrs = node.attributes
 	for source, value in (
 		('ax_name', node.ax_node.name if node.ax_node else None),
@@ -923,14 +974,14 @@ def describe_name(node: EnhancedDOMTreeNode) -> tuple[str, str]:
 		('title', attrs.get('title')),
 		('alt', attrs.get('alt')),
 	):
-		if value and value.strip():
-			return _short(value, 120), source
-	if node.tag_name == 'input' and _role(node) == 'button' and attrs.get('value'):
-		return _short(attrs['value'], 120), 'value'
-	if text := _short(node.get_all_children_text(max_depth=3), 120):
+		if cleaned := _clean_label(value, 120):
+			return cleaned, source
+	if node.tag_name == 'input' and _role(node) == 'button' and (cleaned := _clean_label(attrs.get('value'), 120)):
+		return cleaned, 'value'
+	if text := _clean_label(node.get_all_children_text(max_depth=3), 120):
 		return text, 'text'
 	role = _role(node)
-	if role not in {'checkbox', 'radio'} and (proxy := _hidden_control_target(node)) is not None:
+	if role not in {'checkbox', 'radio'} and (proxy := _hidden_control_target(node, for_targets)) is not None:
 		role = _role(proxy)
 	if role in {'checkbox', 'radio'}:
 		for row in _option_rows(node):
@@ -939,8 +990,8 @@ def describe_name(node: EnhancedDOMTreeNode) -> tuple[str, str]:
 	return '', 'text'
 
 
-def _name(node: EnhancedDOMTreeNode) -> str:
-	return describe_name(node)[0]
+def _name(node: EnhancedDOMTreeNode, for_targets: dict[int, EnhancedDOMTreeNode] | None = None) -> str:
+	return describe_name(node, for_targets)[0]
 
 
 def _states(node: EnhancedDOMTreeNode) -> dict[str, bool]:
@@ -1048,7 +1099,7 @@ def _context(node: EnhancedDOMTreeNode) -> tuple[dict[str, str], str | None, str
 	)
 
 
-def _scope_text(scope: EnhancedDOMTreeNode, *, exclude: EnhancedDOMTreeNode, skip_controls: bool = False) -> str:
+def _scope_text(scope: EnhancedDOMTreeNode, *, exclude: EnhancedDOMTreeNode | None = None, skip_controls: bool = False) -> str:
 	parts = []
 	length = 0
 	pending = [scope]
@@ -1057,7 +1108,7 @@ def _scope_text(scope: EnhancedDOMTreeNode, *, exclude: EnhancedDOMTreeNode, ski
 			break
 		node = pending.pop()
 		if (
-			node is exclude
+			(exclude is not None and node is exclude)
 			or node.is_visible is False
 			or 'hidden' in node.attributes
 			or node.attributes.get('aria-hidden') == 'true'
@@ -1393,8 +1444,8 @@ def same_click_surface(first: EnhancedDOMTreeNode, second: EnhancedDOMTreeNode) 
 	return False
 
 
-_GENERIC_CONTAINER_TAGS = frozenset({'div', 'span', 'section', 'main', 'article', 'form', 'header', 'footer', 'nav', 'aside'})
-_GENERIC_CONTAINER_ROLES = frozenset({'div', 'span', 'generic', 'none', 'presentation', 'group', 'region', 'toolbar'})
+_GENERIC_CONTAINER_TAGS = frozenset({'div', 'span', 'section', 'main', 'article', 'form', 'header', 'footer', 'nav', 'aside', 'ul', 'ol'})
+_GENERIC_CONTAINER_ROLES = frozenset({'div', 'span', 'generic', 'none', 'presentation', 'group', 'region', 'toolbar', 'list'})
 
 
 def _clipped_area(outer: dict[str, int], inner: dict[str, int]) -> int:
@@ -1409,6 +1460,7 @@ def _drop_click_wrappers(
 	clicks: list[Candidate],
 	nodes: dict[int, EnhancedDOMTreeNode],
 	viewport: tuple[int, int] | None = None,
+	for_targets: dict[int, EnhancedDOMTreeNode] | None = None,
 ) -> list[Candidate]:
 	# Nested layout elements can describe the same click several times. Keep the inner
 	# surface only when the outer candidate's click point is already inside it.
@@ -1473,7 +1525,7 @@ def _drop_click_wrappers(
 	for candidate in clicks:
 		if candidate.key in removed or candidate.index is None:
 			continue
-		if candidate.role in {'checkbox', 'radio'} and (proxy := _hidden_control_target(nodes[candidate.index])) is not None:
+		if candidate.role in {'checkbox', 'radio'} and (proxy := _hidden_control_target(nodes[candidate.index], for_targets)) is not None:
 			proxy_groups[id(proxy)].append(candidate)
 	for group in proxy_groups.values():
 		if len(group) < 2:
@@ -1596,7 +1648,12 @@ def _drop_click_wrappers(
 		c_area = container.rect['w'] * container.rect['h']
 		if c_area <= 0:
 			continue
-		has_explicit_label = bool(node.attributes.get('aria-label') or node.attributes.get('aria-labelledby'))
+		has_explicit_label = bool(
+			node.attributes.get('aria-label')
+			or node.attributes.get('aria-labelledby')
+			or node.attributes.get('title')
+			or node.attributes.get('data-tooltip')
+		)
 		oversized = (
 			not has_explicit_label
 			and vw > 0
@@ -1604,9 +1661,9 @@ def _drop_click_wrappers(
 			and container.rect['w'] >= 0.6 * vw
 			and container.rect['h'] >= 0.45 * vh
 		)
-		covered = sum(_clipped_area(container.rect, k.rect) for k in kids if k.rect is not None)
-		center_in_child = any(_covers_click(nodes[k.index], node) for k in kids if k.index is not None)
-		if oversized or (not container.name and covered >= 0.85 * c_area and center_in_child):
+		has_own_text = bool(_scope_text(node, exclude=None, skip_controls=True))
+		unlabeled_delegated = not has_explicit_label and not container.states and (not container.name or not has_own_text)
+		if oversized or unlabeled_delegated:
 			removed.add(container.key)
 	return [candidate for candidate in clicks if candidate.key not in removed]
 
@@ -1826,9 +1883,17 @@ def _viewport_rect(node: EnhancedDOMTreeNode, width: int, height: int) -> dict[s
 	return {'x': left, 'y': top, 'w': right - left, 'h': bottom - top}
 
 
-def _element(index: int, node: EnhancedDOMTreeNode, url: str, settings: JevSettings, width: int, height: int) -> Candidate:
+def _element(
+	index: int,
+	node: EnhancedDOMTreeNode,
+	url: str,
+	settings: JevSettings,
+	width: int,
+	height: int,
+	for_targets: dict[int, EnhancedDOMTreeNode] | None = None,
+) -> Candidate:
 	attrs, tag, role, states = node.attributes, node.tag_name, _role(node), _states(node)
-	if role not in {'checkbox', 'radio'} and (proxy := _hidden_control_target(node)) is not None:
+	if role not in {'checkbox', 'radio'} and (proxy := _hidden_control_target(node, for_targets)) is not None:
 		role = _role(proxy)
 		for state_key, state_val in _states(proxy).items():
 			if state_key in {'checked', 'indeterminate', 'disabled', 'required'}:
@@ -1851,7 +1916,7 @@ def _element(index: int, node: EnhancedDOMTreeNode, url: str, settings: JevSetti
 		href = urljoin(url, attrs['href']) if attrs.get('href') else None
 	except ValueError:
 		href = None
-	name = _name(node)
+	name = _name(node, for_targets)
 	placeholder = _short(attrs.get('placeholder'), 80) or None
 	if editable and tag in {'html', 'body'}:
 		role = 'textbox'
@@ -2186,12 +2251,13 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 	detailed_audit: list[DiagnosticOmission] | None = [] if settings.poc_mode or settings.record_candidate_diagnostics else None
 	visible_text = await _text_with_iframe_editors(browser_session, summary, rendered, page_url, width, height)
 	visible_labels = ' '.join(visible_text.split())
+	for_targets = _hidden_for_targets(summary.dom_state.selector_map)
 	offscreen_clicks: list[Candidate] = []
 	for index, node in summary.dom_state.selector_map.items():
 		operation = 'SELECT' if node.tag_name == 'select' else 'CLICK'
 		if reason := _visibility_omission(node, width, height):
 			if reason == 'outside_viewport' and operation == 'CLICK' and node.tag_name != 'option':
-				field = _element(index, node, page_url, settings, width, height)
+				field = _element(index, node, page_url, settings, width, height, for_targets)
 				rect = diagnostic_rect(node)
 				if field.name and not field.states.get('disabled') and rect:
 					if direction := _offscreen_direction(rect, width, height):
@@ -2202,14 +2268,14 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 				visible_labels,
 				operation,
 				str(index),
-				_name(node),
+				_name(node, for_targets),
 				reason,
 				diagnostics=detailed_audit,
 				node=node,
 				viewport=(width, height),
 			)
 			continue
-		field = _element(index, node, page_url, settings, width, height)
+		field = _element(index, node, page_url, settings, width, height, for_targets)
 		if field.states.get('disabled'):
 			add_candidate_omission(
 				audit, visible_labels, operation, field.key, field.name, 'disabled', diagnostics=detailed_audit, node=node
@@ -2236,7 +2302,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 	_audit_unindexed_controls(summary, audit, visible_labels, width, height, detailed_audit)
 	before_wrappers = candidates['CLICK']
 	clicks = candidates['CLICK'] = _drop_click_wrappers(
-		before_wrappers, summary.dom_state.selector_map, viewport=(width, height)
+		before_wrappers, summary.dom_state.selector_map, viewport=(width, height), for_targets=for_targets
 	)
 	if len(clicks) < len(before_wrappers):
 		kept = {candidate.key for candidate in clicks}

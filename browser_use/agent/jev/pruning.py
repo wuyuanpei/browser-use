@@ -87,15 +87,25 @@ _MEASURE = r"""((paths, documentRoot, maximum, budget) => {
 		return unknown ? null : false;
 	}
 	function classify(el) {
-		if (!el || el.getClientRects().length !== 1) return null;
-		const r=el.getBoundingClientRect();
+		if (!el) return null;
+		const rects=Array.from(el.getClientRects()).filter(r=>r.width>0 && r.height>0);
+		if (!rects.length) return null;
 		const c=ancestorClip(parentOf(el));
-		const left=Math.max(r.left,c[0]), top=Math.max(r.top,c[1]), right=Math.min(r.right,c[2]), bottom=Math.min(r.bottom,c[3]);
-		const clipped=right<=left || bottom<=top;
-		// Positioned descendants can escape a clip. Keep the original five-point check for that box as well.
-		const visible=clipped ? exposed(el,r.left,r.top,r.right,r.bottom) : exposed(el,left,top,right,bottom);
-		if (visible===null) return null;
-		return visible ? 'reachable' : clipped ? 'clipped' : 'occluded';
+		let sawClipped=false, sawOccluded=false, sawUnknown=false;
+		for (const r of rects) {
+			const left=Math.max(r.left,c[0]), top=Math.max(r.top,c[1]), right=Math.min(r.right,c[2]), bottom=Math.min(r.bottom,c[3]);
+			const clipped=right<=left || bottom<=top;
+			const inViewport=r.right>0 && r.left<innerWidth && r.bottom>0 && r.top<innerHeight;
+			if (!inViewport) continue;
+			// Positioned descendants can escape a clip. Keep the original five-point check for that box as well.
+			const visible=clipped ? exposed(el,r.left,r.top,r.right,r.bottom) : exposed(el,left,top,right,bottom);
+			if (visible===true) return 'reachable';
+			if (visible===null) sawUnknown=true;
+			else if (clipped) sawClipped=true;
+			else sawOccluded=true;
+		}
+		if (sawUnknown) return null;
+		return sawOccluded ? 'occluded' : sawClipped ? 'clipped' : null;
 	}
 	const results=[];
 	let reachable=0, exhausted=false;

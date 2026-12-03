@@ -833,3 +833,176 @@ def test_operation_target_exposes_pressed_checked_selected_expanded_states():
 		'[5] tab "全部" (selected)',
 		'[6] button "列表" (expanded)',
 	]
+
+
+# ---------------------------------------------------------------------------
+# V2 Pillar 1: Perceptual Fidelity (1A-1E)
+# ---------------------------------------------------------------------------
+
+
+async def test_label_for_hidden_radio_checkbox_is_indexed_without_duplicating_visible_inputs(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/label-for-hidden',
+		"""
+		<style>
+			.hidden-zero { opacity: 0; position: absolute; width: 0; height: 0; margin: 0; }
+			.hidden-none { display: none; }
+			.opt { display: inline-block; padding: 6px 12px; border: 1px solid #ccc; cursor: pointer; }
+		</style>
+		<form>
+			<div class="group">
+				<input type="radio" id="r-all" name="comment" class="hidden-zero" checked />
+				<label for="r-all" class="opt" id="lbl-all">所有人</label>
+				<input type="radio" id="r-fans" name="comment" class="hidden-zero" />
+				<label for="r-fans" class="opt" id="lbl-fans">我关注的人</label>
+			</div>
+			<div class="group">
+				<input type="checkbox" id="c-hide" class="hidden-none" />
+				<label for="c-hide" class="opt" id="lbl-hide">仅自己可见</label>
+			</div>
+			<div class="group">
+				<input type="checkbox" id="c-vis" style="width:16px;height:16px" />
+				<label for="c-vis" class="opt" id="lbl-vis">公开显示</label>
+			</div>
+		</form>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	clicks = obs.candidates['CLICK']
+	radios = [c for c in clicks if c.role == 'radio']
+	checkboxes = [c for c in clicks if c.role == 'checkbox']
+	assert {c.name for c in radios} == {'所有人', '我关注的人'}
+	assert next(c for c in radios if c.name == '所有人').states.get('checked') is True
+	assert next(c for c in radios if c.name == '我关注的人').states.get('checked') is not True
+	# Hidden display:none checkbox proxied via label[for], while visible c-vis is NOT duplicated by lbl-vis.
+	assert [c.name for c in checkboxes if c.name == '仅自己可见'] == ['仅自己可见']
+	vis_matches = [c for c in clicks if c.name == '公开显示']
+	assert len(vis_matches) == 1
+	assert vis_matches[0].tag == 'input'
+	# Clicking the proxied label for "我关注的人" actually toggles the hidden native radio.
+	fans_lbl = next(c for c in radios if c.name == '我关注的人')
+	res = await Tools().registry.execute_action('click', {'index': fans_lbl.index}, browser_session=jev_browser)
+	assert not res.error
+	assert await browser_eval(jev_browser, "document.getElementById('r-fans').checked") is True
+
+
+async def test_unlabeled_multi_child_delegated_container_dropped_while_single_child_icon_kept(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/delegated-container',
+		"""
+		<style>
+			.panel { width: 620px; height: 240px; padding: 20px; border: 1px solid #ddd; cursor: pointer; }
+			.icon-btn { width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+		</style>
+		<div id="delegated-panel" class="panel" onclick="window.panelClicked = true">
+			<div style="margin-bottom: 80px;">
+				<button type="button" id="opt-a">所有人</button>
+				<button type="button" id="opt-b">仅粉丝</button>
+			</div>
+			<div id="solo-icon" class="icon-btn" onclick="window.iconClicked = true">
+				<svg width="16" height="16"><circle cx="8" cy="8" r="6"/></svg>
+			</div>
+		</div>
+		<div id="clickable-card" style="width:240px;height:80px;cursor:pointer" onclick="window.cardClicked = true">
+			<h3>文章标题</h3>
+			<button type="button" id="card-like">点赞</button>
+			<button type="button" id="card-save">收藏</button>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	ids = {
+		summary.dom_state.selector_map[c.index].attributes.get('id')
+		for c in obs.candidates['CLICK']
+		if c.index is not None
+	}
+	assert 'delegated-panel' not in ids
+	assert {'opt-a', 'opt-b', 'solo-icon', 'clickable-card', 'card-like', 'card-save'} <= ids
+
+
+async def test_pua_iconfont_glyph_stripped_so_title_and_aria_label_fallbacks_fire(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/iconfont-pua',
+		"""
+		<div role="toolbar">
+			<a id="btn-bold" href="javascript:void(0)" title="加粗" onclick="window.b=1"><i>&#xe630;</i></a>
+			<button id="btn-italic" type="button" aria-label="斜体"><span>&#xe631;</span></button>
+			<button id="btn-mixed" type="button"><i>&#xe632;</i> 删除线</button>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	by_id = {
+		summary.dom_state.selector_map[c.index].attributes.get('id'): c
+		for c in obs.candidates['CLICK']
+		if c.index is not None
+	}
+	assert by_id['btn-bold'].name == '加粗'
+	assert by_id['btn-italic'].name == '斜体'
+	assert by_id['btn-mixed'].name == '删除线'
+
+
+async def test_multiline_wrapped_link_pruned_when_all_rects_occluded_and_kept_when_partially_visible(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/multiline-modal',
+		"""
+		<style>
+			html, body { overflow: hidden; height: 600px; margin: 0; font-size: 16px; line-height: 24px; }
+			.card-covered { position: absolute; left: 40px; top: 80px; width: 120px; }
+			.card-partial { position: absolute; left: 40px; top: 340px; width: 140px; }
+			#modal-backdrop { position: fixed; left: 20px; top: 20px; width: 300px; height: 335px; background: transparent; z-index: 15; }
+			#modal-cover { position: fixed; left: 360px; top: 20px; width: 200px; height: 120px; background: white; z-index: 20; }
+		</style>
+		<div class="card-covered">
+			<a id="covered-wrap" href="#covered">这是一段非常长而且会自动换行的背景笔记标题链接</a>
+		</div>
+		<div class="card-partial">
+			<a id="partial-wrap" href="#partial">这是一段上半部分被遮挡但是下半部分清晰可见的多行链接</a>
+		</div>
+		<div id="modal-backdrop"></div>
+		<div id="modal-cover" role="dialog" aria-label="Detail">
+			<button id="modal-close">关闭</button>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	assert await browser_eval(jev_browser, "document.getElementById('covered-wrap').getClientRects().length") >= 2
+	assert await browser_eval(jev_browser, "document.getElementById('partial-wrap').getClientRects().length") >= 2
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	raw_ids = {
+		summary.dom_state.selector_map[c.index].attributes.get('id')
+		for c in obs.candidates['CLICK']
+		if c.index is not None
+	}
+	assert {'covered-wrap', 'partial-wrap', 'modal-close'} <= raw_ids
+	audit = {}
+	filtered, stats = await pruning.prune_click_targets(jev_browser, summary, obs, maximum=200, audit=audit)
+	kept_ids = {
+		summary.dom_state.selector_map[c.index].attributes.get('id')
+		for c in filtered
+		if c.index is not None
+	}
+	assert 'modal-close' in kept_ids
+	assert 'covered-wrap' not in kept_ids
+	assert 'partial-wrap' in kept_ids
+	assert stats['occluded'] >= 1
+
+
+def test_candidate_element_surfaces_color_or_icon_hint_only_when_unnamed():
+	swatch = Candidate(key='1610', kind='element', role='div', name='', context={'color': 'orange (#ff8800)', 'icon_hint': 'orange'})
+	icon = Candidate(key='1520', kind='element', role='div', name='', context={'icon_hint': 'dropdown'})
+	named = Candidate(key='10', kind='element', role='button', name='保存', context={'icon_hint': 'save'})
+	assert swatch.element() == '[1610] div "" color="orange (#ff8800)"'
+	assert icon.element() == '[1520] div "" hint="dropdown"'
+	assert named.element() == '[10] button "保存"'

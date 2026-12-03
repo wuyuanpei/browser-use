@@ -20,7 +20,6 @@ from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F40
 from tests.ci.test_jev_alignment import native_summary, viewport
 from tests.ci.test_jev_executor import close_driver, routed, start_stage
 
-
 # ---------------------------------------------------------------------------
 # P0-1: Snapshot alignment counter-only drift + readback decoupling (#26, #52)
 # ---------------------------------------------------------------------------

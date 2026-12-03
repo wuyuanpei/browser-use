@@ -822,8 +822,12 @@ def _role(node: EnhancedDOMTreeNode) -> str:
 	return {'textarea': 'textbox', 'select': 'combobox'}.get(tag, tag)
 
 
-_FIELD_HINT_KEYWORDS = frozenset({'search', 'query', 'title', 'subject', 'comment', 'message', 'recipient', 'editor', 'note', 'date'})
-_PROXY_SKIP_TAGS = frozenset({'input', 'textarea', 'select', 'button', 'a', 'li', 'tr', 'ul', 'ol', 'form', 'nav', 'main', 'body', 'html'})
+_FIELD_HINT_KEYWORDS = frozenset(
+	{'search', 'query', 'title', 'subject', 'comment', 'message', 'recipient', 'editor', 'note', 'date'}
+)
+_PROXY_SKIP_TAGS = frozenset(
+	{'input', 'textarea', 'select', 'button', 'a', 'li', 'tr', 'ul', 'ol', 'form', 'nav', 'main', 'body', 'html'}
+)
 _PROXY_SKIP_ROLES = frozenset({'menuitem', 'option', 'treeitem', 'listitem', 'row', 'button', 'link', 'textbox', 'combobox'})
 
 
@@ -1157,13 +1161,10 @@ def _describe_unlabeled_icons(clicks: list[Candidate], nodes: dict[int, Enhanced
 								break
 				if not hint:
 					cls_blob = ' '.join(
-						part
-						for elem in (node, *descendants[:4])
-						if (part := elem.attributes.get('class', ''))
+						part for elem in (node, *descendants[:4]) if (part := elem.attributes.get('class', ''))
 					).lower()
 					if any(
-						token in cls_blob
-						for token in ('split-btn-right', 'dropdown-trigger', 'down-icon', 'arrow-down', 'caret')
+						token in cls_blob for token in ('split-btn-right', 'dropdown-trigger', 'down-icon', 'arrow-down', 'caret')
 					):
 						hint = 'dropdown'
 				if hint:
@@ -1209,8 +1210,8 @@ def _describe_toolbar_toggles(clicks: list[Candidate], nodes: dict[int, Enhanced
 		if len(group) < 3:
 			continue
 		# Group homogeneous sibling toggle buttons by stable non-hash base classes + tag (subpixel-safe).
-		by_base: dict[tuple[str, tuple[str, ...]], list[tuple[Candidate, EnhancedDOMTreeNode, tuple[str, ...]]]] = (
-			defaultdict(list)
+		by_base: dict[tuple[str, tuple[str, ...]], list[tuple[Candidate, EnhancedDOMTreeNode, tuple[str, ...]]]] = defaultdict(
+			list
 		)
 		for field, node in group:
 			if not field.rect or not field.name:
@@ -1268,9 +1269,7 @@ def _describe_color_swatches(clicks: list[Candidate], nodes: dict[int, EnhancedD
 		if rgb is None:
 			continue
 		anc_classes = ' '.join(
-			part
-			for elem in (node, *list(_control_ancestors(node))[:2])
-			if (part := elem.attributes.get('class', ''))
+			part for elem in (node, *list(_control_ancestors(node))[:2]) if (part := elem.attributes.get('class', ''))
 		).lower()
 		if any(kw in anc_classes for kw in ('color', 'palette', 'swatch')):
 			tagged.append((field, rgb))
@@ -1509,21 +1508,21 @@ def _drop_click_wrappers(
 		for c in remaining:
 			if c.index is None:
 				continue
-			anc = nodes[c.index].parent
-			while anc is not None:
-				if id(anc) in unlabeled_ids:
-					descendant_counts[id(anc)] += 1
-				anc = anc.parent
+			ancestor = nodes[c.index].parent
+			while ancestor is not None:
+				if id(ancestor) in unlabeled_ids:
+					descendant_counts[id(ancestor)] += 1
+				ancestor = ancestor.parent
 		parent_of: dict[int, int] = {}
 		children_of: dict[int, list[int]] = defaultdict(list)
 		for nid, cand in unlabeled_ids.items():
-			anc = nodes[cand.index].parent if cand.index is not None else None
-			while anc is not None:
-				if id(anc) in unlabeled_ids:
-					parent_of[nid] = id(anc)
-					children_of[id(anc)].append(nid)
+			ancestor = nodes[cand.index].parent if cand.index is not None else None
+			while ancestor is not None:
+				if id(ancestor) in unlabeled_ids:
+					parent_of[nid] = id(ancestor)
+					children_of[id(ancestor)].append(nid)
 					break
-				anc = anc.parent
+				ancestor = ancestor.parent
 		visited_chains: set[int] = set()
 		for nid in unlabeled_ids:
 			if nid in parent_of or nid in visited_chains:
@@ -1536,9 +1535,12 @@ def _drop_click_wrappers(
 				# Ensure curr does not also wrap any OTHER named/interactive candidate outside this chain.
 				if descendant_counts[curr] != descendant_counts[nxt] + 1:
 					break
-				if not (
-					_covers_click(nodes[unlabeled_ids[nxt].index], nodes[unlabeled_ids[curr].index])
-					and _covers_click(nodes[unlabeled_ids[curr].index], nodes[unlabeled_ids[nxt].index])
+				nxt_idx = unlabeled_ids[nxt].index
+				curr_idx = unlabeled_ids[curr].index
+				if (
+					nxt_idx is None
+					or curr_idx is None
+					or not (_covers_click(nodes[nxt_idx], nodes[curr_idx]) and _covers_click(nodes[curr_idx], nodes[nxt_idx]))
 				):
 					break
 				chain.append(nxt)
@@ -1571,12 +1573,12 @@ def _drop_click_wrappers(
 	post_by_id = {id(nodes[c.index]): c for c in post_chain if c.index is not None}
 	for c in post_chain:
 		assert c.index is not None
-		anc = nodes[c.index].parent
-		while anc is not None:
-			if id(anc) in post_by_id:
-				direct_clickable_descendants[id(anc)].append(c)
+		ancestor = nodes[c.index].parent
+		while ancestor is not None:
+			if id(ancestor) in post_by_id:
+				direct_clickable_descendants[id(ancestor)].append(c)
 				break
-			anc = anc.parent
+			ancestor = ancestor.parent
 	vw, vh = viewport or (0, 0)
 	for nid, container in post_by_id.items():
 		if (
@@ -1598,11 +1600,7 @@ def _drop_click_wrappers(
 			continue
 		has_explicit_label = bool(node.attributes.get('aria-label') or node.attributes.get('aria-labelledby'))
 		oversized = (
-			not has_explicit_label
-			and vw > 0
-			and vh > 0
-			and container.rect['w'] >= 0.6 * vw
-			and container.rect['h'] >= 0.45 * vh
+			not has_explicit_label and vw > 0 and vh > 0 and container.rect['w'] >= 0.6 * vw and container.rect['h'] >= 0.45 * vh
 		)
 		covered = sum(_clipped_area(container.rect, k.rect) for k in kids if k.rect is not None)
 		center_in_child = any(_covers_click(nodes[k.index], node) for k in kids if k.index is not None)
@@ -2235,9 +2233,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 				candidates['SCROLL_DOWN'].append(field)
 	_audit_unindexed_controls(summary, audit, visible_labels, width, height, detailed_audit)
 	before_wrappers = candidates['CLICK']
-	clicks = candidates['CLICK'] = _drop_click_wrappers(
-		before_wrappers, summary.dom_state.selector_map, viewport=(width, height)
-	)
+	clicks = candidates['CLICK'] = _drop_click_wrappers(before_wrappers, summary.dom_state.selector_map, viewport=(width, height))
 	if len(clicks) < len(before_wrappers):
 		kept = {candidate.key for candidate in clicks}
 		for candidate in before_wrappers:

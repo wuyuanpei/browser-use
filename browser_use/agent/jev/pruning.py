@@ -161,9 +161,9 @@ async def prune_click_targets(
 		budget_exhausted=False,
 		js_ms=0.0,
 	)
-	has_overlay = (
-		isinstance(obs.scroll_observation, ScrollObservation) and obs.scroll_observation.page_suppressed
-	) or any(c.dialog_key for c in clicks)
+	has_overlay = (isinstance(obs.scroll_observation, ScrollObservation) and obs.scroll_observation.page_suppressed) or any(
+		c.dialog_key for c in clicks
+	)
 	if not enabled or (len(clicks) <= maximum and not has_overlay):
 		return clicks, stats
 	if budget_ms == 0:

@@ -1080,9 +1080,7 @@ class JevExecutor:
 		if stop:
 			return stop, None
 		if op == 'TYPE_TEXT' and target:
-			text = decision.resolve_input_literal(
-				run.params.inputs, target, obs.candidates['TYPE_TEXT'], goal=self.agent.task
-			)
+			text = decision.resolve_input_literal(run.params.inputs, target, obs.candidates['TYPE_TEXT'], goal=self.agent.task)
 			source = 'inputs_literal' if text is not None else 'text_helper'
 			self.trace.write('text_value_source', self.step, run_id=run.id, target_key=target.key, source=source)
 			if text is None:
@@ -2084,12 +2082,14 @@ class JevExecutor:
 			not state.is_date_range_input(field.node)
 			and expected
 			and value is not None
-			and value.strip() in {'', (target.value or '').strip()}
+			and value.strip() in {'', ((target.value if target is not None else None) or '').strip()}
 			and value.strip() != expected
 		):
 			record.status = 'executed_failed'
 			record.verified = False
-			record.error = 'The date input reverted after commit/blur; check the required date format or select a day from the calendar.'
+			record.error = (
+				'The date input reverted after commit/blur; check the required date format or select a day from the calendar.'
+			)
 			return
 		if value is not None and target is not None:
 			key = (field.node.frame_id, field.node.backend_node_id)

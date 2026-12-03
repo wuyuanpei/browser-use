@@ -67,7 +67,14 @@ async def test_typed_readback_does_not_falsely_fail_on_unaligned_observation(jev
 			state_error='Page changed while taking its DOM snapshot. Observe again before choosing an element.',
 			jev_viewport=None,
 			jev_screenshot_deferred=False,
-			alignment_attempts=[{'attempt': 1, 'components': ['text'], 'ignored_components': [], 'text': {'before_changed_lines': 1, 'after_changed_lines': 1}}],
+			alignment_attempts=[
+				{
+					'attempt': 1,
+					'components': ['text'],
+					'ignored_components': [],
+					'text': {'before_changed_lines': 1, 'after_changed_lines': 1},
+				}
+			],
 		)
 		await executor.route(agent, unaligned)
 		(record,) = run.executed_actions
@@ -169,6 +176,7 @@ async def test_unlabeled_concentric_icon_wrappers_collapse_without_merging_sibli
 	# Each 4-layer icon collapses to 1 candidate; the two sibling icons remain 2 distinct candidates.
 	toolbar_clicks = [c for c in obs.candidates['CLICK'] if c.rect and c.rect['y'] < 60]
 	assert len(toolbar_clicks) == 2
+	assert toolbar_clicks[0].rect is not None and toolbar_clicks[1].rect is not None
 	assert toolbar_clicks[0].rect['x'] != toolbar_clicks[1].rect['x']
 	assert toolbar_clicks[0].context.get('icon_hint') == '字体颜色'
 
@@ -257,7 +265,11 @@ async def test_date_rollback_tracking_persists_across_subgoals_on_same_document(
 	run1.params.inputs = '2026-01-01'
 	FakeJev(
 		httpserver,
-		[{'operation': 'TYPE_TEXT', 'target': '开始日期'}, {'operation': 'STEP_DONE'}, {'operation': 'CLICK', 'target': '下一步'}],
+		[
+			{'operation': 'TYPE_TEXT', 'target': '开始日期'},
+			{'operation': 'STEP_DONE'},
+			{'operation': 'CLICK', 'target': '下一步'},
+		],
 	)
 	try:
 		await routed(agent)  # type into el-range-input (kept focused)
@@ -305,9 +317,11 @@ async def test_isolated_mode_exposes_upload_file_when_available_file_paths_set_w
 		assert 'upload_file' not in str(schema_without)
 	finally:
 		await agent_with.eventbus.stop(clear=True, timeout=3)
-		await agent_with._jev.aclose()
+		if agent_with._jev is not None:
+			await agent_with._jev.aclose()
 		await agent_without.eventbus.stop(clear=True, timeout=3)
-		await agent_without._jev.aclose()
+		if agent_without._jev is not None:
+			await agent_without._jev.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -474,15 +488,13 @@ async def test_unlabeled_full_page_and_split_button_wrappers_dropped_with_dropdo
 	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
 	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
 	clicks = obs.candidates['CLICK']
-	ids = {
-		summary.dom_state.selector_map[c.index].attributes.get('id')
-		for c in clicks
-		if c.index is not None
-	}
+	ids = {summary.dom_state.selector_map[c.index].attributes.get('id') for c in clicks if c.index is not None}
 	assert 'page-wrap' not in ids
 	assert 'split-wrap' not in ids
 	assert {'color-apply', 'color-drop', 'submit-btn'} <= ids
-	drop = next(c for c in clicks if c.index is not None and summary.dom_state.selector_map[c.index].attributes.get('id') == 'color-drop')
+	drop = next(
+		c for c in clicks if c.index is not None and summary.dom_state.selector_map[c.index].attributes.get('id') == 'color-drop'
+	)
 	assert drop.context.get('icon_hint') == 'dropdown'
 
 
@@ -547,9 +559,7 @@ async def test_color_palette_swatches_expose_color_name_and_hex(jev_browser, htt
 	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
 	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
 	by_id = {
-		summary.dom_state.selector_map[c.index].attributes.get('id'): c
-		for c in obs.candidates['CLICK']
-		if c.index is not None
+		summary.dom_state.selector_map[c.index].attributes.get('id'): c for c in obs.candidates['CLICK'] if c.index is not None
 	}
 	assert by_id['sw-orange'].context.get('color') == 'orange (#ff8800)'
 	assert by_id['sw-orange'].context.get('icon_hint') == 'orange'
@@ -623,9 +633,7 @@ async def test_cascader_same_named_parent_and_leaf_checkboxes_disambiguated(jev_
 	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
 	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
 	by_id = {
-		summary.dom_state.selector_map[c.index].attributes.get('id'): c
-		for c in obs.candidates['CLICK']
-		if c.index is not None
+		summary.dom_state.selector_map[c.index].attributes.get('id'): c for c in obs.candidates['CLICK'] if c.index is not None
 	}
 	assert by_id['parent-cb'].context.get('cascader_role') == 'parent (has submenu)'
 	assert by_id['leaf-cb'].context.get('cascader_role') == 'leaf'
@@ -663,7 +671,10 @@ def test_resolve_input_literal_keeps_goal_parentheses_and_matches_unique_rich_te
 	title = Candidate(key='1', kind='element', role='textbox', name='请输入标题', editable=True, rich_text=False)
 	body = Candidate(key='2', kind='element', role='textbox', name='', editable=True, rich_text=True)
 	goal = '标题写方案A（测试版），正文写你好世界。'
-	assert decision.resolve_input_literal('标题=方案A（测试版）；正文=你好世界', title, [title, body], goal=goal) == '方案A（测试版）'
+	assert (
+		decision.resolve_input_literal('标题=方案A（测试版）；正文=你好世界', title, [title, body], goal=goal)
+		== '方案A（测试版）'
+	)
 	assert decision.resolve_input_literal('标题=方案A（测试版）；正文=你好世界', body, [title, body], goal=goal) == '你好世界'
 	assert decision.resolve_input_literal('正文=- 人物要立住', body, [title, body], goal=goal) is None
 
@@ -818,7 +829,7 @@ def test_operation_target_exposes_pressed_checked_selected_expanded_states():
 		identity='id',
 		max_actions=6,
 		started_step=1,
-		params=DelegateSubgoalParams(objective='关闭斜体', completion='斜体关闭'),
+		params=DelegateSubgoalParams(objective='关闭斜体', completion='斜体关闭', reason='关闭斜体'),
 		start_url='https://example.org',
 		start_site='example.org',
 	)

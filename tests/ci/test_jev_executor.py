@@ -387,6 +387,7 @@ async def test_jev_reobserves_when_categories_load_during_native_capture(jev_bro
 			jev_base_url=httpserver.url_for('/'),
 			trace_path=tmp_path / 'trace.jsonl',
 			answer_llm=create_mock_llm(['{"text":"Beauty selected"}']),
+			checks=JevChecks(default='enforce'),
 		),
 	)
 	capture = jev_browser.get_browser_state_summary
@@ -445,6 +446,7 @@ async def test_read_only_operation_can_use_split_confidence(jev_browser, httpser
 			jev_base_url=httpserver.url_for('/'),
 			summary_llm=create_mock_llm(['{"text":"Visible article"}']),
 			answer_llm=create_mock_llm(['{"text":"Article saved"}']),
+			checks=JevChecks(default='enforce'),
 		),
 	)
 

@@ -381,7 +381,7 @@ def test_bu_requires_complete_manifest_and_gates_unknown_latency(tmp_path, capsy
 	cases = [
 		{'ultron_case_id': t['ultron_case_id'], 'case_id': t['id'], 'has_trace': True} for t in TASKS if t.get('ultron_case_id')
 	]
-	first, second, placeholder = [c['ultron_case_id'] for c in cases[:3]]
+	first, second, placeholder = (c['ultron_case_id'] for c in cases[:3])
 	cases[2]['has_trace'] = False
 	for c in cases:
 		uid = c['ultron_case_id']

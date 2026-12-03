@@ -446,6 +446,11 @@ class Candidate(JevModel):
 			label = f'[{self.key}] browser tab {json.dumps(self.name, ensure_ascii=False)} {self.href or ""}'
 		else:
 			label = f'[{self.key}] {self.role} {json.dumps(self.name, ensure_ascii=False)}'
+			if not self.name:
+				if color := self.context.get('color'):
+					label += f' color={json.dumps(color, ensure_ascii=False)}'
+				elif hint := self.context.get('icon_hint'):
+					label += f' hint={json.dumps(hint, ensure_ascii=False)}'
 			if self.tag == 'input' and self.input_type:
 				label += f' type={self.input_type}'
 			if self.placeholder:

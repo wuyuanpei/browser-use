@@ -743,10 +743,15 @@ async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode) ->
 		node,
 		r"""function() {
 			if (!this.isConnected) return null;
-			const labels = (this.getAttribute('aria-labelledby') || '').split(/\s+/)
+			const labelledBy = (this.getAttribute('aria-labelledby') || '').split(/\s+/)
 				.map(id => this.ownerDocument.getElementById(id)?.textContent || '').join(' ').trim();
-			return labels || this.getAttribute('aria-label') || this.getAttribute('placeholder') ||
-				this.getAttribute('title') || this.getAttribute('alt') || this.innerText || this.value || '';
+			const labels = Array.from(this.labels || [])
+				.map(label => label.innerText || label.textContent || '').join(' ').trim();
+			const isInputButton = this.tagName === 'INPUT' &&
+				['button', 'submit', 'reset', 'image'].includes((this.type || '').toLowerCase());
+			return labelledBy || labels || this.getAttribute('aria-label') || this.getAttribute('placeholder') ||
+				this.getAttribute('title') || this.getAttribute('alt') || (this.innerText || '').trim() ||
+				(isInputButton ? (this.value || '').trim() : '');
 		}""",
 	)
 

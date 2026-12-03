@@ -461,3 +461,57 @@ def test_formal_summary_rejects_attempts_that_ran_a_different_goal(tmp_path, cap
 	assert sorted(report['goal_mismatch_case_ids']) == ['57_2_4', '5_19']
 	header = (out / 'summary.md').read_text(encoding='utf-8').split('| 指标')[0]
 	assert '非正式可比' in header and '5_19' in header
+
+
+def test_interrupted_last_action_is_appended_but_finish_is_not(tmp_path):
+	def click(call, step, index):
+		return {
+			'kind': 'click',
+			'operation': 'click',
+			'model_call_id': call,
+			'label': str(index),
+			'native_action': {'click': {'index': index}},
+			'source_url': 'https://mail.example/',
+			'step': step,
+		}
+
+	done = click(1, 1, 10)
+	cut = {**click(2, 2, 20), 'operation': 'input', 'native_action': {'input': {'index': 20, 'text': '会议', 'clear': True}}}
+	finish = {'kind': 'finish', 'operation': 'finish', 'model_call_id': 3, 'native_action': {'finish': {}}}
+	runs = {
+		'73_xiaoyi_57_2_5': [('action_started', done, None), ('action_result', done, None), ('action_started', cut, 'timeout')],
+		'72_xiaoyi_57_2_4': [('action_started', done, None), ('action_result', done, None), ('action_started', finish, None)],
+		'74_xiaoyi_57_2_7': [('action_started', done, None), ('action_result', done, None)],
+	}
+	rows = []
+	for case_id, events in runs.items():
+		folder = tmp_path / 'runs' / case_id / 'attempt-01'
+		write(folder / 'trace.json', {'goal': 'g', 'history': [{**done, 'result': [{}]}]})
+		lines = []
+		for name, action, error in events:
+			lines.append(json.dumps({'event': name, 'action': action}, ensure_ascii=False))
+			if error:
+				lines.append(json.dumps({'event': 'action_result', 'action': action, 'error': error}, ensure_ascii=False))
+		(folder / 'events.jsonl').write_text('\n'.join(lines), encoding='utf-8')
+		write(
+			folder / 'jev_trace.jsonl',
+			{'event': 'system1_decision', 'outcome': 'execute', 'step': 2, 'target_label': '[20] textbox "正文"'},
+		)
+		rows.append({'case_id': case_id, 'attempt_dir': str(folder), 'elapsed_s': 1})
+	write(tmp_path / 'attempts.json', rows)
+	out = tmp_path / 'out'
+	ultron_export.main(['--attempts', str(tmp_path / 'attempts.json'), '--out', str(out)])
+	cut_trace = (out / '57_2_5' / 'trace.md').read_text(encoding='utf-8')
+	assert cut_trace.count('步骤 ') == 2
+	assert (
+		'步骤 2:' in cut_trace
+		and 'input [20] textbox "正文" {"text": "会议", "clear": true}（运行中断，结果未确认）' in cut_trace
+	)
+	for uid in ('57_2_4', '57_2_7'):
+		trace = (out / uid / 'trace.md').read_text(encoding='utf-8')
+		assert trace.count('步骤 ') == 1 and '运行中断' not in trace
+	manifest = read(out / 'export_manifest.json')
+	cases = {c['ultron_case_id']: c for c in manifest['cases']}
+	assert cases['57_2_5']['interrupted_action'] == {'step': 2, 'operation': 'input'}
+	assert cases['57_2_4']['interrupted_action'] is None and 'events.jsonl' in cases['57_2_4']['input_sha256']
+	assert manifest['counts']['interrupted_actions_appended'] == 1

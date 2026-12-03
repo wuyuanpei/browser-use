@@ -101,11 +101,52 @@ ACTION_FIELDS = {
 }
 
 
-def trace_markdown(history, labels, header):
+INTERRUPTED_SUFFIX = '（运行中断，结果未确认）'
+
+
+def action_key(action):
+	return str(action.get('model_call_id')), action.get('operation'), json.dumps(action.get('native_action'), sort_keys=True)
+
+
+def interrupted_action(folder, history, hashes):
+	"""Return the last started action that never completed because the run was cut off.
+
+	history only records completed actions, so an action interrupted by the run budget would
+	otherwise vanish from the judged trace even though it may have changed the page. The
+	planner's finish is never part of history and is not an interruption.
+	"""
+	events = folder / 'events.jsonl'
+	if not events.is_file():
+		return None
+	started = None
+	completed = set()
+	for line in read_input(events, hashes).decode('utf-8-sig').splitlines():
+		if not line.strip():
+			continue
+		event = json.loads(line)
+		action = event.get('action')
+		if not isinstance(action, dict):
+			continue
+		if event.get('event') == 'action_started':
+			started = action
+		elif event.get('event') == 'action_result' and not event.get('error'):
+			completed.add(action_key(action))
+	if started is None or started.get('operation') == 'finish':
+		return None
+	key = action_key(started)
+	if key in completed or key in {action_key(entry) for entry in history}:
+		return None
+	return started
+
+
+def trace_markdown(history, labels, header, interrupted=None):
 	blocks = []
-	for number, entry in enumerate(history, 1):
+	entries = [*history, *([interrupted] if interrupted else [])]
+	for number, entry in enumerate(entries, 1):
 		op = entry['operation']
 		params = (entry.get('native_action') or {}).get(op, {})
+		step = entry.get('step')
+		step = int(step) if isinstance(step, str) and step.isdigit() else step
 		result = (entry.get('result') or [{}])[0]
 		note = None
 		reason = ''
@@ -119,13 +160,15 @@ def trace_markdown(history, labels, header):
 		else:
 			if op == 'collect_page':
 				note = result.get('long_term_memory')
-			label = labels.get(entry.get('step')) or entry.get('label') or entry.get('target')
+			label = labels.get(step) or entry.get('label') or entry.get('target')
 			if not label and op in ('click', 'input'):
 				label = result.get('extracted_content')
 			business = {key: params[key] for key in ACTION_FIELDS.get(op, ()) if key in params}
 			if op == 'upload_file' and params.get('path'):
 				business['file'] = Path(params['path']).name
 			action = ' '.join(filter(None, [op, str(label or ''), json.dumps(business, ensure_ascii=False) if business else '']))
+		if entry is interrupted:
+			action += INTERRUPTED_SUFFIX
 		fields = [
 			('URL', entry.get('source_url', '')),
 			('观察', ''),
@@ -242,8 +285,10 @@ def render_case(task, attempt, files, include_header):
 	if include_header and run_row.get('started_at'):
 		header = f'执行时间: {run_row["started_at"]} — {run_row.get("execution_ended_at") or "未知"}\n\n'
 	answer = b''
+	interrupted = None
 	if folder is not None:
-		markdown = trace_markdown(trace['history'], selected_labels(folder, hashes), header)
+		interrupted = interrupted_action(folder, trace['history'], hashes)
+		markdown = trace_markdown(trace['history'], selected_labels(folder, hashes), header, interrupted)
 		result = folder / 'result.md'
 		if result.is_file():
 			answer = read_input(result, hashes)
@@ -270,6 +315,9 @@ def render_case(task, attempt, files, include_header):
 		'run_date': run_date,
 		'executed_suite_version': version or 'unknown',
 		'input_sha256': hashes,
+		'interrupted_action': (
+			{'step': interrupted.get('step'), 'operation': interrupted.get('operation')} if interrupted else None
+		),
 		'deepseek_verdict': (trace.get('evaluation') or {}).get('verdict', attempt.verdict),
 		'attempt_dir': str(folder) if folder is not None else None,
 	}
@@ -425,6 +473,7 @@ def export(args):
 		'skipped_unaligned': len(skipped),
 		'goal_mismatch_vs_ultron': sum(c['goal_matches_ultron'] is False for c in cases) if archive else None,
 		'goal_mismatch_vs_catalog': sum(c['executed_goal'] != c['catalog_task'] for c in cases if c['executed_goal']),
+		'interrupted_actions_appended': sum(c['interrupted_action'] is not None for c in cases),
 	}
 	files[Path('export_manifest.json')] = json_bytes(
 		{

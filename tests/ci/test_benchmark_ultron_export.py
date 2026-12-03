@@ -463,7 +463,7 @@ def test_formal_summary_rejects_attempts_that_ran_a_different_goal(tmp_path, cap
 	assert '非正式可比' in header and '5_19' in header
 
 
-def test_interrupted_last_action_is_appended_but_finish_is_not(tmp_path):
+def test_trailing_finish_and_interrupted_action_are_appended(tmp_path):
 	def click(call, step, index):
 		return {
 			'kind': 'click',
@@ -477,10 +477,23 @@ def test_interrupted_last_action_is_appended_but_finish_is_not(tmp_path):
 
 	done = click(1, 1, 10)
 	cut = {**click(2, 2, 20), 'operation': 'input', 'native_action': {'input': {'index': 20, 'text': '会议', 'clear': True}}}
-	finish = {'kind': 'finish', 'operation': 'finish', 'model_call_id': 3, 'native_action': {'finish': {}}}
+	finish = {
+		'kind': 'finish',
+		'operation': 'finish',
+		'model_call_id': 3,
+		'native_action': {'finish': {'success': True, 'reason': '已取消星标'}},
+		'source_url': 'https://mail.example/',
+		'step': 2,
+	}
+	finished = [('action_started', finish, None), ('action_result', finish, None)]
 	runs = {
 		'73_xiaoyi_57_2_5': [('action_started', done, None), ('action_result', done, None), ('action_started', cut, 'timeout')],
-		'72_xiaoyi_57_2_4': [('action_started', done, None), ('action_result', done, None), ('action_started', finish, None)],
+		'72_xiaoyi_57_2_4': [('action_started', done, None), ('action_result', done, None), *finished],
+		'75_xiaoyi_57_2_8': [
+			('action_started', done, None),
+			('action_result', done, None),
+			('action_started', finish, 'timeout'),
+		],
 		'74_xiaoyi_57_2_7': [('action_started', done, None), ('action_result', done, None)],
 	}
 	rows = []
@@ -507,11 +520,15 @@ def test_interrupted_last_action_is_appended_but_finish_is_not(tmp_path):
 		'步骤 2:' in cut_trace
 		and 'input [20] textbox "正文" {"text": "会议", "clear": true}（运行中断，结果未确认）' in cut_trace
 	)
-	for uid in ('57_2_4', '57_2_7'):
-		trace = (out / uid / 'trace.md').read_text(encoding='utf-8')
-		assert trace.count('步骤 ') == 1 and '运行中断' not in trace
+	finished_trace = (out / '57_2_4' / 'trace.md').read_text(encoding='utf-8')
+	assert finished_trace.count('步骤 ') == 2 and '运行中断' not in finished_trace
+	assert finished_trace.rstrip().endswith('推理: success: True reason: 已取消星标' + chr(10) + '  动作: finish')
+	assert (out / '57_2_8' / 'trace.md').read_text(encoding='utf-8').rstrip().endswith('动作: finish（运行中断，结果未确认）')
+	untouched = (out / '57_2_7' / 'trace.md').read_text(encoding='utf-8')
+	assert untouched.count('步骤 ') == 1 and 'finish' not in untouched
 	manifest = read(out / 'export_manifest.json')
 	cases = {c['ultron_case_id']: c for c in manifest['cases']}
-	assert cases['57_2_5']['interrupted_action'] == {'step': 2, 'operation': 'input'}
-	assert cases['57_2_4']['interrupted_action'] is None and 'events.jsonl' in cases['57_2_4']['input_sha256']
-	assert manifest['counts']['interrupted_actions_appended'] == 1
+	assert cases['57_2_5']['appended_step'] == {'step': 2, 'operation': 'input', 'completed': False}
+	assert cases['57_2_4']['appended_step'] == {'step': 2, 'operation': 'finish', 'completed': True}
+	assert cases['57_2_7']['appended_step'] is None and 'events.jsonl' in cases['57_2_7']['input_sha256']
+	assert (manifest['counts']['finish_steps_appended'], manifest['counts']['interrupted_steps_appended']) == (2, 2)

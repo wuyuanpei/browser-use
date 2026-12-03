@@ -79,10 +79,8 @@ class RunSettings(BaseModel):
 	jev: ModelEndpoint | None = None
 	min_operation_probability: float | None = Field(default=None, ge=0, le=1)
 	min_target_probability: float | None = Field(default=None, ge=0, le=1)
-	confidence_check: Literal['enforce', 'record'] | None = None
-	poc_mode: bool = False
-	record_target_offered: bool = False
-	record_candidate_diagnostics: bool = False
+	confidence_check: Literal['enforce', 'record'] = 'record'
+	record_candidate_diagnostics: bool = True
 	execution: ExecutionModel
 	evaluation: EvaluationModel
 	headless: bool
@@ -261,18 +259,15 @@ def runtime_settings(
 	except ValueError:
 		raise ValueError('PLANNER_MAX_TOKENS must be a positive integer') from None
 
-	raw_confidence_check = (os.getenv('BROWSER_USE_BENCHMARK_JEV_CONFIDENCE_CHECK', '').strip().lower() or None) if jev else None
+	raw_confidence_check = os.getenv('BROWSER_USE_BENCHMARK_JEV_CONFIDENCE_CHECK', '').strip().lower() or 'record'
 	return RunSettings(
 		profile=profile,
 		execution_mode=mode,
 		screenshot_policy=policy,
 		candidate_pipeline=candidate_pipeline,
-		confidence_check=cast(Literal['enforce', 'record'] | None, raw_confidence_check),
-		poc_mode=jev is not None and os.getenv('BROWSER_USE_BENCHMARK_JEV_POC_MODE', '').strip().lower() in {'1', 'true'},
-		record_target_offered=jev is not None
-		and os.getenv('BROWSER_USE_BENCHMARK_JEV_RECORD_TARGET_OFFERED', '').strip().lower() in {'1', 'true'},
+		confidence_check=cast(Literal['enforce', 'record'], raw_confidence_check),
 		record_candidate_diagnostics=jev is not None
-		and os.getenv('BROWSER_USE_BENCHMARK_JEV_RECORD_CANDIDATES', '').strip().lower() in {'1', 'true'},
+		and os.getenv('BROWSER_USE_BENCHMARK_JEV_RECORD_CANDIDATES', 'true').strip().lower() not in {'0', 'false'},
 		jev=jev,
 		execution=ExecutionModel(
 			model=endpoint.model, base_url=endpoint.base_url, api_key=endpoint.api_key, timeout=timeout, max_tokens=max_tokens

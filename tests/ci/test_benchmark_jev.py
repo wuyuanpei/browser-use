@@ -1169,15 +1169,13 @@ def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, 
 		assert evaluate(hint) == 'Planner 在复盘时决定是否向 Jev 提交截图。'
 
 
-@pytest.mark.parametrize('enable_noul', [False, True])
-def test_workbench_records_noul_without_gating_the_selected_action(
-	httpserver, httpserver_ipv4, tmp_path, monkeypatch, enable_noul
-):
+def test_workbench_records_action_metadata_without_noul_question(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
 	settings, saved, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	assert settings.confidence_check == 'record' and settings.record_candidate_diagnostics is True
 	run = BrowserUseRun(
 		httpserver.url_for('/task'),
 		'Press Save and report the outcome.',
-		settings.model_copy(update={'poc_mode': True, **({'record_target_offered': True} if enable_noul else {})}),
+		settings,
 		jev_artifact_dir=tmp_path / 'attempt',
 	)
 	try:
@@ -1189,16 +1187,7 @@ def test_workbench_records_noul_without_gating_the_selected_action(
 		assert metadata['action_path'] == 'mouse_dispatch'
 		assert metadata['hit']['id'] == 'save'
 		body, _ = requests[0]
-		if not enable_noul:
-			assert 'target_offered' not in body['questions']
-			return
-		noul = body['questions']['target_offered']
-		assert noul['type'] == 'noul' and 'criteria' not in noul
-		assert 'Save the record' in noul['instructions']
-		assert 'Save' in noul['instructions'] and 'Cancel' in noul['instructions']
-		trace = [json.loads(line) for line in Path(state['jev_trace_path']).read_text(encoding='utf-8').splitlines()]
-		decisions = [record for record in trace if record['event'] == 'system1_decision']
-		assert [record['target_offered'] for record in decisions] == [0.0]
+		assert 'target_offered' not in body['questions']
 	finally:
 		run.close()
 
@@ -1213,7 +1202,7 @@ def test_workbench_archives_candidates_and_offscreen_omissions(httpserver, https
 	run = BrowserUseRun(
 		httpserver.url_for('/task'),
 		'Press Save and report the outcome.',
-		settings.model_copy(update={'record_candidate_diagnostics': True}),
+		settings,
 		jev_artifact_dir=tmp_path / 'attempt',
 	)
 	try:
@@ -1240,7 +1229,6 @@ def test_workbench_decision_ledger_matches_the_archived_decisions(httpserver, ht
 	from browser_use.benchmark.ledger import decision_rows, write_ledger
 
 	settings, saved, _ = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
-	settings = settings.model_copy(update={'poc_mode': True, 'record_target_offered': True})
 	manager, batch, _ = _run_save_batch(httpserver, tmp_path, monkeypatch, settings)
 	attempt = manager.attempt_folder(batch['id'], batch['attempts'][0]['id'])
 	raw_trace = [json.loads(line) for line in (attempt / 'jev_trace.jsonl').read_text(encoding='utf-8').splitlines()]
@@ -1250,7 +1238,7 @@ def test_workbench_decision_ledger_matches_the_archived_decisions(httpserver, ht
 	assert saved == [True] and click.operation == 'CLICK' and click.action_status == 'executed_ok'
 	assert click.selected_target and click.top_candidates[0]['name'] == 'Save'
 	assert click.top_candidates[0]['role'] == 'button' and 'context' in click.top_candidates[0]
-	assert click.candidate_count == 2 and click.target_offered == 0
+	assert click.candidate_count == 2 and click.target_offered is None
 	assert click.model_call_id is not None and click.action_trace_line is not None
 	assert handback.operation == 'STEP_DONE' and handback.handback_reason == 'step_done'
 	assert handback.action_status is None

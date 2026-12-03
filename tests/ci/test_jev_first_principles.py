@@ -302,13 +302,13 @@ async def test_isolated_mode_exposes_upload_file_when_available_file_paths_set_w
 		llm=create_mock_llm(),
 		use_judge=False,
 		available_file_paths=[str(sample)],
-		jev=JevSettings(jev_api_key='test', mode='isolated', poc_mode=False, trace_path=tmp_path / 't1.jsonl'),
+		jev=JevSettings(jev_api_key='test', mode='isolated', trace_path=tmp_path / 't1.jsonl'),
 	)
 	agent_without = Agent(
 		task='Read page',
 		llm=create_mock_llm(),
 		use_judge=False,
-		jev=JevSettings(jev_api_key='test', mode='isolated', poc_mode=False, trace_path=tmp_path / 't2.jsonl'),
+		jev=JevSettings(jev_api_key='test', mode='isolated', trace_path=tmp_path / 't2.jsonl'),
 	)
 	try:
 		schema_with = agent_with._planner_output_format().model_json_schema()

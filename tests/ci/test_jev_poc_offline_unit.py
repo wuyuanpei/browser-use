@@ -180,8 +180,9 @@ def test_progress_fingerprint_preserves_control_values_while_ignoring_counters()
 	)
 
 
-def test_poc_policy_preserves_explicit_checks_and_recognizes_domain_family():
-	settings = JevSettings(poc_mode=True, checks=JevChecks(submit='enforce', confidence='record'))
+def test_default_checks_and_domain_family_matching():
+	settings = JevSettings(checks=JevChecks(submit='enforce'))
+	assert settings.checks.mode('confidence') == 'record'
 	assert settings.checks.mode('snapshot_alignment') == 'record'
 	assert settings.checks.mode('submit') == 'enforce'
 	assert rules.same_site_family('taobao.com', 'tmall.com')
@@ -190,14 +191,17 @@ def test_poc_policy_preserves_explicit_checks_and_recognizes_domain_family():
 
 
 @pytest.mark.parametrize(
-	('mode', 'unverified', 'success'), [(False, None, False), (True, None, True), (True, ['Missing'], False)]
+	('completion_mode', 'unverified', 'success'),
+	[('enforce', None, False), ('record', None, True), ('record', ['Missing'], False)],
 )
-async def test_finish_distinguishes_omitted_review_from_unverified_requirements(tmp_path, mode, unverified, success):
+async def test_finish_distinguishes_omitted_review_from_unverified_requirements(tmp_path, completion_mode, unverified, success):
 	agent = Agent(
 		task='Read items',
 		llm=create_mock_llm(),
 		use_judge=False,
-		jev=JevSettings(poc_mode=mode, jev_api_key='local-test', trace_path=tmp_path / 'trace.jsonl'),
+		jev=JevSettings(
+			checks=JevChecks(completion=completion_mode), jev_api_key='local-test', trace_path=tmp_path / 'trace.jsonl'
+		),
 	)
 	executor = agent._jev
 	assert executor is not None
@@ -245,7 +249,7 @@ async def test_poc_preserves_planner_result_if_answer_helper_fails(tmp_path):
 		task='Review results',
 		llm=create_mock_llm(),
 		use_judge=False,
-		jev=JevSettings(poc_mode=True, jev_api_key='local-test', trace_path=tmp_path / 'trace.jsonl'),
+		jev=JevSettings(jev_api_key='local-test', trace_path=tmp_path / 'trace.jsonl'),
 	)
 	executor = agent._jev
 	assert executor is not None

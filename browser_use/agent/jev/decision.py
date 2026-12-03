@@ -269,7 +269,6 @@ def build_questions(
 	enter_field: Candidate | None = None,
 	vision: PreparedImage | bool | None = None,
 	selected_targets: dict[str, list[Candidate]] | None = None,
-	include_target_offered: bool = False,
 ) -> dict[str, dict[str, Any]]:
 	params = run.params
 	if selected_targets is None:
@@ -339,22 +338,6 @@ def build_questions(
 			'type': 'choice',
 			'criteria': target_criteria,
 			'instructions': '\n'.join(context + target_rules),
-		}
-	if include_target_offered:
-		current_targets = {
-			op: criterion['current_targets']
-			for op, criterion in criteria.items()
-			if isinstance(criterion, dict) and 'current_targets' in criterion
-		}
-		questions['target_offered'] = {
-			'type': 'noul',
-			'instructions': '\n'.join(
-				context
-				+ [
-					'Is a target needed for the next step available among these candidates?',
-					json.dumps(current_targets, ensure_ascii=False),
-				]
-			),
 		}
 	return questions
 

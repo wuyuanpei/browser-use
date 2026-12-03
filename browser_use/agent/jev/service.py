@@ -10,7 +10,6 @@ from collections import Counter
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from datetime import date, timedelta
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path
@@ -220,31 +219,6 @@ def _repeated_intent(
 	return matches if revisits >= 2 else []
 
 
-def _stalled_actions(actions: list[ActionRecord], limit: int) -> list[ActionRecord]:
-	recent = actions[-limit:]
-	if not recent:
-		return []
-	last = recent[-1]
-	if last.operation == 'CLICK':
-		matches = all(
-			a.stalled_click and a.target_key == last.target_key and a.target_signature == last.target_signature for a in recent
-		)
-	elif last.operation == 'TYPE_TEXT':
-		clear = last.bu_action['input'].get('clear', True)
-		matches = all(
-			a.operation == 'TYPE_TEXT'
-			and a.status == 'executed_ok'
-			and a.target_key == last.target_key
-			and a.text == last.text
-			and a.field_value_changed is False
-			and a.bu_action['input'].get('clear', True) == clear
-			for a in recent
-		)
-	else:
-		return []
-	return recent if matches else []
-
-
 def _same_goal(left: DelegateSubgoalParams, right: DelegateSubgoalParams) -> bool:
 	left_completion = ' '.join(left.completion.casefold().split())
 	right_completion = ' '.join(right.completion.casefold().split())
@@ -359,7 +333,6 @@ class JevExecutor:
 					'answer_reserve_seconds',
 					'jev_timeout',
 					'screenshot_policy',
-					'poc_mode',
 					'vision_max_side',
 					'vision_jpeg_quality',
 				}
@@ -737,19 +710,6 @@ class JevExecutor:
 			self.settings.mode, self.settings.system1, self.runs[-1] if len(self.runs) > self._first_run else None, page
 		)
 		messages = [UserMessage(content=context)]
-		if self.settings.poc_mode and len(self.runs) == self._first_run:
-			today = date.today()
-			calendar = '; '.join(f'{offset:+d}d: {(today + timedelta(days=offset)).isoformat()}' for offset in (1, 2, 3, -7))
-			weekday = today.strftime('%A')
-			messages.append(
-				UserMessage(
-					content=(
-						f'<date_reference>Today: {today.isoformat()} ({weekday}); {calendar}</date_reference>\n'
-						'Treat prices labeled “登录以查看会员价” as unavailable until the site shows the price. '
-						'Distinguish publication dates from edit dates and lifetime popularity from a recent ranking.'
-					)
-				)
-			)
 		if records := self.captures.records[self._first_capture :]:
 			limit = min(PAGE_TEXT_LIMIT, VISIBLE_TEXT_LIMIT // len(records))
 			sensitive = collect_sensitive_data_values(self.agent.sensitive_data or {})
@@ -924,12 +884,7 @@ class JevExecutor:
 			self.step,
 		):
 			return 'out_of_scope', f'The page left the starting site ({run.start_site} -> {site}).'
-		stalled = self._poc_repeat_stop(run)
-		if stalled:
-			return stalled
-		if run.no_effect_streak >= NO_EFFECT_LIMIT and not (
-			self.settings.poc_mode and len(_stalled_actions(executed, NO_EFFECT_LIMIT)) == NO_EFFECT_LIMIT
-		):
+		if run.no_effect_streak >= NO_EFFECT_LIMIT:
 			return (
 				'no_effect',
 				f'The last {run.no_effect_streak} actions did not change the page. Consider a different route or control.',
@@ -940,20 +895,6 @@ class JevExecutor:
 			return 'loop_revisit', f'The page keeps returning to the same evidence in a {period}-action cycle.'
 		if len(executed) >= run.max_actions:
 			return 'action_budget', f'The action budget of this subgoal ({run.max_actions}) is used up. Review the result.'
-		return None
-
-	def _poc_repeat_stop(self, run: SubgoalRun) -> Stop | None:
-		actions = run.executed_actions
-		if not self.settings.poc_mode or not actions:
-			return None
-		if actions[-1].operation == 'TYPE_TEXT':
-			limit, message = LOOP_REPEAT_TYPE, 'Repeated typing into the same field did not advance the field state.'
-		elif actions[-1].operation == 'CLICK':
-			limit, message = LOOP_REPEAT_CLICK, 'Repeated clicking on the same control produced no meaningful page progress.'
-		else:
-			return None
-		if len(_stalled_actions(actions, limit)) == limit:
-			return 'loop_repeat', message
 		return None
 
 	def _choice_check(self, run: SubgoalRun, obs: Observation, choice: decision.Decision, *, request_vision: bool) -> Stop | None:
@@ -1051,16 +992,7 @@ class JevExecutor:
 	async def _action_check(self, run: SubgoalRun, obs: Observation, choice: decision.Decision) -> tuple[Stop | None, str | None]:
 		op, target = choice.operation, choice.target
 		repeated: Stop = ('repeated_action', 'System1 was about to repeat the same action on an unchanged page a third time.')
-		same_stalled_click = (
-			self.settings.poc_mode
-			and op == 'CLICK'
-			and target is not None
-			and len(stalled := _stalled_actions(run.executed_actions, NO_EFFECT_LIMIT)) == NO_EFFECT_LIMIT
-			and stalled[-1].operation == 'CLICK'
-			and stalled[-1].target_key == target.key
-			and stalled[-1].target_signature == _intent_target(target)
-		)
-		if op != 'TYPE_TEXT' and not same_stalled_click:
+		if op != 'TYPE_TEXT':
 			if self._repeat(run, obs, choice, None):
 				return repeated, None
 			if stop := self._loop_repeat(run, choice, None):
@@ -1104,8 +1036,6 @@ class JevExecutor:
 				and self.gate.evaluate('confidence', True, 'The proposed text could send an Enter key.', self.step)
 			):
 				return ('low_confidence', 'Focusing the same field supports typing only the delegated single-line text.'), None
-			if self.settings.poc_mode:
-				return None, text
 			return (repeated if self._repeat(run, obs, choice, text) else self._loop_repeat(run, choice, text)), text
 		return None, None
 
@@ -1240,15 +1170,9 @@ class JevExecutor:
 			enter_field=enter_field,
 			vision=image,
 			selected_targets=selected_targets,
-			include_target_offered=self.settings.poc_mode and self.settings.record_target_offered and self.backend.name == 'jev',
 		)
 		model = self.settings.jev_model if self.backend.name == 'jev' else None
 		request_chars = decision.request_size(system_state, questions, model, with_image=image is not None)
-		limit = min(MAX_REQUEST_CHARS, _VISION_REQUEST_CHAR_BUDGET) if image else MAX_REQUEST_CHARS
-		if request_chars > limit and 'target_offered' in questions:
-			# The diagnostic question must not reduce the candidate set used for decision-making.
-			del questions['target_offered']
-			request_chars = decision.request_size(system_state, questions, model, with_image=image is not None)
 		counts = {name: len(q['criteria']) for name, q in questions.items() if name != 'operation' and q['type'] == 'choice'}
 		observed_counts = {op.lower() + '_target': len(obs.candidates[op]) for op in selected_targets}
 		if pruning_stats['before']:
@@ -1678,7 +1602,7 @@ class JevExecutor:
 
 	def _record_candidate_details(self, request: _System1Request, reply: System1Reply | None) -> None:
 		summary = self._routed_observation
-		if summary is None or not (self.settings.poc_mode or self.settings.record_candidate_diagnostics):
+		if summary is None or not self.settings.record_candidate_diagnostics:
 			return
 		stats = request.stats
 		step = self.step
@@ -1950,10 +1874,6 @@ class JevExecutor:
 
 	def _record_decision(self, request: _System1Request, reply: System1Reply | None) -> None:
 		stats = request.stats
-		if 'target_offered' in request.questions:
-			answer = reply.answers.get('target_offered') if reply else None
-			value = answer.get('noul') if isinstance(answer, dict) else None
-			stats['target_offered'] = value if decision._is_probability(value) else None
 		self.trace.write('system1_decision', self.step, **stats)
 		self._record_candidate_details(request, reply)
 		directory = self.agent.settings.save_conversation_path
@@ -2379,7 +2299,7 @@ class JevExecutor:
 				result.extracted_content = reason
 			else:
 				error = type(exc).__name__
-				if self.settings.poc_mode and result.success and reason.strip():
+				if result.success and reason.strip():
 					result.extracted_content = reason
 				else:
 					result.success = False

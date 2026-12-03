@@ -619,7 +619,7 @@ async def start_stage(
 		time_budget_seconds=time_budget_seconds,
 		wrap_up_seconds=0.5 if time_budget_seconds is not None else 60,
 		answer_reserve_seconds=0.2 if time_budget_seconds is not None else 25,
-		checks=checks or JevChecks(),
+		checks=checks or JevChecks(default='enforce'),
 	)
 	agent = Agent(
 		task=goal,
@@ -1730,7 +1730,7 @@ async def test_handbacks_use_actual_page_and_results(case, steps, limit, expecte
 		httpserver,
 		tmp_path,
 		max_actions=limit,
-		checks=JevChecks(confidence='off') if case == 'unable' else JevChecks(),
+		checks=JevChecks(confidence='off') if case == 'unable' else JevChecks(default='enforce'),
 	)
 	try:
 		for _ in range(len(steps) + 1):

@@ -211,7 +211,6 @@ async def test_draft_editor_enter_adds_list_item_with_publish_button_on_page(jev
 		<script>editor.focus(); document.getSelection().collapse(editor.querySelector('li'), 0);</script>
 		""",
 	)
-	executor.settings.poc_mode = True
 	executor.helpers.text = AsyncMock(return_value='人物要立住')
 	fake = FakeJev(httpserver, [{'operation': 'TYPE_TEXT', 'target': '正文'}, {'operation': 'PRESS_ENTER'}])
 	try:
@@ -414,26 +413,6 @@ async def test_counter_changes_do_not_hide_a_stalled_control(jev_browser, httpse
 		assert run.handback and run.handback.reason == 'no_effect'
 		assert len(run.executed_actions) == 2 and all(action.page_changed for action in run.executed_actions)
 		assert await browser_eval(jev_browser, "document.querySelector('output').textContent") == 'Online 103'
-		assert not fake.errors
-	finally:
-		await close_driver(agent)
-
-
-@pytest.mark.parametrize(('operation', 'limit'), [('CLICK', 4), ('TYPE_TEXT', 3)])
-async def test_poc_stops_consecutive_stalled_actions(jev_browser, httpserver, tmp_path, operation, limit):
-	label = 'Refresh' if operation == 'CLICK' else 'Name'
-	body = '<button>Refresh</button>' if operation == 'CLICK' else '<label>Name<input value="Alice"></label>'
-	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, body=body)
-	executor.settings.poc_mode = True
-	executor.helpers.text = AsyncMock(return_value='Alice')
-	fake = FakeJev(httpserver, [{'operation': operation, 'target': label}] * limit)
-	try:
-		for _ in range(limit):
-			assert (await routed(agent)).model_output is not None
-		assert (await routed(agent)).model_output is None
-		run = executor.runs[-1]
-		assert run.handback and run.handback.reason == 'loop_repeat'
-		assert len(run.executed_actions) == limit and all(a.status == 'executed_ok' for a in run.executed_actions)
 		assert not fake.errors
 	finally:
 		await close_driver(agent)

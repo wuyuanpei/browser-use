@@ -60,7 +60,7 @@ CheckName = Literal['risky_action', 'submit', 'completion', 'confidence', 'scope
 
 
 class JevChecks(JevModel):
-	default: CheckMode = 'enforce'
+	default: CheckMode = 'record'
 	risky_action: CheckMode | None = None
 	submit: CheckMode | None = None
 	completion: CheckMode | None = None
@@ -103,8 +103,7 @@ class JevSettings(JevModel):
 	jev_model: str = 'jev-latest'
 	jev_api_key: str | None = Field(default=None, repr=False, exclude=True)
 	jev_timeout: float = Field(default=10, gt=0, le=120)
-	record_target_offered: bool = False
-	record_candidate_diagnostics: bool = False
+	record_candidate_diagnostics: bool = True
 	screenshot_policy: Literal['off', 'always', 'smart'] = 'off'
 	candidate_pipeline: CandidatePipeline | None = None
 	pruning_budget_ms: float = Field(default=300, ge=0, allow_inf_nan=False)
@@ -136,7 +135,6 @@ class JevSettings(JevModel):
 	capture_dir: str | Path | None = None
 	# programmatic checks
 	verify_typed_text: bool = True
-	poc_mode: bool = False
 	checks: Annotated[JevChecks, BeforeValidator(_parse_checks)] = Field(default_factory=JevChecks)
 	risky_action_labels: list[str] | None = None
 
@@ -168,11 +166,6 @@ class JevSettings(JevModel):
 			raise ValueError('system1_llm is required for the LLM backend')
 		if self.system1_llm_two_stage and self.system1 != 'llm':
 			raise ValueError('system1_llm_two_stage requires the LLM backend')
-		if self.poc_mode and 'default' not in self.checks.model_fields_set:
-			poc_checks = ('risky_action', 'submit', 'scope', 'snapshot_alignment', 'completion')
-			self.checks = self.checks.model_copy(
-				update={name: 'record' for name in poc_checks if getattr(self.checks, name) is None}
-			)
 		return self
 
 

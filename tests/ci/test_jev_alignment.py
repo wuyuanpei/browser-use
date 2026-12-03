@@ -5,7 +5,7 @@ import pytest
 
 from browser_use import Agent
 from browser_use.agent.jev import state
-from browser_use.agent.jev.views import DelegateSubgoalParams, JevSettings, Observation, ScrollRegion, SubgoalRun
+from browser_use.agent.jev.views import DelegateSubgoalParams, JevChecks, JevSettings, Observation, ScrollRegion, SubgoalRun
 from browser_use.browser.views import BrowserStateSummary
 from browser_use.dom.views import SerializedDOMState
 from tests.ci.conftest import create_mock_llm
@@ -123,7 +123,7 @@ async def test_failed_capture_check_and_handback_have_the_same_two_attempts(tmp_
 		task='Read items',
 		llm=create_mock_llm(),
 		use_judge=False,
-		jev=JevSettings(jev_api_key='test', screenshot_policy='always', trace_path=trace),
+		jev=JevSettings(jev_api_key='test', screenshot_policy='always', trace_path=trace, checks=JevChecks(default='enforce')),
 	)
 	e = agent._jev
 	assert e is not None

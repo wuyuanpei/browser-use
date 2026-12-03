@@ -674,8 +674,6 @@ class BrowserUseRun:
 			jev_config['jev'] = JevSettings.model_validate(
 				{
 					'mode': settings.execution_mode,
-					'poc_mode': settings.poc_mode,
-					'record_target_offered': settings.record_target_offered,
 					'record_candidate_diagnostics': settings.record_candidate_diagnostics,
 					'checks': {'confidence': settings.confidence_check},
 					'screenshot_policy': settings.screenshot_policy,

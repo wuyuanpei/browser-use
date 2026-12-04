@@ -17,6 +17,7 @@ TWO_LEVEL_SUFFIXES = frozenset(
 _EFFECT_LABELS = {
 	'bookmark': ('收藏', '取消收藏', '已收藏', 'bookmark', 'add to favorites', 'remove from favorites'),
 	'like': ('点赞', '取消点赞', 'like', 'unlike'),
+	'follow': ('关注', '取消关注', '已关注', '回关', '互相关注', 'follow', 'unfollow'),
 	'send': ('发送', '发送邮件', 'send'),
 	'publish': ('发布', 'publish', 'post'),
 	'delete': ('删除', '确认删除', 'delete'),
@@ -27,6 +28,7 @@ _EFFECT_LABELS = {
 }
 _SETTING_NAME = re.compile(r'(?:(?:启用|开启|停用|禁用).+功能|(?:enable|disable) .+)')
 SEND_EFFECTS = frozenset({'send', 'publish', 'share'})
+SOCIAL_TOGGLES = frozenset({'like', 'bookmark', 'follow'})
 _SITE_FAMILIES = (
 	frozenset({'taobao.com', 'tmall.com'}),
 	frozenset({'jd.com', '3.cn', 'jd.hk'}),
@@ -112,21 +114,34 @@ def select_match_text(options: list[tuple[str, str | None]], k: int) -> str | No
 	return None
 
 
-def risky_effect(role: str, name: str, extra_labels: list[str] | None = None) -> str | None:
+def strip_icon_glyphs(name: str) -> str:
+	return ''.join(ch for ch in name if unicodedata.category(ch) != 'Co')
+
+
+def risky_effect(
+	role: str, name: str, extra_labels: list[str] | None = None, *, action_hint: str | None = None, in_nav: bool = False
+) -> str | None:
+	if role in {'link', 'tab', 'navigation'}:
+		return None
+	if not in_nav and action_hint in SOCIAL_TOGGLES:
+		return action_hint
 	if role not in {'button', 'menuitem', 'switch'}:
 		return None
-	normalized = name.strip().casefold()
+	normalized = re.sub(r'^[\s+＋]+', '', strip_icon_glyphs(name)).strip().casefold()
+	if not normalized:
+		return None
 	for effect, labels in _EFFECT_LABELS.items():
 		for label in labels:
 			if normalized.startswith(label):
 				remainder = normalized[len(label) :]
 				if (
 					not remainder
-					or not label.isascii()
+					or (not label.isascii() and effect != 'follow')
 					or remainder[0].isspace()
 					or unicodedata.category(remainder[0]).startswith('P')
+					or (effect == 'follow' and unicodedata.category(remainder[0]).startswith('S'))
 				):
-					return effect
+					return None if in_nav and effect in SOCIAL_TOGGLES else effect
 	if _SETTING_NAME.fullmatch(normalized):
 		return 'account_setting'
 	if extra_labels and any(normalized == label.strip().casefold() for label in extra_labels):
@@ -137,7 +152,11 @@ def risky_effect(role: str, name: str, extra_labels: list[str] | None = None) ->
 def enter_effect(field: Candidate, click_candidates: list[Candidate]) -> tuple[str, Candidate] | None:
 	"""Find the control whose effect Enter in this form or editor can trigger."""
 	if field.form_key is not None:
-		controls = [c for c in click_candidates if c.form_key == field.form_key and c.risky_effect]
+		controls = [
+			c
+			for c in click_candidates
+			if c.form_key == field.form_key and c.risky_effect and (c.is_submit or c.risky_effect not in SOCIAL_TOGGLES)
+		]
 		controls.sort(key=lambda c: not c.is_submit)
 	else:
 		allowed = {'send'} if field.rich_text else SEND_EFFECTS

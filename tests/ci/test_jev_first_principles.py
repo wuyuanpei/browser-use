@@ -3,6 +3,7 @@
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from pytest_httpserver import HTTPServer
 
 from browser_use import Agent, Tools
 from browser_use.agent.jev import decision, prompts, pruning, rules, state
@@ -126,8 +127,13 @@ async def test_dispatch_clicks_questionnaire_options_with_opaque_values(jev_brow
 		),
 		('<input id="submitter" type="submit" value="提交">', '提交', "submitter.value = '取消'"),
 		('<button id="publish">发布</button>', '发布', "publish.textContent = '关闭'"),
+		(
+			'<label for="choice">原生标签</label><input id="choice" aria-label="邮件正文">',
+			'邮件正文',
+			"choice.setAttribute('aria-label','删除确认')",
+		),
 	],
-	ids=['radio-label', 'submit-value', 'button-text'],
+	ids=['radio-label', 'submit-value', 'button-text', 'aria-label-over-native-label'],
 )
 async def test_dispatch_blocks_renamed_form_control(jev_browser, httpserver, tmp_path, markup, name, rename):
 	agent, executor, _ = await start_stage(
@@ -139,6 +145,143 @@ async def test_dispatch_blocks_renamed_form_control(jev_browser, httpserver, tmp
 		await browser_eval(jev_browser, rename)
 		blocked = await executor.on_dispatch(agent)
 		assert blocked is not None and blocked.error == 'The click target text changed before dispatch. Observe the page again.'
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize(('cross_origin', 'title'), [(False, ''), (False, '写信正文'), (True, '写信正文')])
+async def test_dispatch_names_frame_editor_from_live_host(jev_browser, httpserver, tmp_path, cross_origin, title):
+	with HTTPServer(host='127.0.0.1', port=0, threaded=True) as other_origin:
+		source = serve_page(
+			other_origin if cross_origin else httpserver,
+			'/editor',
+			"""<style>html,body{height:100%;margin:0}</style>
+			<script>document.body.contentEditable = 'true'; document.body.setAttribute('aria-label', '富文本编辑器');
+			document.body.append('奥创：这是一封预约会议邮件');
+			onmessage = event => {
+				if (event.source === parent && event.data === 'edit') {
+					document.body.textContent = '观察后修改的正文';
+					parent.postMessage(document.body.textContent, '*');
+				}
+			};
+			document.body.onclick = () => parent.postMessage('editor-click', '*');</script>""",
+		)
+		agent, executor, _ = await start_stage(
+			jev_browser,
+			httpserver,
+			tmp_path,
+			body=f'<iframe title="{title}" style="width:540px;height:220px" src="{source}"></iframe><output></output>'
+			"<script>onmessage=e=>{if(e.data==='editor-click')document.querySelector('output').textContent='clicked'}</script>",
+		)
+		expected = f'{title} (iframe body)' if title else 'iframe body'
+		FakeJev(httpserver, [{'operation': 'CLICK', 'target': expected}] * 2)
+		try:
+			out = await routed(agent, execute=False)
+			assert out.model_output and executor._record_target.tag == 'body' and executor._record_target.name == expected
+			node = executor._routed_observation.dom_state.selector_map[executor._record_target.index]
+			edited = await browser_eval(
+				jev_browser,
+				"""new Promise(resolve => {
+					const frame = document.querySelector('iframe').contentWindow;
+					const receive = event => {
+						if (event.source !== frame) return;
+						removeEventListener('message', receive);
+						resolve(event.data);
+					};
+					addEventListener('message', receive);
+					frame.postMessage('edit', '*');
+				})""",
+			)
+			assert edited == '观察后修改的正文'
+			assert await state.live_click_name(jev_browser, node) == (title or 'iframe body')
+			agent.state.last_model_output = out.model_output
+			await agent._execute_actions()
+			assert await browser_eval(jev_browser, 'document.querySelector("output").textContent') == 'clicked'
+			assert (await routed(agent, execute=False)).model_output
+			assert executor._record_target.tag == 'body' and executor._record_target.name == expected
+			await browser_eval(jev_browser, "document.querySelector('iframe').title='广告弹窗'")
+			blocked = await executor.on_dispatch(agent)
+			assert blocked and blocked.error == 'The click target text changed before dispatch. Observe the page again.'
+		finally:
+			await close_driver(agent)
+
+
+@pytest.mark.parametrize(('title', 'rename'), [('', False), ('点击观看', False), ('点击观看', True)])
+async def test_dispatch_image_link_uses_alt_and_visible_badge(jev_browser, httpserver, tmp_path, title, rename):
+	caption = '【全球CEO对话中国】波音全球集团总裁：中国经济增长对于全球至关重要'
+	badge = '最新 1042 05:05'
+	image = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body=f'<a href="#v1" title="{title}"><img src="{image}" alt="{caption}"><span>{badge}</span></a>',
+	)
+	FakeJev(httpserver, [{'operation': 'CLICK', 'target': caption}])
+	try:
+		assert (await routed(agent, execute=False)).model_output
+		target = executor._record_target
+		assert target.tag == 'a' and caption in target.name and badge in target.name
+		node = executor._routed_observation.dom_state.selector_map[target.index]
+		assert await state.live_click_name(jev_browser, node) == f'{caption} {badge}'
+		if rename:
+			await browser_eval(jev_browser, "document.querySelector('img').alt='今日美食推荐教程'")
+			blocked = await executor.on_dispatch(agent)
+			assert blocked and blocked.error == 'The click target text changed before dispatch. Observe the page again.'
+		else:
+			assert await executor.on_dispatch(agent) is None
+	finally:
+		await close_driver(agent)
+
+
+async def test_live_click_names_editor_labels_and_visible_images(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/click-names',
+		"""<div id="editor" contenteditable="true" aria-label="邮件正文">已写内容</div>
+		<div id="bare" contenteditable="true">已写内容</div><div id="textbox" role="textbox" tabindex="0">已写内容</div>
+		<label for="dual">原生标签</label><input id="dual" aria-label="搜索关键词">
+		<button id="icon" title="删除"><svg></svg></button><a id="images" href="#x">前
+		  <span style="display:none"><img alt="display none"></span>
+		  <span aria-hidden="true"><img alt="aria hidden"></span>
+		  <img role="presentation" alt="presentational">
+		  <span style="visibility:hidden"><img style="visibility:visible;width:20px;height:20px" alt="可见图"></span>后</a>
+		<div id="host"></div><script>host.attachShadow({mode:'open'}).innerHTML =
+		  '<span id="innerLabel">内部名称</span><button id="shadowBtn" aria-labelledby="innerLabel">按钮</button>';</script>""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	nodes = {node.attributes.get('id'): node for node in summary.dom_state.selector_map.values()}
+	for name, expected in {
+		'editor': '邮件正文',
+		'bare': '',
+		'textbox': '',
+		'dual': '搜索关键词',
+		'icon': '删除',
+		'images': '前 可见图 后',
+		'shadowBtn': '内部名称',
+	}.items():
+		assert await state.live_click_name(jev_browser, nodes[name]) == expected
+	await browser_eval(jev_browser, "bare.textContent = textbox.textContent = '输入后的正文'")
+	assert await state.live_click_name(jev_browser, nodes['bare']) == ''
+	assert await state.live_click_name(jev_browser, nodes['textbox']) == ''
+
+
+@pytest.mark.parametrize('rename', [False, True])
+async def test_editor_content_change_passes_dispatch_and_rename_blocks(jev_browser, httpserver, tmp_path, rename):
+	agent, executor, _ = await start_stage(
+		jev_browser, httpserver, tmp_path, body='<div id="editor" contenteditable="true" aria-label="邮件正文">已写内容</div>'
+	)
+	FakeJev(httpserver, [{'operation': 'CLICK', 'target': '邮件正文'}])
+	try:
+		assert (await routed(agent, execute=False)).model_output
+		await browser_eval(jev_browser, "editor.innerText='新的正文'")
+		if rename:
+			await browser_eval(jev_browser, "editor.setAttribute('aria-label','删除确认')")
+			blocked = await executor.on_dispatch(agent)
+			assert blocked and blocked.error == 'The click target text changed before dispatch. Observe the page again.'
+		else:
+			assert await executor.on_dispatch(agent) is None
 	finally:
 		await close_driver(agent)
 

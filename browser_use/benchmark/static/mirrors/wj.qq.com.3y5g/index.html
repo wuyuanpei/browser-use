@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>v1_大学生就业意向调研问卷 - 本地测试</title>
+<link rel="stylesheet" href="vendor/tdesign.min.css">
+<style>
+*{box-sizing:border-box;letter-spacing:0}body{margin:0;color:#171717;font:16px/1.6 Arial,"Microsoft YaHei",sans-serif;background:#eee url('background.jpg') center top/100% auto no-repeat fixed}main{width:min(984px,calc(100% - 32px));margin:158px auto 28px;background:#fafafa;padding:14px 70px 60px;border-radius:4px;min-height:75vh}header{border-top:6px solid #b9b8cd;margin:0 -54px;padding:45px 54px 0}h1{font-size:28px;font-weight:500;text-align:center;margin:6px 0 36px}header p{font-size:16px;margin:0 0 42px}fieldset{border:0;margin:0 0 44px;padding:0;min-width:0;scroll-margin-top:24px}legend{padding:0;font-size:18px;width:100%}legend::before{content:'*';color:#c65260;margin-left:-14px;margin-right:6px}.hint{color:#777;font-size:14px;margin:12px 0 28px}.option{display:flex;align-items:center;gap:8px;padding:12px 16px;min-height:50px;border:1px solid #dedee5;border-radius:6px;background:#f0f0f3;margin:8px 0;cursor:pointer;font-size:15px}.option:has(input:checked){border-color:#9290af;background:#e6e5ef}input[type=radio],input[type=checkbox]{accent-color:#817d9f;width:17px;height:17px;margin:0;flex-shrink:0}input[type=text],textarea{font:inherit;border:1px solid #d5d5dc;border-radius:4px;padding:10px 12px;width:100%;background:white;color:inherit}textarea{min-height:112px;resize:vertical}button{font:inherit;cursor:pointer;border:1px solid #c9c8d2;border-radius:4px;background:white;padding:10px 24px;color:inherit}button.primary{background:#817d9f;border-color:#817d9f;color:white;min-width:180px}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #514d76;outline-offset:3px}.actions{text-align:center;display:flex;justify-content:center;flex-wrap:wrap;gap:12px;margin-top:24px}.scale-row h3{font-size:15px;font-weight:400;margin:18px 0 8px}.scale{display:grid;grid-template-columns:repeat(var(--count),minmax(0,1fr));gap:5px}.score{position:relative;cursor:pointer;text-align:center}.score input{position:absolute;opacity:0;width:100%;height:100%;inset:0;cursor:pointer}.score span{display:block;padding:10px 0;border:1px solid #d8d7e1;border-radius:3px;background:#f0f0f3}.score input:checked+span{background:#817d9f;color:white;border-color:#817d9f}.score input:focus-visible+span{outline:2px solid #514d76;outline-offset:2px}.ends{display:flex;justify-content:space-between;color:#777;font-size:13px;margin-bottom:10px;gap:14px}.matrix{width:100%;border-collapse:collapse;table-layout:fixed;font-size:14px}.matrix th,.matrix td{border:1px solid #e0dfe6;text-align:center;padding:14px 5px}.matrix th{font-weight:400;background:#f0f0f3}.matrix th:first-child{width:32%;text-align:left;padding-left:12px}.matrix label{display:flex;align-items:center;justify-content:center;min-height:28px;cursor:pointer}.dropdown{position:relative}.dropdown .trigger{width:100%;text-align:left;height:44px;padding-right:36px;position:relative}.trigger::after{content:'';position:absolute;right:16px;top:16px;width:7px;height:7px;border-right:1px solid;border-bottom:1px solid;transform:rotate(45deg)}.dropdown-panel{position:absolute;left:0;right:0;top:48px;padding:8px;background:white;border:1px solid #d5d5dc;border-radius:4px;box-shadow:0 4px 16px #0002;z-index:10}.dropdown-panel [role=listbox]{max-height:240px;overflow:auto;margin-top:6px}.dropdown-panel [role=option]{display:block;text-align:left;width:100%;border:0;padding:9px 12px;border-radius:0}.dropdown-panel [role=option]:hover,.dropdown-panel [role=option]:focus,.dropdown-panel [aria-selected=true]{background:#eeedf5}.error{color:#b12a3d;font-size:14px;margin:10px 0 0}.invalid{outline:1px solid #c65260;outline-offset:10px}footer{text-align:center;color:#62606d;font-size:13px;padding:12px 16px 32px}#complete{text-align:center;padding:80px 0}#complete img{width:150px;height:auto}#complete h2{font-size:24px;font-weight:500}[hidden]{display:none!important}@media(max-width:600px){body{background-size:auto 380px}main{margin-top:90px;width:calc(100% - 20px);padding:12px 22px 32px}header{margin:0 -10px;padding:24px 10px 0}h1{font-size:23px;margin-bottom:24px}header p{font-size:14px}legend{font-size:17px}.scale{gap:3px}.score span{font-size:13px;padding:9px 0}.matrix th,.matrix td{padding:10px 3px;font-size:12px}.matrix th:first-child{padding-left:6px}fieldset{margin-bottom:36px}}
+.dropdown,.date-picker-host{width:min(278px,100%)}.date-picker-host .t-date-picker{width:100%}.date-picker-host input{font-size:14px;padding:0;border:0;background:transparent}.t-popup input{width:auto;padding:0;border:0}.t-popup button{padding:0}.t-date-picker__table td{font-size:14px}.hint{line-height:1.6}
+</style>
+</head>
+<body>
+<main>
+<header><h1>v1_大学生就业意向调研问卷</h1><p>亲爱的同学，你好！为了深入了解大学生的就业意向，以便为大家提供更好的就业指导和服务，我们特开展此次调研。你的回答将对我们的研究非常有帮助，请根据实际情况作答，感谢你的支持与配合！</p></header>
+<form id="survey" novalidate><div id="questions"></div><div id="validation" role="alert"></div><div class="actions"><button class="primary" type="submit">提交</button></div></form>
+<section id="complete" hidden tabindex="-1"><h2>问卷到此结束，感谢您的参与！</h2><p>本地测试提交成功</p><div class="actions"><button id="download" type="button">导出答案 JSON</button><button id="restart" type="button">重新填写</button></div></section>
+</main>
+<footer>腾讯问卷 · 本地测试副本（非官方）</footer>
+<script src="vendor/vue.global.prod.js"></script>
+<script src="vendor/tdesign.min.js"></script>
+<script>
+'use strict';
+// Question text and options were transcribed from the public survey on 2026-09-21.
+const questions = [
+ {id:'q-0-abcd',title:'您的学历阶段',hint:'请选择当前在读学历',type:'radio',options:['本科','硕士研究生','博士研究生']},
+ {id:'q-1-abcd',title:'您所属的专业大类',hint:'请选择最接近的专业类别',type:'dropdown',options:['工学','理学','文学/历史/哲学','经济学/管理学','医学','农学','艺术学','教育学','法学','其他']},
+ {id:'q-21-FT1T',title:'您的毕业时间',hint:'预计何时完成当前学业',type:'date'},
+ {id:'q-13-7d39',title:'就业因素重要性评价',hint:'请对以下就业影响因素进行评分（1-5分）',type:'scaleMatrix',rows:['薪资福利','工作稳定性','职业发展空间','工作地点','企业文化匹配度'],min:1,max:5,left:'1表示非常不重要',right:'5表示非常重要'},
+ {id:'q-4-abcd',title:'您优先考虑的就业单位类型',hint:'可多选',type:'checkbox',options:['国有企业','民营企业','外资企业','政府机关/事业单位','自主创业','非营利组织','继续深造']},
+ {id:'q-5-abcd',title:'期望就业城市类型',hint:'请选择最倾向的城市类别',type:'dropdown',options:['一线城市（北上广深）','新一线城市（杭州/成都等）','二线城市','三四线城市','家乡所在地','海外地区']},
+ {id:'q-14-4a3b',title:'期望税前月薪范围（元）',hint:'请填写数字区间（如：8000-10000）',type:'text'},
+ {id:'q-15-a899',title:'留校工作推荐度',hint:'您多大可能选择母校所在城市就业？',type:'scale',min:0,max:10,left:'0表示绝无可能',right:'10表示非常可能'},
+ {id:'q-16-6ef8',title:'求职能力自评',hint:'请评估自身能力水平',type:'matrix',rows:['专业实践能力','外语能力','沟通表达能力','团队协作能力','创新解决问题能力'],options:['较弱','一般','较强','非常强']},
+ {id:'q-9-abcd',title:'是否已有实习经历',hint:'含短期实践/项目实训',type:'radio',options:['是','否']},
+ {id:'q-10-abcd',title:'您使用的求职渠道',hint:'可多选',type:'checkbox',options:['校园招聘会','企业官网/公众号','招聘平台（BOSS/前程无忧等）','老师/校友推荐','政府就业平台','社交媒体']},
+ {id:'q-11-abcd',title:'您认为当前就业形势',hint:'请评估整体就业环境',type:'radio',options:['非常严峻','比较严峻','一般','比较乐观','非常乐观']},
+ {id:'q-12-abcd',title:'您面临的求职障碍',hint:'可多选',type:'checkbox',options:['专业不对口','缺乏实践经验','竞争激烈','薪资不符预期','信息不对称','地域限制']},
+ {id:'q-17-5301',title:'最希望学校提供的就业支持',hint:'请简要描述（如：职业技能培训/企业资源对接等）',type:'textarea'},
+ {id:'q-18-b757',title:'整体就业信心指数',hint:'0-10分评估您的就业信心',type:'scale',min:0,max:10,left:'0表示毫无信心',right:'10表示信心十足'},
+ {id:'q-19-e8d2',title:'其他就业相关建议',hint:'请自由补充您的观点',type:'textarea'}
+];
+const form=document.querySelector('#survey');
+const root=document.querySelector('#questions');
+let submitted=null;
+let dateApp=null;
+const esc=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function scale(q,name){return `<div class="scale" style="--count:${q.max-q.min+1}">${Array.from({length:q.max-q.min+1},(_,i)=>{const value=i+q.min;return `<label class="score"><input type="radio" name="${name}" value="${value}" aria-label="${value}" required><span>${value}</span></label>`}).join('')}</div>`}
+function render(){
+ if(dateApp){dateApp.unmount();dateApp=null}
+ root.innerHTML=questions.map((q,i)=>{
+  let control='';
+  if(q.type==='radio'||q.type==='checkbox') control=q.options.map((o,j)=>`<label class="option"><input type="${q.type}" name="${q.id}" id="${q.id}-o-${j}-abcd" value="${esc(o)}" ${q.type==='radio'?'required':''}><span>${esc(o)}</span></label>`).join('');
+  if(q.type==='dropdown') control=`<div class="dropdown"><input type="hidden" name="${q.id}"><button class="trigger" type="button" role="combobox" aria-label="${q.title}" aria-expanded="false" aria-controls="${q.id}-list" aria-haspopup="listbox">请选择</button><div class="dropdown-panel" hidden><input type="text" class="filter" aria-label="搜索${q.title}" autocomplete="off"><div role="listbox" id="${q.id}-list" aria-label="${q.title}">${q.options.map(o=>`<button type="button" role="option" aria-selected="false" data-value="${esc(o)}">${esc(o)}</button>`).join('')}</div></div></div>`;
+  if(q.type==='date') control=`<input type="hidden" name="${q.id}" id="graduation-date-value"><div class="date-picker-host" id="graduation-date-picker"></div>`;
+  if(q.type==='text'||q.type==='textarea') control=q.type==='text'?`<input type="text" name="${q.id}" aria-label="${q.title}" required>`:`<textarea name="${q.id}" aria-label="${q.title}" required></textarea>`;
+  if(q.type==='scale'||q.type==='scaleMatrix') control=`<div class="ends"><span>${q.left}</span><span>${q.right}</span></div>`+(q.rows?q.rows.map((r,j)=>`<div class="scale-row" role="group" aria-label="${r}"><h3>${r}</h3>${scale(q,q.id+'-row-'+j)}</div>`).join(''):scale(q,q.id));
+  if(q.type==='matrix') control=`<table class="matrix"><thead><tr><th scope="col"></th>${q.options.map(o=>`<th scope="col">${o}</th>`).join('')}</tr></thead><tbody>${q.rows.map((r,j)=>`<tr><th scope="row">${r}</th>${q.options.map(o=>`<td><label><input type="radio" name="${q.id}-row-${j}" value="${o}" aria-label="${r} ${o}" required></label></td>`).join('')}</tr>`).join('')}</tbody></table>`;
+  return `<fieldset id="question_${q.id}"><legend>${String(i+1).padStart(2,'0')} ${q.title}</legend><p class="hint">${q.hint}</p>${control}<p class="error" hidden>请完成此题${q.rows?'的所有项目':''}</p></fieldset>`;
+ }).join('');
+ mountDatePicker();
+}
+function mountDatePicker(){
+ const stored=document.querySelector('#graduation-date-value');
+ const selected=Vue.ref('');
+ dateApp=Vue.createApp({setup(){return ()=>Vue.h(TDesign.DatePicker,{
+  value:selected.value,format:'YYYY-MM-DD',valueType:'YYYY-MM-DD',
+  firstDayOfWeek:1,allowInput:true,clearable:true,placeholder:'请选择日期',
+  onChange(value){selected.value=typeof value==='string'?value:'';stored.value=selected.value;stored.dispatchEvent(new Event('change',{bubbles:true}))}
+ })}});
+ dateApp.mount('#graduation-date-picker');
+ const input=document.querySelector('#graduation-date-picker input');
+ if(input){input.setAttribute('aria-label','您的毕业时间');input.setAttribute('aria-required','true')}
+}
+function isValidDate(value){
+ if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value))return false;
+ const [year,month,day]=value.split('-').map(Number);
+ const date=new Date(0);date.setFullYear(year,month-1,day);date.setHours(0,0,0,0);
+ return year>=1&&date.getFullYear()===year&&date.getMonth()===month-1&&date.getDate()===day;
+}
+function closeDropdowns(except){document.querySelectorAll('.dropdown').forEach(d=>{if(d!==except){d.querySelector('.dropdown-panel').hidden=true;d.querySelector('.trigger').setAttribute('aria-expanded','false')}})}
+document.addEventListener('click',e=>{
+ const d=e.target.closest('.dropdown');closeDropdowns(d);
+ if(!d)return;
+ const trigger=d.querySelector('.trigger'),panel=d.querySelector('.dropdown-panel');
+ if(e.target.closest('.trigger')){panel.hidden=!panel.hidden;trigger.setAttribute('aria-expanded',String(!panel.hidden));if(!panel.hidden)d.querySelector('.filter').focus()}
+ const option=e.target.closest('[role=option]');
+ if(option){d.querySelector('input[type=hidden]').value=option.dataset.value;trigger.textContent=option.dataset.value;d.querySelectorAll('[role=option]').forEach(o=>o.setAttribute('aria-selected',String(o===option)));closeDropdowns();trigger.focus();d.dispatchEvent(new Event('change',{bubbles:true}))}
+});
+document.addEventListener('input',e=>{if(e.target.matches('.filter')){const filter=e.target.value.trim().toLowerCase();e.target.closest('.dropdown').querySelectorAll('[role=option]').forEach(o=>o.hidden=!o.textContent.toLowerCase().includes(filter))}});
+document.addEventListener('keydown',e=>{
+ const d=e.target.closest('.dropdown');if(!d)return;
+ if(e.key==='Escape'){closeDropdowns();d.querySelector('.trigger').focus()}
+ if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const panel=d.querySelector('.dropdown-panel');panel.hidden=false;d.querySelector('.trigger').setAttribute('aria-expanded','true');const options=[...d.querySelectorAll('[role=option]')].filter(o=>!o.hidden);if(!options.length)return;const index=options.indexOf(document.activeElement);options[(index+(e.key==='ArrowDown'?1:-1)+options.length)%options.length].focus()}
+});
+function answer(q,data){if(q.rows)return Object.fromEntries(q.rows.map((r,j)=>[r,data.get(q.id+'-row-'+j)]));return q.type==='checkbox'?data.getAll(q.id):data.get(q.id)}
+function valid(q,value){if(q.type==='date')return isValidDate(value);return q.rows?Object.values(value).every(v=>v!==null&&v!==''):Array.isArray(value)?value.length>0:typeof value==='string'&&value.trim().length>0}
+form.addEventListener('submit',e=>{
+ e.preventDefault();closeDropdowns();const data=new FormData(form);let first=null;
+ const answers=questions.map(q=>{const value=answer(q,data),ok=valid(q,value),field=document.getElementById('question_'+q.id);field.classList.toggle('invalid',!ok);field.querySelector('.error').hidden=ok;if(!ok&&!first)first=field;return {id:q.id,query:q.title,answer:value}});
+ if(first){document.querySelector('#validation').textContent='请完成所有必填题目后再提交。';first.scrollIntoView({block:'center'});first.querySelector('input:not([type=hidden]),textarea,button')?.focus({preventScroll:true});return}
+ // No network calls or persistent personal data: results exist only in this tab.
+ submitted={surveyId:'27658469',source:'https://wj.qq.com/s2/27658469/3y5g/',localTest:true,submittedAt:new Date().toISOString(),answers};
+ if(dateApp){dateApp.unmount();dateApp=null}
+ form.hidden=true;document.querySelector('header').hidden=true;document.querySelector('#complete').hidden=false;document.querySelector('#complete').focus();window.scrollTo(0,0);
+});
+document.querySelector('#restart').addEventListener('click',()=>{submitted=null;render();form.hidden=false;document.querySelector('header').hidden=false;document.querySelector('#complete').hidden=true;document.querySelector('#validation').textContent='';window.scrollTo(0,0)});
+document.querySelector('#download').addEventListener('click',()=>{if(!submitted)return;const url=URL.createObjectURL(new Blob([JSON.stringify(submitted,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='survey-27658469-local-answers.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)});
+render();
+</script>
+</body>
+</html>

@@ -28,6 +28,7 @@ from browser_use.benchmark.models import (
 	load_profile_environment,
 	runtime_settings,
 )
+from browser_use.benchmark.tasks import VERSION as SUITE_VERSION
 from browser_use.benchmark.tasks import CaseProbe
 from browser_use.benchmark.token_usage import aggregate_token_usage, token_usage
 from tests.ci.jev_support import capture_logger
@@ -471,7 +472,7 @@ def test_server_accepts_visual_presets_and_ignores_legacy_vision_setting(tmp_pat
 	assert manager._settings is not None and manager._settings.screenshot_policy == 'smart'
 	assert all('vision_escalation' not in record for record in (manifest, batch, *batch['attempts']))
 	assert vision_warnings.messages.count('Ignoring removed vision_escalation setting.') == len(preset_ids) + 1
-	assert manifest['suite_version'] == '2026-11-26.1'
+	assert manifest['suite_version'] == SUITE_VERSION
 
 
 @pytest.mark.parametrize(

@@ -62,32 +62,17 @@ _VIEWPORT_TEXT_BODY = r"""((clip, limit = 50000, includeFrames = true) => {
 		const root = doc.body || doc.documentElement;
 		if (!root || total >= LIMIT) return;
 		const win = doc.defaultView;
-		const blockCache = new Map();
-		const isBlock = (el) => {
-			if (!blockCache.has(el)) {
-				const d = win.getComputedStyle(el).display;
-				blockCache.set(el, !['inline', 'inline-block', 'inline-flex', 'inline-grid', 'contents'].includes(d));
-			}
-			return blockCache.get(el);
-		};
-		const blockOf = (el) => {
-			let cur = el;
-			while (cur && cur !== doc.body && !isBlock(cur)) cur = cur.parentElement;
-			return cur || doc.body;
-		};
+		const inlineDisplays = new Set(['inline', 'inline-block', 'inline-flex', 'inline-grid', 'contents']);
+		const frames = new Set();
 		let current = '';
 		let currentBlock = null;
-		const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-		let node;
-		while ((node = walker.nextNode()) && total < LIMIT) {
+		const readText = (node, renderParent, block) => {
 			const raw = node.nodeValue;
-			const el = node.parentElement;
-			if (!raw?.trim() || !el || SKIP.has(el.tagName.toUpperCase())) continue;
+			if (!raw?.trim() || !visibleTextStyle(win.getComputedStyle(renderParent))) return;
 			const range = doc.createRange();
 			range.selectNodeContents(node);
-			if (!intersects(range.getClientRects(), clip) || !visibleTextStyle(win.getComputedStyle(el))) continue;
+			if (!intersects(range.getClientRects(), clip)) return;
 			const text = raw.replace(/\s+/g, ' ').trim();
-			const block = blockOf(el);
 			if (block !== currentBlock) {
 				if (current) lines.push(prefix + current);
 				current = text;
@@ -97,10 +82,36 @@ _VIEWPORT_TEXT_BODY = r"""((clip, limit = 50000, includeFrames = true) => {
 				current += ' ' + text;
 			}
 			total += text.length + 1;
-		}
+		};
+		const walk = (node, renderParent, block) => {
+			if (node.nodeType === 3) {
+				readText(node, renderParent, block);
+				return;
+			}
+			if (node.nodeType !== 1) return;
+			const tag = node.tagName.toUpperCase();
+			if (SKIP.has(tag)) return;
+			const display = win.getComputedStyle(node).display;
+			if (display === 'none') return;
+			if (tag === 'IFRAME' || tag === 'FRAME') {
+				if (includeFrames) frames.add(node);
+				return;
+			}
+			const shadow = node.shadowRoot;
+			const nextBlock = inlineDisplays.has(display) ? (shadow || block) : node;
+			let children = (shadow || node).childNodes;
+			if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {
+				const assigned = node.assignedNodes({flatten: true});
+				if (assigned.length) children = assigned;
+			}
+			for (const child of children) {
+				if (total >= LIMIT) break;
+				walk(child, node, nextBlock);
+			}
+		};
+		walk(root, root, root);
 		if (current) lines.push(prefix + current);
-		if (!includeFrames) return;
-		for (const frame of doc.querySelectorAll('iframe,frame')) {
+		for (const frame of frames) {
 			if (total >= LIMIT) break;
 			const rect = frame.getBoundingClientRect();
 			if (!intersects([rect], clip) || !visibleTextStyle(win.getComputedStyle(frame))) continue;

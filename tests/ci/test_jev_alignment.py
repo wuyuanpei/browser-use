@@ -32,6 +32,77 @@ def native_summary():
 	)
 
 
+@pytest.mark.parametrize('mode', ['enforce', 'record'])
+async def test_center_size_growth_preserves_capture_and_deferred_screenshot(monkeypatch, mode):
+	views = [dict(viewport(), centerBackendNodeId=42, centerScroll=[0, below]) for below in (3000, 4800, 5200, 6100)]
+	changed = dict(views[1], text='New line')
+	comparison = state._alignment_attempt(1, views[0], changed, changed['url'])
+	assert comparison['components'] == ['text']
+	assert comparison['ignored_components'] == ['centerScroll.size']
+	assert comparison['center_scroll'] == {'before': [0, 3000], 'after': [0, 4800]}
+	assert state._alignment(views[0]) == state._alignment(views[1])
+	read = AsyncMock(side_effect=views)
+	monkeypatch.setattr(state, 'read_visible_text', read)
+	browser = Mock(agent_focus_target_id='tab')
+	browser.get_browser_state_summary = AsyncMock(return_value=native_summary())
+	browser.take_screenshot = AsyncMock(return_value=b'png')
+	result = await state.capture_aligned_state(
+		browser, include_recent_events=False, include_screenshot=False, alignment_mode=mode
+	)
+	assert result.jev_viewport == views[1] and read.await_count == 2
+	assert await state.capture_deferred_screenshot(browser, result, include_regions=True) == 'cG5n'
+
+
+@pytest.mark.parametrize('mode', ['enforce', 'record'])
+@pytest.mark.parametrize('change', ['minor', 'large', 'nan', 'container', 'presence', 'title'])
+async def test_center_position_and_document_drift(monkeypatch, mode, change):
+	views = [dict(viewport(), centerBackendNodeId=42, centerScroll=[0, 3000]) for _ in range(3)]
+	for n, view in enumerate(views):
+		if change in ('minor', 'large'):
+			top = n * (40 if change == 'minor' else 150)
+			view['centerScroll'] = [top, 3000 - top]
+		elif change == 'nan' and n:
+			view['centerScroll'] = [float('nan'), 3000]
+		elif change == 'container':
+			view.update(centerBackendNodeId=42 + n, centerScroll=[0, 3000 + n * 1800])
+		elif change == 'presence' and n != 1:
+			view['centerScroll'] = None
+		elif change == 'title':
+			view['title'] += str(n)
+	read = AsyncMock(side_effect=views)
+	monkeypatch.setattr(state, 'read_visible_text', read)
+	browser = Mock()
+	browser.get_browser_state_summary = AsyncMock(side_effect=[native_summary(), native_summary()])
+	result = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode=mode)
+	if change == 'minor' and mode == 'record':
+		assert result.jev_viewport == views[1] and read.await_count == 2
+		attempts = [result.jev_alignment_drift]
+	else:
+		assert isinstance(result, state.UnalignedState) and read.await_count == 3
+		attempts = result.alignment_attempts
+	component = {'container': 'centerBackendNodeId', 'title': 'title'}.get(change, 'centerScroll')
+	for n, attempt in enumerate(attempts):
+		assert attempt['components'] == [component]
+		assert not attempt['ignored_components']
+		if component == 'centerScroll':
+			assert attempt['center_scroll'] == {'before': views[n]['centerScroll'], 'after': views[n + 1]['centerScroll']}
+		else:
+			assert 'center_scroll' not in attempt
+
+
+@pytest.mark.parametrize('fields', [{}, {'centerScroll': None}])
+async def test_links_only_drift_without_center_scroll(monkeypatch, fields):
+	before = {**viewport(), **fields}
+	after = {**before, 'links': [{'url': 'https://example.org/new'}]}
+	assert ('centerScroll' in state._alignment(before)) == ('centerScroll' in before)
+	monkeypatch.setattr(state, 'read_visible_text', AsyncMock(side_effect=[before, after]))
+	browser = Mock()
+	browser.get_browser_state_summary = AsyncMock(return_value=native_summary())
+	result = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode='record')
+	assert result.jev_viewport == after and result.jev_alignment_drift['components'] == ['links']
+	assert 'center_scroll' not in result.jev_alignment_drift
+
+
 def test_region_size_remains_in_no_effect_fingerprint_but_diagnostics_do_not_change_alignment():
 	before = viewport()
 	after = {**viewport(scrollHeight=800, clientHeight=130), 'scrollDiagnostics': {'centerY': 90}}

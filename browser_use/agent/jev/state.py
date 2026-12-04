@@ -242,10 +242,17 @@ async def read_visible_text(browser_session: BrowserSession, *, include_regions:
 	return {'text': '', 'links': [], 'viewport': {'width': 0, 'height': 0}, 'url': '', 'title': ''}
 
 
+def _center_scroll_pair(view: dict) -> tuple | list | None:
+	center = view.get('centerScroll')
+	return center if isinstance(center, (tuple, list)) and len(center) >= 2 else None
+
+
 def _alignment(view: dict) -> dict:
 	# The PR5 fields include the document identity. Only a region's node identity and scroll position
 	# affect this comparison; labels, lazy-loaded dimensions and moving boxes can change independently.
 	stable = {k: v for k, v in view.items() if k not in ('regions', 'scrollDiagnostics')}
+	if (center := _center_scroll_pair(view)) is not None:
+		stable['centerScroll'] = center[0]
 	stable['regions'] = [(r['backendNodeId'], r['scrollTop']) for r in view.get('regions', []) if r.get('backendNodeId')]
 	return stable
 
@@ -271,6 +278,16 @@ def _alignment_attempt(attempt: int, before: dict, after: dict, summary_url: str
 		components.append('regions.identity')
 	shared = old_regions.keys() & new_regions.keys() if same_document else set()
 	ignored = []
+	old_center, new_center = _center_scroll_pair(before), _center_scroll_pair(after)
+	if (
+		same_document
+		and before.get('centerBackendNodeId') == after.get('centerBackendNodeId')
+		and old_center is not None
+		and new_center is not None
+		and old_center[0] == new_center[0]
+		and old_center[1] != new_center[1]
+	):
+		ignored.append('centerScroll.size')
 	for name, keys in [
 		('regions.scroll', ('scrollTop',)),
 		('regions.name', ('name',)),
@@ -285,12 +302,15 @@ def _alignment_attempt(attempt: int, before: dict, after: dict, summary_url: str
 			if operation != 'equal':
 				removed += j - i
 				added += end - k
-	return {
+	result = {
 		'attempt': attempt,
 		'components': components,
 		'ignored_components': ignored,
 		'text': {'before_changed_lines': removed, 'after_changed_lines': added},
 	}
+	if 'centerScroll' in components or 'centerScroll.size' in ignored:
+		result['center_scroll'] = {'before': before.get('centerScroll'), 'after': after.get('centerScroll')}
+	return result
 
 
 def _counter_only_text_drift(before: dict, after: dict, comparison: dict) -> bool:
@@ -305,8 +325,19 @@ def _counter_only_text_drift(before: dict, after: dict, comparison: dict) -> boo
 def _minor_alignment_drift(before: dict, after: dict, comparison: dict) -> bool:
 	if not before.get('target_id') or before.get('document') is None:
 		return False
-	if set(comparison['components']) - {'links', 'text', 'scroll', 'regions.identity', 'regions.scroll'}:
+	if set(comparison['components']) - {'links', 'text', 'scroll', 'regions.identity', 'regions.scroll', 'centerScroll'}:
 		return False
+	if 'centerScroll' in comparison['components']:
+		old_center, new_center = _center_scroll_pair(before), _center_scroll_pair(after)
+		if (
+			before.get('centerBackendNodeId') != after.get('centerBackendNodeId')
+			or old_center is None
+			or new_center is None
+			or type(old_center[0]) not in (int, float)
+			or type(new_center[0]) not in (int, float)
+			or not (abs(old_center[0] - new_center[0]) <= 100)
+		):
+			return False
 	for old, new in zip(before.get('scroll', (0, 0)), after.get('scroll', (0, 0)), strict=True):
 		if abs(old - new) > 100:
 			return False

@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from browser_use.dom.serializer.clickable_elements import ClickableElementDetector
+from browser_use.dom.serializer.clickable_elements import ClickableElementDetector, single_hidden_check_descendant
 from browser_use.dom.serializer.paint_order import PaintOrderRemover
 from browser_use.dom.utils import cap_text_length
 from browser_use.dom.views import (
@@ -452,6 +452,31 @@ class DOMTreeSerializer:
 
 		return self._clickable_cache[cache_key]
 
+	@staticmethod
+	def _visible_text(node: EnhancedDOMTreeNode) -> str:
+		if not node.snapshot_node or not node.is_visible or not node.node_value:
+			return ''
+		text = node.node_value.strip()
+		if len(text) != 1:
+			return text
+		if not text.isalnum():
+			return ''
+
+		# Single-character choices are meaningful near a control, but noisy in ordinary page text.
+		ancestor = node.parent
+		roles = {'radio', 'checkbox', 'option', 'button'}
+		for _ in range(3):
+			if ancestor is None or ancestor.tag_name in {'html', 'body', '#document'}:
+				break
+			if (
+				ancestor.tag_name in {'label', 'button', 'option'}
+				or (ancestor.attributes or {}).get('role', '').lower() in roles
+				or (ancestor.ax_node and (ancestor.ax_node.role or '').lower() in roles)
+			):
+				return text
+			ancestor = ancestor.parent
+		return ''
+
 	def _create_simplified_tree(self, node: EnhancedDOMTreeNode, depth: int = 0) -> SimplifiedNode | None:
 		"""Step 1: Create a simplified tree with enhanced element detection."""
 
@@ -551,11 +576,8 @@ class DOMTreeSerializer:
 				# Return if meaningful or has meaningful children
 				if is_visible or is_scrollable or simplified.children:
 					return simplified
-		elif node.node_type == NodeType.TEXT_NODE:
-			# Include meaningful text nodes
-			is_visible = node.snapshot_node and node.is_visible
-			if is_visible and node.node_value and node.node_value.strip() and len(node.node_value.strip()) > 1:
-				return SimplifiedNode(original_node=node, children=[])
+		elif node.node_type == NodeType.TEXT_NODE and self._visible_text(node):
+			return SimplifiedNode(original_node=node, children=[])
 
 		return None
 
@@ -713,7 +735,6 @@ class DOMTreeSerializer:
 			)
 
 			# Check if scrollable container should be made interactive
-			# For scrollable elements, ONLY make them interactive if they have no interactive descendants
 			should_make_interactive = False
 			if is_scrollable:
 				# Check if this is a dropdown container that needs to be indexed regardless of descendants
@@ -735,8 +756,10 @@ class DOMTreeSerializer:
 				)
 				is_dropdown_container = is_dropdown_by_role or is_dropdown_by_tag or is_dropdown_by_class
 
-				if is_dropdown_container:
-					# Always index dropdown containers - need to be targetable for select_dropdown
+				# The clickability check only accepts document roots that are editable.
+				is_editable_document_root = tag_name in {'html', 'body'} and is_interactive_assign
+				if is_dropdown_container or is_editable_document_root:
+					# Dropdowns and document editors remain targets when they contain interactive children.
 					should_make_interactive = True
 				else:
 					# For other scrollable elements, check if they have interactive children
@@ -1163,15 +1186,7 @@ class DOMTreeSerializer:
 		elif node.original_node.node_type == NodeType.TEXT_NODE:
 			# Include visible text that isn't fully covered by another element
 			# painted on top of it (e.g. text underneath an open modal/dropdown).
-			is_visible = node.original_node.snapshot_node and node.original_node.is_visible
-			if (
-				is_visible
-				and not node.ignored_by_paint_order
-				and node.original_node.node_value
-				and node.original_node.node_value.strip()
-				and len(node.original_node.node_value.strip()) > 1
-			):
-				clean_text = node.original_node.node_value.strip()
+			if not node.ignored_by_paint_order and (clean_text := DOMTreeSerializer._visible_text(node.original_node)):
 				formatted_text.append(f'{depth_str}{clean_text}')
 
 		# Process children (for non-shadow elements)
@@ -1199,6 +1214,33 @@ class DOMTreeSerializer:
 					formatted_text.append(f'{depth_str}... (more content below viewport - scroll to reveal)')
 
 		return '\n'.join(formatted_text)
+
+	@staticmethod
+	def _wrapped_check_attributes(label: EnhancedDOMTreeNode, missing: set[str]) -> dict[str, str]:
+		"""Expose the hidden native control's state on the label that represents it."""
+		if not missing or 'for' in label.attributes or {'checked', 'aria-checked'}.intersection(label.attributes):
+			return {}
+		if label.ax_node and any(prop.name in {'checked', 'aria-checked'} for prop in label.ax_node.properties or []):
+			return {}
+		control = single_hidden_check_descendant(label, include_shadow_roots=True)
+		if control is None:
+			return {}
+
+		ax_properties = control.ax_node.properties if control.ax_node else None
+		properties = {prop.name: str(prop.value).strip().lower() for prop in ax_properties or []}
+		result = {}
+		if 'role' in missing:
+			result['role'] = control.attributes['type'].lower()
+		if 'checked' in missing:
+			if 'checked' in properties:
+				checked = properties['checked']
+			else:
+				checked = 'false' if control.attributes.get('checked', 'false').lower() == 'false' else 'true'
+			if checked in {'true', 'false', 'mixed'}:
+				result['checked'] = checked
+		if 'disabled' in missing and (properties.get('disabled') == 'true' or 'disabled' in control.attributes):
+			result['disabled'] = 'true'
+		return result
 
 	@staticmethod
 	def _build_attributes_string(node: EnhancedDOMTreeNode, include_attributes: list[str], text: str) -> str:
@@ -1340,7 +1382,11 @@ class DOMTreeSerializer:
 							attributes_to_include['value'] = value_str
 							break
 
-		if not attributes_to_include:
+		wrapped_attributes = {}
+		if node.tag_name == 'label':
+			missing = {'role', 'checked', 'disabled'}.intersection(include_attributes).difference(attributes_to_include)
+			wrapped_attributes = DOMTreeSerializer._wrapped_check_attributes(node, missing)
+		if not attributes_to_include and not wrapped_attributes:
 			return ''
 
 		# Remove duplicate values
@@ -1391,6 +1437,8 @@ class DOMTreeSerializer:
 			if attributes_to_include.get(attr) and attributes_to_include.get(attr, '').strip().lower() == text.strip().lower():
 				del attributes_to_include[attr]
 
+		# A proxy role can match an unrelated literal (e.g. id=checkbox) and must survive deduplication.
+		attributes_to_include.update(wrapped_attributes)
 		if attributes_to_include:
 			# Format attributes, wrapping empty values in quotes for clarity
 			formatted_attrs = []

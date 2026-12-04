@@ -7,7 +7,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from browser_use.agent.jev import prompts
+from browser_use.agent.jev import decision, prompts
 from browser_use.agent.jev.views import (
 	ANSWER_LIMIT,
 	PAGE_TEXT_LIMIT,
@@ -26,7 +26,7 @@ from browser_use.llm.messages import SystemMessage, UserMessage
 
 class TextReply(BaseModel):
 	model_config = ConfigDict(extra='forbid')
-	text: str | None = Field(min_length=1, max_length=TEXT_VALUE_LIMIT)
+	text: str | None = Field(default=None, max_length=TEXT_VALUE_LIMIT)
 
 
 class SummaryReply(BaseModel):
@@ -94,9 +94,11 @@ class ModelHelpers:
 	async def text(
 		self, goal: str, run: SubgoalRun, obs: Observation, field: Candidate, actions: list[ActionRecord]
 	) -> str | None:
+		subgoal = run.params.model_dump(include={'objective', 'completion', 'inputs', 'text_mode'})
+		subgoal['text_mode'] = decision.resolve_text_mode(run.params.text_mode, field)
 		payload = {
 			'original_goal': goal,
-			'subgoal': run.params.model_dump(include={'objective', 'completion', 'inputs', 'text_mode'}),
+			'subgoal': subgoal,
 			'field': field_info(field),
 			'page': {
 				'url': obs.url,
@@ -109,11 +111,21 @@ class ModelHelpers:
 		response = await asyncio.wait_for(
 			self._call('text', self.settings.text_prompt or prompts.TEXT_PROMPT, payload, TextReply), self.timeout
 		)
-		return response.text if response.text and response.text.strip() else None
+		if response.text is None:
+			return None
+		text = response.text.strip()
+		if text:
+			return text
+		if run.params.text_mode == 'replace' and (field.value or '').strip():
+			return ''
+		return None
 
-	async def summary(self, page: dict) -> str:
+	async def summary(self, page: dict, *, original_goal: str = '') -> str:
+		payload: dict[str, Any] = {'page': page}
+		if original_goal:
+			payload['original_goal'] = original_goal
 		response = await asyncio.wait_for(
-			self._call('summary', self.settings.summary_prompt or prompts.SUMMARY_PROMPT, {'page': page}, SummaryReply),
+			self._call('summary', self.settings.summary_prompt or prompts.SUMMARY_PROMPT, payload, SummaryReply),
 			self.timeout,
 		)
 		if not response.summary.strip():

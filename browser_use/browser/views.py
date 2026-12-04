@@ -111,6 +111,8 @@ class BrowserStateSummary:
 	closed_popup_messages: list[str] = field(default_factory=list)  # Messages from auto-closed JavaScript dialogs
 	state_error: str | None = None  # Safe, model-visible explanation when the current state could not be captured
 	jev_viewport: dict[str, Any] | None = field(default=None, repr=False)
+	jev_alignment_drift: dict[str, Any] | None = field(default=None, repr=False)
+	jev_screenshot_deferred: bool = False
 
 
 @dataclass

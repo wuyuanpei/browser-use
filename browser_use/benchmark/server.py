@@ -21,6 +21,7 @@ from .chrome_attachment import ChromeAttachment
 from .engine import MAX_STEPS, BrowserUnavailable, BrowserUseRun, RunCancelled
 from .models import (
 	DEBUG_PROFILE,
+	DEFAULT_RUN_TIMEOUT_SECONDS,
 	JEV_PROBABILITY_ENV,
 	PROVIDER,
 	load_environment,
@@ -33,6 +34,7 @@ from .observation import READ_STATE
 
 ROOT = Path(__file__).parent
 PORT = 8824
+RUN_TIMEOUT_SECONDS = DEFAULT_RUN_TIMEOUT_SECONDS
 ORIGIN = f'http://127.0.0.1:{PORT}'
 ARTIFACTS = Path.cwd() / 'artifacts' / 'baselines'
 TOKEN = secrets.token_urlsafe(32)
@@ -61,6 +63,7 @@ def baseline():
 		BASELINE = BaselineManager(
 			ARTIFACTS,
 			ORIGIN,
+			timeout=RUN_TIMEOUT_SECONDS,
 			run_factory=partial(BrowserUseRun, chrome=CHROME),
 			browser_mode='attached_chrome' if CHROME is not None else 'isolated',
 		)
@@ -353,9 +356,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-	global PORT, ORIGIN, ARTIFACTS, CHROME
+	global PORT, ORIGIN, ARTIFACTS, CHROME, RUN_TIMEOUT_SECONDS
 	parser = argparse.ArgumentParser(description='Run the Browser Use benchmark inspector')
 	parser.add_argument('--port', type=int, default=PORT, help='Loopback port. Use 0 for an available port.')
+	parser.add_argument(
+		'--run-timeout',
+		type=int,
+		default=DEFAULT_RUN_TIMEOUT_SECONDS,
+		help='Execution budget for each baseline attempt in seconds.',
+	)
 	parser.add_argument('--artifacts', type=Path, default=ARTIFACTS, help='Directory for benchmark batches.')
 	parser.add_argument('--profile-env', type=Path, action='append', default=[], help='Reuse a Jev model configuration file.')
 	for field in JEV_PROBABILITY_ENV:
@@ -372,6 +381,9 @@ def main():
 		help='Use DevToolsActivePort from an already running local Chrome instead of launching a browser.',
 	)
 	args = parser.parse_args()
+	if args.run_timeout <= 0:
+		parser.error('--run-timeout must be positive')
+	RUN_TIMEOUT_SECONDS = args.run_timeout
 	for field, env in JEV_PROBABILITY_ENV.items():
 		if (value := getattr(args, field)) is not None:
 			if not 0 <= value <= 1:

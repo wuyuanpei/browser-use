@@ -5,7 +5,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Collection, Iterable, Mapping
-from typing import Any, Protocol, cast, get_args
+from typing import Any, Literal, Protocol, cast, get_args
 
 from browser_use.agent.jev import questions as wording
 from browser_use.agent.jev.rules import http_url
@@ -26,6 +26,7 @@ from browser_use.agent.jev.views import (
 	Operation,
 	SubgoalRun,
 	System1Reply,
+	TextMode,
 )
 from browser_use.agent.jev.vision import PreparedImage
 
@@ -76,6 +77,7 @@ class Decision(JevModel):
 	target_abstained: bool = False
 	unable_probability: float | None = None
 	choice_is_argmax: dict[str, bool] | None = None
+	merged_choice: dict[str, Any] | None = None
 
 
 def completion_blocked(obs: Observation, run: SubgoalRun) -> bool:
@@ -224,13 +226,25 @@ def _limit_targets(targets: list[Candidate], maximum: int, goal_terms: set[str])
 
 def _operation_target(candidate: Candidate) -> str:
 	label = candidate.element()
+	notes: list[str] = []
 	if candidate.editable and candidate.states.get('focused'):
-		label += ' (editable and already focused)'
+		notes.append('editable and already focused')
+	for state_name in ('pressed', 'checked', 'indeterminate', 'selected', 'expanded'):
+		if candidate.states.get(state_name) is True:
+			notes.append(state_name)
+	if notes:
+		label += f' ({", ".join(notes)})'
 	return label
 
 
 def subgoal_terms(run: SubgoalRun) -> set[str]:
 	return _candidate_terms(f'{run.params.objective} {run.params.completion}')
+
+
+def matching_offscreen_clicks(obs: Observation, run: SubgoalRun) -> list[Candidate]:
+	terms = subgoal_terms(run)
+	matching = [candidate for candidate in obs.offscreen_clicks if _candidate_terms(candidate.name) & terms]
+	return _limit_targets(matching, 8, terms)
 
 
 def select_targets(
@@ -262,6 +276,8 @@ def build_questions(
 	context = [f'Current objective: {params.objective}', f'Completion: {params.completion}']
 	if params.text_mode == 'append':
 		context.append('Append only the requested new text to the current field.')
+	elif params.text_mode == 'auto' and any(target.rich_text for target in selected_targets.get('TYPE_TEXT', [])):
+		context.append('Auto appends only new text in rich-text editors and replaces values in ordinary fields.')
 	if params.inputs:
 		context.append(f'Inputs: {params.inputs}')
 	if params.review_note:
@@ -421,6 +437,8 @@ def argmax_flags(reply: System1Reply) -> dict[str, bool] | None:
 		return None
 	flags = {}
 	for name, answer in reply.answers.items():
+		if name == 'target_offered':
+			continue
 		choice = answer.get('choice') if isinstance(answer, dict) else None
 		probs = answer.get('probabilities') if isinstance(answer, dict) else None
 		flags[name] = bool(
@@ -431,6 +449,53 @@ def argmax_flags(reply: System1Reply) -> dict[str, bool] | None:
 			and probs[choice] + 1e-6 >= max(probs.values())
 		)
 	return flags
+
+
+def _same_click_point(first: Candidate, second: Candidate) -> bool:
+	if not first.name or not second.name or not (first.rect and second.rect and first.click_path and second.click_path):
+		return False
+	first_name, second_name = (unicodedata.normalize('NFKC', candidate.name).casefold() for candidate in (first, second))
+	if first_name not in second_name and second_name not in first_name:
+		return False
+	if first.click_path[0] in second.click_path[1:]:
+		outer, inner = first.rect, second.rect
+	elif second.click_path[0] in first.click_path[1:]:
+		outer, inner = second.rect, first.rect
+	else:
+		return False
+	# Clicking the wrapper must hit the nested target. Its mere containment is insufficient.
+	x, y = outer['x'] + outer['w'] / 2, outer['y'] + outer['h'] / 2
+	return inner['x'] <= x < inner['x'] + inner['w'] and inner['y'] <= y < inner['y'] + inner['h']
+
+
+def _merge_click_choice(result: Decision, candidates: list[Candidate], probabilities: Mapping[str, float]) -> None:
+	original = result.target
+	if original is None:
+		return
+	groups: list[list[Candidate]] = []
+	for candidate in candidates:
+		if candidate.key not in probabilities or probabilities[candidate.key] <= 0:
+			continue
+		group = next((group for group in groups if all(_same_click_point(candidate, member) for member in group)), None)
+		if group is None:
+			groups.append([candidate])
+		else:
+			group.append(candidate)
+	if not groups:
+		return
+	winning = max(groups, key=lambda group: math.fsum(probabilities[member.key] for member in group))
+	group_score = math.fsum(probabilities[member.key] for member in winning)
+	if any(member.key == original.key for member in winning) or group_score <= probabilities[original.key]:
+		return
+	target = min(winning, key=lambda member: member.rect['w'] * member.rect['h'] if member.rect else math.inf)
+	result.target = target
+	result.target_probability = group_score
+	result.merged_choice = {
+		'original_key': original.key,
+		'target_key': target.key,
+		'members': [member.key for member in winning],
+		'probability': group_score,
+	}
 
 
 def combine(
@@ -476,8 +541,15 @@ def combine(
 		result.target_abstained = True
 		return result
 	result.target = next((c for c in obs.candidates.get(op, []) if c.key == target), None)
+	if result.target is None and op == 'CLICK':
+		result.target = next((candidate for candidate in obs.offscreen_clicks if candidate.key == target), None)
 	if result.target is None:
 		raise InvalidAnswer('The chosen target is missing from the observation')
+	if op == 'CLICK' and reply.has_probabilities:
+		criteria = questions[name]['criteria']
+		probabilities = reply.answers[name]['probabilities']
+		eligible = [candidate for candidate in obs.candidates.get('CLICK', []) if candidate.key in criteria]
+		_merge_click_choice(result, eligible, probabilities)
 	if (
 		op == 'TYPE_TEXT'
 		and probability is not None
@@ -497,6 +569,122 @@ def combine(
 		if focus == target and focus_probability is not None and focus_probability >= focus_threshold:
 			result.operation_score = min(1.0, probability + click_probability * focus_probability)
 	return result
+
+
+def resolve_text_mode(mode: TextMode, target: Candidate | None) -> Literal['replace', 'append']:
+	if mode != 'auto':
+		return mode
+	return 'append' if target is not None and target.rich_text else 'replace'
+
+
+def _field_label(value: str) -> str:
+	return ''.join(unicodedata.normalize('NFKC', value).casefold().split())
+
+
+_FIELD_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+	('search', 'query', '搜索', '检索', '查找'),
+	('title', 'subject', '标题', '主题'),
+	('recipient', 'to', '收件人'),
+	('comment', 'reply', '评论', '回复'),
+	('body', 'content', '正文', '内容'),
+)
+
+
+def _labels_match(key: str, labels: set[str]) -> bool:
+	if any(key in label or label in key for label in labels):
+		return True
+	for group in _FIELD_SYNONYM_GROUPS:
+		if any(tok in key for tok in group) and any(tok in label for label in labels for tok in group):
+			return True
+	return False
+
+
+_PAREN_COMMENT_RE = re.compile(r'[（(]([^（）()]{2,})[）)]')
+_BULLET_LINE_RE = re.compile(r'^\s*[-*•]\s+')
+
+
+def _has_unrequested_parenthetical(value: str, goal: str | None) -> bool:
+	"""Return True if value includes parenthetical commentary not present in the original user goal."""
+	if not goal:
+		return False
+	norm_goal = unicodedata.normalize('NFKC', goal).casefold()
+	for m in _PAREN_COMMENT_RE.finditer(value):
+		snippet = unicodedata.normalize('NFKC', m.group(1)).strip().casefold()
+		if snippet and snippet not in norm_goal:
+			return True
+	return False
+
+
+def _candidate_field_labels(candidate: Candidate, fields: list[Candidate]) -> set[str]:
+	labels = {
+		label
+		for value in (
+			candidate.name,
+			candidate.placeholder,
+			candidate.aria_label,
+			*(candidate.context.get(key) for key in ('section', 'table_row', 'form', 'field_hint')),
+		)
+		if value and (label := _field_label(value))
+	}
+	if candidate.rich_text and sum(1 for f in fields if f.rich_text) == 1:
+		labels.add('body')
+	return labels
+
+
+def _defer_literal(value: str, target: Candidate, goal: str | None) -> bool:
+	if _has_unrequested_parenthetical(value, goal):
+		return True
+	if target.rich_text and ('\n' in value or '\r' in value or _BULLET_LINE_RE.match(value)):
+		return True
+	if target.rich_text and target.value:
+		norm_val = _field_label(value)
+		if norm_val and norm_val in _field_label(target.value):
+			return True
+	return False
+
+
+def resolve_input_literal(
+	inputs: str | None,
+	target: Candidate,
+	fields: list[Candidate],
+	*,
+	goal: str | None = None,
+) -> str | None:
+	if not inputs or not inputs.strip():
+		return None
+	if '=' not in inputs and '＝' not in inputs:
+		if (
+			len(fields) == 1
+			and fields[0].key == target.key
+			and not re.search(r'[,，、;；\r\n]', inputs)
+			and not _defer_literal(inputs, target, goal)
+		):
+			return inputs
+		return None
+	labels = _candidate_field_labels(target, fields)
+	pairs: list[tuple[str, str]] = []
+	matched: list[str] = []
+	for item in re.split(r'[;；\r\n]+', inputs):
+		if not item.strip():
+			continue
+		pair = re.split(r'[=＝]', item, maxsplit=1)
+		if len(pair) != 2 or not (key := _field_label(pair[0])):
+			return None
+		val = pair[1].strip()
+		pairs.append((key, val))
+		if _labels_match(key, labels):
+			matched.append(val)
+	if len(matched) == 1:
+		if target.rich_text and len(pairs) > 1:
+			other_label_sets = [_candidate_field_labels(f, fields) for f in fields if f.key != target.key]
+			for key, _ in pairs:
+				if not _labels_match(key, labels) and not any(_labels_match(key, other) for other in other_label_sets):
+					return None
+		return None if _defer_literal(matched[0], target, goal) else matched[0]
+	# Single unnamed editable field on the page with a single key=value input (e.g. bare note title input).
+	if not matched and len(pairs) == 1 and len(fields) == 1 and fields[0].key == target.key and not target.name:
+		return None if _defer_literal(pairs[0][1], target, goal) else pairs[0][1]
+	return None
 
 
 def to_bu_action(

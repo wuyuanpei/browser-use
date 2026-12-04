@@ -1,6 +1,44 @@
 from browser_use.dom.views import EnhancedDOMTreeNode, NodeType
 
 
+def _is_hidden_check_input(node: EnhancedDOMTreeNode) -> bool:
+	if node.tag_name != 'input' or node.attributes.get('type', '').lower() not in {'checkbox', 'radio'}:
+		return False
+	rect = node.absolute_position
+	if node.is_visible is False or rect is None or rect.width <= 0 or rect.height <= 0:
+		return True
+	styles = node.snapshot_node.computed_styles if node.snapshot_node else None
+	if not styles:
+		return False
+	if styles.get('display') == 'none' or styles.get('visibility') in {'hidden', 'collapse'}:
+		return True
+	try:
+		return float(styles.get('opacity') or '1') <= 0
+	except (TypeError, ValueError):
+		return False
+
+
+def single_hidden_check_descendant(
+	scope: EnhancedDOMTreeNode, *, include_shadow_roots: bool = False
+) -> EnhancedDOMTreeNode | None:
+	"""Find one hidden native checkbox or radio without competing controls within three levels."""
+	found = None
+	pending = [(scope, 0)]
+	while pending:
+		parent, depth = pending.pop()
+		children = parent.children_and_shadow_roots if include_shadow_roots else parent.children
+		for child in children:
+			if child.tag_name in {'a', 'button', 'select', 'textarea'}:
+				return None
+			if child.tag_name == 'input':
+				if found is not None or not _is_hidden_check_input(child):
+					return None
+				found = child
+			elif depth + 1 < 3:
+				pending.append((child, depth + 1))
+	return found
+
+
 class ClickableElementDetector:
 	@staticmethod
 	def is_interactive(node: EnhancedDOMTreeNode) -> bool:
@@ -32,8 +70,16 @@ class ClickableElementDetector:
 		# if node.ax_node and node.ax_node.ignored:
 		# 	return False
 
-		# remove html and body nodes
-		if node.tag_name in {'html', 'body'}:
+		# An editable document root is the input target for rich-text iframe editors.
+		if node.tag_name in {'html', 'body'} and not (
+			'contenteditable' in node.attributes
+			and node.attributes['contenteditable'].lower() != 'false'
+			or node.ax_node
+			and any(
+				prop.name == 'editable' and str(prop.value).lower() in {'true', 'richtext', 'plaintext'}
+				for prop in node.ax_node.properties or []
+			)
+		):
 			return False
 
 		# Check for JavaScript click event listeners detected via CDP (without DOM mutation)

@@ -850,6 +850,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		self._jev.finish_only = False
 		if self._jev.settings.mode == 'isolated':
 			planner_actions = ['delegate_subgoal', 'finish']
+			if self.available_file_paths and 'upload_file' in self.tools.registry.registry.actions:
+				planner_actions.append('upload_file')
 			self.PlannerDoneAgentOutput = self._output_model_for_actions(
 				create_model(include_actions=['finish'], page_url=page_url)
 			)
@@ -870,7 +872,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 	def _log_jev_settings(self, settings: JevSettings, max_actions: int) -> None:
 		self.logger.info('Jev %s mode: BU planning disabled, max_actions_per_step=%s', settings.mode, max_actions)
-		names: tuple[CheckName, ...] = ('risky_action', 'submit', 'completion', 'confidence', 'scope')
+		names: tuple[CheckName, ...] = ('risky_action', 'submit', 'completion', 'confidence', 'scope', 'snapshot_alignment')
 		resolved = {name: settings.checks.mode(name) for name in names}
 		if any(mode != 'enforce' for mode in resolved.values()):
 			self.logger.warning('Jev check modes: %s', ', '.join(f'{name}={mode}' for name, mode in resolved.items()))
@@ -1314,7 +1316,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			raise
 		self.state.last_result = result
 		if self._jev is not None:
-			self._jev.on_executed(self, result)
+			await self._jev.on_executed(self, result)
 
 	async def _post_process(self) -> None:
 		"""Handle post-action processing like download tracking and result logging"""
@@ -1668,10 +1670,21 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			return
 
 		steps_used = step_info.step_number + 1  # Convert 0-indexed to 1-indexed
+		steps_remaining = step_info.max_steps - steps_used
+		if self._jev is not None and 0 < steps_remaining <= 3:
+			terminal = 'finish' if self._isolated_jev() else 'done'
+			self._message_manager._add_context_message(
+				UserMessage(
+					content=(
+						f'<step_budget>{steps_remaining} steps remain. Consolidate the evidence and use {terminal}. '
+						'State any unmet requirements.</step_budget>'
+					)
+				)
+			)
+			return
 		budget_ratio = steps_used / step_info.max_steps
 
 		if budget_ratio >= 0.75 and not step_info.is_last_step():
-			steps_remaining = step_info.max_steps - steps_used
 			pct = int(budget_ratio * 100)
 			msg = (
 				f'BUDGET WARNING: You have used {steps_used}/{step_info.max_steps} steps '

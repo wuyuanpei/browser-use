@@ -750,20 +750,65 @@ async def commit_date_input(browser: BrowserSession, node: EnhancedDOMTreeNode, 
 
 
 async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode) -> str | None:
+	"""Read the click target's current label without treating editable content as a label."""
+	if node.tag_name in {'html', 'body'} and (
+		_states(node).get('editable')
+		or node.attributes.get('contenteditable', 'false').lower() != 'false'
+		or _role(node) in {'textbox', 'searchbox'}
+	):
+		if frame := _owning_frame(node):
+			# The observed editor name belongs to the embedding element, even for an OOPIF.
+			title = await _read_node_value(
+				browser, frame, "function() { return this.isConnected ? this.title || this.name || '' : null; }"
+			)
+			return (_short(title, 104) or 'iframe body') if title is not None else None
+
 	return await _read_node_value(
 		browser,
 		node,
 		r"""function() {
 			if (!this.isConnected) return null;
+			const root = this.getRootNode();
 			const labelledBy = (this.getAttribute('aria-labelledby') || '').split(/\s+/)
-				.map(id => this.ownerDocument.getElementById(id)?.textContent || '').join(' ').trim();
+				.map(id => (root.getElementById?.(id) || this.ownerDocument.getElementById(id))?.textContent || '')
+				.join(' ').trim();
+			const explicit = labelledBy || (this.getAttribute('aria-label') || '').trim();
+			if (explicit) return explicit;
 			const labels = Array.from(this.labels || [])
 				.map(label => label.innerText || label.textContent || '').join(' ').trim();
+			if (labels) return labels;
+			const hint = (this.getAttribute('placeholder') || this.getAttribute('title') || '').trim();
+			const alt = (this.getAttribute('alt') || '').trim();
 			const isInputButton = this.tagName === 'INPUT' &&
 				['button', 'submit', 'reset', 'image'].includes((this.type || '').toLowerCase());
-			return labelledBy || labels || this.getAttribute('aria-label') || this.getAttribute('placeholder') ||
-				this.getAttribute('title') || this.getAttribute('alt') || (this.innerText || '').trim() ||
-				(isInputButton ? (this.value || '').trim() : '');
+			const role = (this.getAttribute('role') || '').toLowerCase();
+			if (!isInputButton && (this.isContentEditable || this.tagName === 'TEXTAREA' || this.tagName === 'INPUT' ||
+					role === 'textbox' || role === 'searchbox')) return hint || alt;
+			if (isInputButton && (alt || this.value)) return alt || this.value.trim();
+			if (this.tagName === 'IMG' && alt) return alt;
+
+			const words = [];
+			const visit = el => {
+				if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(el.tagName) ||
+						el.getAttribute('aria-hidden') === 'true') return;
+				const style = getComputedStyle(el);
+				if (style.display === 'none') return;
+				const visible = style.visibility !== 'hidden' && style.visibility !== 'collapse';
+				if (el.tagName === 'IMG' || (el.tagName === 'INPUT' && el.type === 'image')) {
+					const imageRole = (el.getAttribute('role') || '').toLowerCase();
+					if (visible && imageRole !== 'presentation' && imageRole !== 'none' &&
+							(!el.checkVisibility || el.checkVisibility({checkVisibilityCSS: true}))) {
+						words.push(el.getAttribute('alt') || '');
+					}
+					return;
+				}
+				for (const child of el.childNodes) {
+					if (child.nodeType === 1) visit(child);
+					else if (visible && child.nodeType === 3) words.push(child.nodeValue);
+				}
+			};
+			if (!this.closest('[aria-hidden="true"]')) visit(this);
+			return words.join(' ').replace(/\s+/g, ' ').trim() || hint || alt;
 		}""",
 	)
 

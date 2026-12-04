@@ -827,6 +827,12 @@ class DomService:
 						attributes['checked'] = 'true'
 					else:
 						attributes.pop('checked', None)
+			elif snapshot_data and node['nodeName'].upper() == 'OPTION' and snapshot_data.option_selected is not None:
+				attributes = dict(attributes or {})
+				if snapshot_data.option_selected:
+					attributes['selected'] = 'true'
+				else:
+					attributes.pop('selected', None)
 
 			# DIAGNOSTIC: Log when interactive elements don't have snapshot data
 			if not snapshot_data and node['nodeName'].upper() in ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA', 'A']:

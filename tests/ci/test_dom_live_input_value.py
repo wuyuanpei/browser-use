@@ -5,10 +5,14 @@ live in the element's `value` property, not in the `value` attribute, so the
 agent used to see pre-filled fields as empty.
 """
 
+from dataclasses import replace
+
 import pytest
 from pytest_httpserver import HTTPServer
 
 from browser_use.browser.events import NavigateToUrlEvent
+from browser_use.dom.serializer.serializer import DOMTreeSerializer
+from browser_use.dom.views import EnhancedAXProperty
 
 PAGE = """<!DOCTYPE html>
 <html><head><title>Prefilled form</title></head>
@@ -66,3 +70,111 @@ async def test_live_input_values_reach_the_agent(browser_session, http_server):
 	assert 'hunter2' not in llm_view
 	assert '493021' not in llm_view
 	assert '4242424242424242' not in llm_view
+
+
+async def test_live_select_values_reach_planner_without_ax(browser_session, http_server):
+	hours = ''.join(f'<option value="{n}" {"selected" if n == 0 else ""}>{n}</option>' for n in range(24))
+	minutes = ''.join(f'<option value="{n}">{n}</option>' for n in range(60))
+	http_server.expect_request('/schedule').respond_with_data(
+		f"""<select id="hour">{hours}</select><select id="minute">{minutes}</select>
+		<div aria-hidden="true"><select id="noax">{hours}</select></div>
+		<iframe srcdoc="<select id=inside><option>Early</option><option selected>Late</option></select>"></iframe>
+		<script>hour.value = noax.value = '20'</script>""",
+		content_type='text/html',
+	)
+	await browser_session.navigate_to(http_server.url_for('/schedule'))
+	state = await browser_session.get_browser_state_summary(include_screenshot=False)
+	lines = state.dom_state.llm_representation().splitlines()
+	nodes = {node.attributes.get('id'): node for node in state.dom_state.selector_map.values() if node.tag_name == 'select'}
+
+	for control, expected in [('hour', '20'), ('minute', '0'), ('inside', 'Late'), ('noax', '20')]:
+		line = next(line for line in lines if f'id={control}' in line.split())
+		assert line.count('current=') == 1 and f'current={expected},' in line
+
+	hour_options = {option.attributes['value']: option for option in nodes['hour'].children if option.tag_name == 'option'}
+	assert hour_options['20'].snapshot_node.option_selected is True
+	assert hour_options['20'].attributes['selected'] == 'true'
+	assert hour_options['0'].snapshot_node.option_selected is False
+	assert 'selected' not in hour_options['0'].attributes
+	minute_zero = next(option for option in nodes['minute'].children if option.attributes.get('value') == '0')
+	assert minute_zero.snapshot_node.option_selected is True
+
+	# Remove AX and the previously serialized components, then rebuild from the actual captured tree.
+	for control, expected in [('hour', '20'), ('minute', '0')]:
+		node = nodes[control]
+		node.ax_node = None
+		for option in node.children:
+			option.ax_node = None
+		node._compound_children.clear()
+		rebuilt, _ = DOMTreeSerializer(node).serialize_accessible_elements()
+		assert f'current={expected},' in rebuilt.llm_representation()
+
+
+async def test_select_current_empty_grouped_and_multiple(browser_session, http_server):
+	group = '<optgroup label="letters"><option selected>A</option><option selected>B</option></optgroup>'
+	long_label = 'A label with whitespace that should be truncated'
+	multiline_label = long_label.replace(' ', '   \n')
+	http_server.expect_request('/selections').respond_with_data(
+		f"""<select id="cleared"><option selected>Old</option></select>
+		<select id="blank"><option value=""></option><option value="x">X</option></select>
+		<select id="placeholder"><option value="">请选择</option></select>
+		<select id="normalized"><option>{multiline_label}</option></select>
+		<select id="two" multiple>{group}</select>
+		<select id="four" multiple>{group}<option selected>C</option><option selected>D</option></select>
+		<select id="five" multiple>{group}<option selected>C</option><option selected>D</option><option selected>E</option></select>
+		<select id="mixed" multiple><option selected></option><option selected>X</option></select>
+		<script>cleared.selectedIndex = -1</script>""",
+		content_type='text/html; charset=utf-8',
+	)
+	await browser_session.navigate_to(http_server.url_for('/selections'))
+	state = await browser_session.get_browser_state_summary(include_screenshot=False)
+	lines = state.dom_state.llm_representation().splitlines()
+	expected_by_id = {
+		'cleared': None,
+		'blank': None,
+		'placeholder': '请选择',
+		'normalized': long_label[:30] + '...',
+		'two': 'A|B',
+		'four': 'A|B|C|D',
+		'five': 'A|B|C|D|... +1 more',
+		'mixed': 'X',
+	}
+	for control, expected in expected_by_id.items():
+		line = next(line for line in lines if f'id={control}' in line.split())
+		if expected is None:
+			assert 'current=' not in line
+		else:
+			assert f'current={expected},' in line
+	cleared = next(node for node in state.dom_state.selector_map.values() if node.attributes.get('id') == 'cleared')
+	option = next(child for child in cleared.children if child.tag_name == 'option')
+	assert option.snapshot_node.option_selected is False and 'selected' not in option.attributes
+	page = await browser_session.get_current_page()
+	await page.evaluate("() => { document.getElementById('blank').value = 'x' }")
+	state = await browser_session.get_browser_state_summary(include_screenshot=False)
+	line = next(line for line in state.dom_state.llm_representation().splitlines() if 'id=blank' in line.split())
+	assert 'current=X,' in line
+
+
+async def test_select_fallback_precedence(browser_session, http_server):
+	http_server.expect_request('/fallback').respond_with_data(
+		'<select id="fallback"><option>A</option><option>B</option></select>', content_type='text/html'
+	)
+	await browser_session.navigate_to(http_server.url_for('/fallback'))
+	state = await browser_session.get_browser_state_summary(include_screenshot=False)
+	select = next(node for node in state.dom_state.selector_map.values() if node.attributes.get('id') == 'fallback')
+	first, second = [node for node in select.children if node.tag_name == 'option']
+	serializer = DOMTreeSerializer(select)
+	first.snapshot_node = None
+	first.ax_node = None
+	first.attributes.pop('selected', None)
+	second.attributes['selected'] = 'false'  # HTML boolean attributes are true by presence.
+	second.ax_node = replace(select.ax_node, properties=[EnhancedAXProperty(name='selected', value=True)])
+	assert second.snapshot_node.option_selected is False
+	assert serializer._extract_select_options(select)['selected'] is None
+	second.snapshot_node = None
+	for signal, expected in [('false', None), ('true', 'B')]:
+		second.ax_node.properties = [EnhancedAXProperty(name='selected', value=signal)]
+		assert serializer._extract_select_options(select)['selected'] == expected
+	second.ax_node = None
+	first.attributes['selected'] = ''
+	assert serializer._extract_select_options(select)['selected'] == 'B'

@@ -2,6 +2,8 @@
 
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
 from browser_use import Agent, Tools
 from browser_use.agent.jev import decision, prompts, pruning, rules, state
 from browser_use.agent.jev.views import (
@@ -88,6 +90,57 @@ async def test_typed_readback_does_not_falsely_fail_on_unaligned_observation(jev
 # ---------------------------------------------------------------------------
 # P0-2: Hidden checkbox proxy binding, tri-state mixed, unlabeled icon dedup (#12, #68, #90)
 # ---------------------------------------------------------------------------
+
+
+async def test_dispatch_clicks_questionnaire_options_with_opaque_values(jev_browser, httpserver, tmp_path):
+	agent, _, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body="""
+		<ul><li><input id="job" type="checkbox" value="o-0-abcd"><span>校园招聘会</span></li></ul>
+		<input id="outlook" type="radio" value="o-1-abcd"><label for="outlook">比较严峻</label>
+		<input id="comment" type="text" value="已输入内容">
+		""",
+	)
+	FakeJev(httpserver, [{'operation': 'CLICK', 'target': name} for name in ['校园招聘会', '比较严峻']])
+	try:
+		for control in ('job', 'outlook'):
+			assert (await routed(agent)).model_output
+			assert await browser_eval(jev_browser, f'document.getElementById("{control}").checked') is True
+
+		summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+		field = next(node for node in summary.dom_state.selector_map.values() if node.attributes.get('id') == 'comment')
+		assert await state.live_click_name(jev_browser, field) == ''
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize(
+	('markup', 'name', 'rename'),
+	[
+		(
+			'<input id="choice" type="radio" value="o-1-abcd"><label id="caption" for="choice">校园招聘会</label>',
+			'校园招聘会',
+			"caption.textContent = '网上申请'",
+		),
+		('<input id="submitter" type="submit" value="提交">', '提交', "submitter.value = '取消'"),
+		('<button id="publish">发布</button>', '发布', "publish.textContent = '关闭'"),
+	],
+	ids=['radio-label', 'submit-value', 'button-text'],
+)
+async def test_dispatch_blocks_renamed_form_control(jev_browser, httpserver, tmp_path, markup, name, rename):
+	agent, executor, _ = await start_stage(
+		jev_browser, httpserver, tmp_path, body=markup, checks=JevChecks(risky_action='record')
+	)
+	FakeJev(httpserver, [{'operation': 'CLICK', 'target': name}])
+	try:
+		assert (await routed(agent, execute=False)).model_output
+		await browser_eval(jev_browser, rename)
+		blocked = await executor.on_dispatch(agent)
+		assert blocked is not None and blocked.error == 'The click target text changed before dispatch. Observe the page again.'
+	finally:
+		await close_driver(agent)
 
 
 async def test_element_plus_zero_rect_checkbox_binds_semantics_and_row_text_to_visible_label(jev_browser, httpserver):

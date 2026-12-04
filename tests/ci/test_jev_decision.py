@@ -112,6 +112,35 @@ def test_operation_availability_and_registry_filtering(obs, run):
 	assert set(d.offered_operations(obs, run, all_tools, modes)) == {'WAIT', 'STEP_DONE', 'UNABLE'}
 
 
+@pytest.mark.parametrize(
+	('requested', 'landed', 'observed', 'can_back'),
+	[
+		('https://example.org', 'https://example.org/', 'https://example.org/#top', False),
+		('https://example.org/hot', '', 'https://example.org/hot', False),
+		('https://example.org/hot', 'https://example.org/hot', 'https://example.org/login', True),
+		('https://example.org/hot', 'https://example.org/login', 'https://example.org/login', True),
+		('https://example.org/hot', 'https://example.org/hot', 'https://example.org/hot?id=1', True),
+		('https://example.org', '', 'https://[invalid', True),
+		(None, 'https://example.org', 'https://example.org', True),
+	],
+)
+def test_go_back_at_planner_url_handoff(obs, run, requested, landed, observed, can_back):
+	run.params.start_url = requested
+	run.params.start_tab = None if requested else 'EDF4'
+	run.start_url = landed
+	obs.url = observed
+	assert ('GO_BACK' in d.offered_operations(obs, run, d.SYSTEM1_ACTIONS, JevChecks())) is can_back
+
+
+def test_url_handoff_lasts_through_reading_and_discarded_interactions(obs, run):
+	run.params.start_url = run.start_url
+	for n, (op, status) in enumerate([('WAIT', 'executed_ok'), ('COLLECT', 'executed_ok'), ('CLICK', 'discarded')], 1):
+		run.actions.append(record(n, status=status).model_copy(update={'operation': op}))
+		assert 'GO_BACK' not in d.offered_operations(obs, run, d.SYSTEM1_ACTIONS, JevChecks())
+	run.actions.append(record(4).model_copy(update={'operation': 'CLICK'}))
+	assert 'GO_BACK' in d.offered_operations(obs, run, d.SYSTEM1_ACTIONS, JevChecks())
+
+
 @pytest.mark.parametrize('trigger', ['requires_action', 'rejected_fingerprint'])
 def test_completion_rules(trigger, obs, run):
 	if trigger == 'requires_action':

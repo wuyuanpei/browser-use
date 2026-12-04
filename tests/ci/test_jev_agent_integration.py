@@ -16,6 +16,7 @@ from pytest_httpserver import HTTPServer
 from browser_use import Agent, BrowserProfile, BrowserSession, ChatDeepSeek, Tools
 from browser_use.agent.jev import JevSettings
 from browser_use.agent.jev.prompts import ANSWER_PROMPT, SYSTEM1_VISION_EXTENSION
+from browser_use.agent.jev.questions import GO_BACK_RULE
 from browser_use.agent.jev.state import read_visible_text
 from browser_use.agent.prompts import SystemPrompt
 from browser_use.agent.views import AgentHistoryList, AgentStepInfo
@@ -107,6 +108,39 @@ async def test_planner_checks_original_capture_after_leaving_source(httpserver, 
 	assert period in evidence and url in evidence and 'p1' in evidence
 	assert any('Current viewport' in m and 'Other page' in m for m in messages)
 	assert agent._jev is not None and agent._jev.usage.roles['planner'].calls == 2
+
+
+async def test_planner_url_handoff_defers_back_despite_real_history(jev_browser, httpserver, tmp_path):
+	previous = serve_page(httpserver, '/previous', '<p>Previous page</p>')
+	landing = serve_page(httpserver, '/landing', '<button onclick="this.textContent=\'Opened\'">Open details</button>')
+	fake = FakeJev(httpserver, [{'operation': 'CLICK', 'target': 'Open details'}, {'operation': 'STEP_DONE'}])
+	agent = make_agent(
+		f'Visit {previous} and read the details.',
+		[subgoal('Open the details', 'Details opened', start_url=landing), finish()],
+		JevSettings(
+			jev_base_url=httpserver.url_for('/'),
+			jev_api_key='local-test',
+			trace_path=tmp_path / 'trace.jsonl',
+			answer_llm=create_mock_llm(['{"text":"Opened."}']),
+		),
+		browser_session=jev_browser,
+	)
+	observed = []
+
+	async def log_history(at_step):
+		obs = at_step._jev.last_observation
+		if obs and obs.url == landing:
+			observed.append(obs.can_go_back)
+
+	history = await agent.run(max_steps=6, on_step_end=log_history)
+	assert history.is_successful() and not fake.errors
+	assert observed and observed[0] is True
+	first, second = fake.requests
+	for request, offered in ((first, False), (second, True)):
+		question = request['questions']['operation']
+		assert ('GO_BACK' in question['criteria']) is offered
+		assert (GO_BACK_RULE in question['instructions']) is offered
+	assert 'Opened' in second['state']['page']['text']
 
 
 def action_names(output):

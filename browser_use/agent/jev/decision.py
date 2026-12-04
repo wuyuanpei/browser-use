@@ -6,6 +6,7 @@ import re
 import unicodedata
 from collections.abc import Collection, Iterable, Mapping
 from typing import Any, Literal, Protocol, cast, get_args
+from urllib.parse import urlsplit
 
 from browser_use.agent.jev import questions as wording
 from browser_use.agent.jev.rules import http_url
@@ -93,6 +94,19 @@ def _targets(obs: Observation, op: str, registered_actions: Collection[str] | No
 	return targets
 
 
+def _same_landing_document(a: str, b: str) -> bool:
+	try:
+		left, right = urlsplit(a), urlsplit(b)
+	except ValueError:
+		return False
+	return (left.scheme.lower(), left.netloc.lower(), left.path or '/', left.query) == (
+		right.scheme.lower(),
+		right.netloc.lower(),
+		right.path or '/',
+		right.query,
+	)
+
+
 def offered_operations(
 	obs: Observation,
 	run: SubgoalRun,
@@ -117,6 +131,18 @@ def offered_operations(
 			continue
 		if availability.get(op, True):
 			offered.append(op)
+	# Keep the planner's URL handoff until System1 interacts with that document.
+	requested = run.params.start_url
+	if (
+		requested
+		and 'GO_BACK' in offered
+		and len(offered) > 1
+		and obs.url
+		and _same_landing_document(obs.url, requested)
+		and (not run.start_url or run.start_url == requested or _same_landing_document(obs.url, run.start_url))
+		and not any(a.executed and a.operation not in ('WAIT', 'COLLECT') for a in run.actions)
+	):
+		offered.remove('GO_BACK')
 	return offered
 
 

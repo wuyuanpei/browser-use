@@ -842,6 +842,83 @@ async def test_cancelled_region_wheels_still_trigger_no_effect(jev_browser, http
 		await close_driver(agent)
 
 
+@pytest.mark.parametrize('scenario', ['stalled', 'bare-reader', 'advancing-reader'])
+async def test_indeterminate_embedded_scroll_uses_visible_evidence(scenario, jev_browser, httpserver, tmp_path):
+	with_container = scenario != 'bare-reader'
+	readable = scenario == 'advancing-reader'
+	frame_body = '<p>Opening paragraph</p>'
+	if readable:
+		frame_body += '<div style="height:65vh"></div><p>Notes from the meeting</p><div style="height:70vh"></div>'
+	elif not with_container:
+		frame_body = '<p style="position:fixed">Opening paragraph</p><div style="height:250vh"></div>'
+	frame_url = serve_page(httpserver, '/embedded-letter', frame_body)
+	body = f"""
+	<style>
+		html {{overflow:hidden}} body {{height:210vh;margin:0}}
+		#outer {{position:fixed;inset:15% 15% auto;height:70vh;overflow-y:{'auto' if with_container else 'visible'}}}
+		iframe {{display:block;border:0;width:100%;height:70vh}}
+	</style>
+	<div id="outer"><div style="height:8px"></div><iframe src="{frame_url}"></iframe></div>
+	<script>outer.scrollTop = outer.scrollHeight</script>
+	"""
+	choices = [{'operation': 'SCROLL_DOWN', 'target': 'the whole page'}] * 2
+	fake = FakeJev(httpserver, [*choices, {'operation': 'STEP_DONE'}])
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, body=body)
+	try:
+		run = executor.runs[-1]
+		assert (await routed(agent)).model_output is not None
+		first = executor.last_observation
+		assert first.scroll_observation.center_embedded
+		assert (first.scroll_observation.center_y is not None) == with_container
+		assert run.actions[-1].target_key == 'page'
+		assert (await routed(agent)).model_output is not None
+		action = run.executed_actions[0]
+		effect = action.scroll_effect
+		assert effect and not effect.measurable and effect.root_delta_y == 0
+		assert effect.center_delta_y == (0 if with_container else None)
+		if scenario != 'stalled':
+			assert await browser_eval(jev_browser, "document.querySelector('iframe').contentWindow.scrollY") > 0
+		if readable:
+			assert service.state.progress_lines(first.visible_text) != service.state.progress_lines(
+				executor.last_observation.visible_text
+			)
+		elif not with_container:
+			assert first.visible_text == executor.last_observation.visible_text
+		assert action.page_changed is (False if scenario == 'stalled' else None)
+		assert run.no_effect_streak == int(scenario == 'stalled')
+		if scenario == 'stalled':
+			assert fake.requests[1]['state']['segment_actions'][-1]['page_changed'] is False
+			result = await routed(agent)
+			assert result.model_output is None and run.handback.reason == 'no_effect' and run.no_effect_streak == 2
+			assert all(record.page_changed is False for record in run.executed_actions)
+			handback = result.context_messages[-1].content
+			assert 'page unchanged' in handback and 'scroll effect unknown' not in handback
+	finally:
+		await close_driver(agent)
+
+
+async def test_rebuilt_scroll_region_with_increment_name_uses_content_check(jev_browser, httpserver, tmp_path):
+	FakeJev(httpserver, [{'operation': 'SCROLL_DOWN', 'target': '更多历史消息'}, {'operation': 'STEP_DONE'}])
+	agent, executor = await scroll_stage(jev_browser, httpserver, tmp_path)
+	try:
+		await browser_eval(
+			jev_browser,
+			"""const p = document.querySelector('#filter-panel');
+			p.setAttribute('aria-label', '更多历史消息');
+			p.addEventListener('wheel', e => { e.preventDefault(); p.replaceWith(p.cloneNode(true)); }, {passive:false});
+			true""",
+		)
+		assert (await routed(agent)).model_output is not None
+		assert (await routed(agent)).model_output is None
+		run = executor.runs[-1]
+		action = run.executed_actions[0]
+		assert action.target_key.startswith('region:') and '更多历史消息' in action.target_label
+		assert action.status == 'executed_ok' and action.scroll_effect.target_delta_y is None
+		assert not action.scroll_effect.measurable and action.page_changed is False and run.no_effect_streak == 1
+	finally:
+		await close_driver(agent)
+
+
 async def test_page_scroll_after_root_locks_counts_no_effect_and_hands_back(jev_browser, httpserver, tmp_path):
 	fake = _VisionJev(httpserver, [{'operation': 'SCROLL_DOWN', 'target': 'the whole page'}] * 2 + [{'operation': 'STEP_DONE'}])
 	agent, executor, _ = await start_stage(

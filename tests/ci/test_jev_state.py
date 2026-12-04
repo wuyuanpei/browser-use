@@ -39,6 +39,28 @@ async def observe_page(jev_browser: BrowserSession, settings: JevSettings | None
 	return await observe(jev_browser, summary, settings or JevSettings(), 1)
 
 
+async def test_center_scroll_subpixel_threshold_matches_offered_actions(jev_browser, httpserver):
+	from browser_use.agent.jev import state
+
+	await jev_browser.navigate_to(serve_page(httpserver, '/small-scroll', '<p>Stationary document</p>'))
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	for above, below, expected in [
+		(47.5362, 0.4638, (48, 0)),
+		(0, 1.5, (None, None)),
+		(0, 1.99, (None, None)),
+		(0.6, 0.4, (None, None)),
+		(0.4, 0.4, (None, None)),
+		(47.5, 1.5, (48, 0)),
+		(0, 2.0, (0, 2)),
+	]:
+		summary.jev_viewport['centerScroll'] = [above, below]
+		obs = await observe(jev_browser, summary, JevSettings(), 1)
+		assert obs.scroll['pixels_above'] == obs.scroll['pixels_below'] == 0
+		assert (obs.scroll.get('center_pixels_above'), obs.scroll.get('center_pixels_below')) == expected
+		for operation, pixels in zip(('SCROLL_UP', 'SCROLL_DOWN'), expected, strict=True):
+			assert any(c.key == 'page' for c in obs.candidates[operation]) == bool(pixels)
+
+
 @pytest.mark.parametrize('mode', ['unsupported_parameter', 'ignored_parameter', 'connection_error'])
 async def test_viewport_uses_legacy_result_only_for_unsupported_deep_serialization(mode):
 	from browser_use.agent.jev import state

@@ -40,6 +40,7 @@ from browser_use.dom.serializer.clickable_elements import single_hidden_check_de
 from browser_use.dom.views import EnhancedDOMTreeNode, SerializedDOMState
 
 logger = logging.getLogger(__name__)
+_MIN_CENTER_SCROLL_PX = 2
 
 _VIEWPORT_TEXT_BODY = r"""((clip, limit = 50000, includeFrames = true) => {
 	const LIMIT = limit;
@@ -2113,8 +2114,13 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 	candidates: dict[str, list[Candidate]] = {op: [] for op in ('CLICK', 'TYPE_TEXT', 'SELECT', 'SCROLL_UP', 'SCROLL_DOWN')}
 	page = Candidate(key='page', kind='scroll', role='page', name='the whole page')
 	center_above, center_below = rendered.get('centerScroll') or (0, 0)
-	if center_above or center_below:
-		scroll.update(center_pixels_above=round(center_above), center_pixels_below=round(center_below))
+	center_up = center_above >= _MIN_CENTER_SCROLL_PX
+	center_down = center_below >= _MIN_CENTER_SCROLL_PX
+	if center_up or center_down:
+		scroll.update(
+			center_pixels_above=round(center_above) if center_up else 0,
+			center_pixels_below=round(center_below) if center_down else 0,
+		)
 	target_id = rendered.get('target_id')
 	center_id = rendered.get('centerBackendNodeId')
 	diagnostics = rendered.get('scrollDiagnostics') or {}
@@ -2141,9 +2147,9 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 			page_suppressed=suppress_page and (above > 0 or below > 0),
 		)
 	if not suppress_page:
-		if center_above or above > 0:
+		if center_up or above > 0:
 			candidates['SCROLL_UP'].append(page)
-		if center_below or below > 0:
+		if center_down or below > 0:
 			candidates['SCROLL_DOWN'].append(page)
 	regions: list[ScrollRegion] = []
 	indexed_scrollables = {

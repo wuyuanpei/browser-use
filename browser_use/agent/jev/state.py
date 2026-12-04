@@ -1020,22 +1020,36 @@ def _context(node: EnhancedDOMTreeNode) -> tuple[dict[str, str], str | None, str
 	)
 
 
-def _scope_text(scope: EnhancedDOMTreeNode, *, exclude: EnhancedDOMTreeNode, skip_controls: bool = False) -> str:
+def _scope_text(
+	scope: EnhancedDOMTreeNode,
+	*,
+	exclude: EnhancedDOMTreeNode,
+	skip_controls: bool = False,
+	viewport: tuple[int, int] | None = None,
+) -> str:
 	parts = []
 	length = 0
 	pending = [scope]
+	width, height = viewport or (0, 0)
+	clip = width > 0 and height > 0
 	for _ in range(80):
 		if not pending or length >= 120:
 			break
 		node = pending.pop()
+		rect = node.absolute_position
+		# BU also marks boxless wrappers (e.g. display: contents) as invisible.
+		boxless_wrapper = clip and rect is None and bool(node.children)
 		if (
 			node is exclude
-			or node.is_visible is False
+			or (node.is_visible is False and not boxless_wrapper)
 			or 'hidden' in node.attributes
 			or node.attributes.get('aria-hidden') == 'true'
 			or node.attributes.get('role') == 'tooltip'
 		):
 			continue
+		if clip and node is not scope and rect and rect.width > 0 and rect.height > 0:
+			if rect.x >= width or rect.y >= height or rect.x + rect.width <= 0 or rect.y + rect.height <= 0:
+				continue
 		if (
 			skip_controls
 			and node is not scope
@@ -1261,7 +1275,9 @@ def _item_shape(node: EnhancedDOMTreeNode) -> tuple[str, str | None, tuple[str, 
 	return (*identity, tuple(child.tag_name for child in node.children if child.tag_name != '#text'))
 
 
-def _describe_repeated_controls(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
+def _describe_repeated_controls(
+	clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode], *, viewport: tuple[int, int] | None = None
+) -> None:
 	"""Use exclusive item branches to tell equal-label controls apart, without merging their identities."""
 	groups: dict[tuple[str, str], list[tuple[Candidate, EnhancedDOMTreeNode]]] = defaultdict(list)
 	name_counts = Counter(field.name for field in clicks if field.name and field.index is not None)
@@ -1301,11 +1317,12 @@ def _describe_repeated_controls(clicks: list[Candidate], nodes: dict[int, Enhanc
 			for scope in path:
 				if counts[id(scope)] != 1:
 					break  # A shared container can leak a neighboring item's content.
-				text = _scope_text(scope, exclude=node)
-				if not text or text == field.name:
-					continue
+				text = _scope_text(scope, exclude=node, viewport=viewport)
+				if text == field.name:
+					text = ''
 				shape = _item_shape(scope)
-				fallback = text if shape[2] is None else fallback or text
+				if text:
+					fallback = text if shape[2] is None else fallback or text
 				parent = scope.parent
 				if parent is None or counts[id(parent)] < 2:
 					continue
@@ -1325,8 +1342,12 @@ def _describe_repeated_controls(clicks: list[Candidate], nodes: dict[int, Enhanc
 					)
 				peers_by_id = positions[position_key]
 				if id(scope) in peers_by_id:
+					# Preserve an item's ordinal when its text scrolls away. Purely visual
+					# items have no text evidence at any scroll position.
+					if not text and _scope_text(scope, exclude=node) in ('', field.name):
+						continue
 					field.context['item_position'] = f'{peers_by_id[id(scope)]} of {len(peers_by_id)}'
-					fallback = text
+					fallback = text or fallback
 					break
 			if fallback:
 				field.context['nearby_text'] = fallback
@@ -2216,7 +2237,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 					diagnostics=detailed_audit,
 					node=summary.dom_state.selector_map.get(candidate.index) if candidate.index is not None else None,
 				)
-	_describe_repeated_controls(clicks, summary.dom_state.selector_map)
+	_describe_repeated_controls(clicks, summary.dom_state.selector_map, viewport=(width, height))
 	_describe_unlabeled_icons(clicks, summary.dom_state.selector_map)
 	_describe_toolbar_toggles(clicks, summary.dom_state.selector_map)
 	_describe_color_swatches(clicks, summary.dom_state.selector_map)

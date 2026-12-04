@@ -2691,7 +2691,7 @@ def test_beta_agent_run_env_sets_packaged_agent_tools_dir(monkeypatch, tmp_path)
 	terminal.parent.mkdir(parents=True)
 	agent_tools.mkdir(parents=True)
 	terminal.write_text('#!/bin/sh\n')
-	(agent_tools / 'rg').write_text('#!/bin/sh\n')
+	(agent_tools / ('rg.exe' if os.name == 'nt' else 'rg')).touch()
 
 	class PackagedCore:
 		@staticmethod
@@ -2723,7 +2723,7 @@ def test_beta_agent_run_env_preserves_explicit_agent_tools_dir(monkeypatch, tmp_
 
 	agent_tools = tmp_path / 'agent-tools'
 	agent_tools.mkdir()
-	(agent_tools / 'rg').write_text('#!/bin/sh\n')
+	(agent_tools / ('rg.exe' if os.name == 'nt' else 'rg')).touch()
 
 	monkeypatch.setenv('BUT_AGENT_TOOLS_DIR', str(agent_tools))
 	monkeypatch.setenv('PATH', '/usr/bin')
@@ -2738,10 +2738,20 @@ def test_beta_agent_run_env_preserves_explicit_agent_tools_dir(monkeypatch, tmp_
 def test_rust_terminal_binary_finds_default_terminal_install(monkeypatch, tmp_path):
 	import browser_use.beta.service as beta_service
 
-	binary = tmp_path / '.browser-use-terminal' / 'packages' / 'standalone' / 'current' / 'bin' / 'browser-use-terminal'
+	binary_name = 'browser-use-terminal.exe' if os.name == 'nt' else 'browser-use-terminal'
+	binary = tmp_path / '.browser-use-terminal' / 'packages' / 'standalone' / 'current' / 'bin' / binary_name
 	binary.parent.mkdir(parents=True)
-	binary.write_text('#!/bin/sh\nif [ "$1" = "--help" ]; then\n  echo "sdk-server"\nfi\n')
-	binary.chmod(0o755)
+	if os.name == 'nt':
+		binary.touch()
+
+		def terminal_help(args, **kwargs):
+			assert args == [str(binary), '--help']
+			return subprocess.CompletedProcess(args, 0, stdout='sdk-server', stderr='')
+
+		monkeypatch.setattr(beta_service.subprocess, 'run', terminal_help)
+	else:
+		binary.write_text('#!/bin/sh\nif [ "$1" = "--help" ]; then\n  echo "sdk-server"\nfi\n')
+		binary.chmod(0o755)
 
 	monkeypatch.delenv('BROWSER_USE_TERMINAL_BINARY', raising=False)
 	monkeypatch.setitem(sys.modules, 'browser_use_core', None)
@@ -5659,8 +5669,8 @@ def test_beta_agent_adds_available_files_to_task_context():
 
 	assert agent.available_file_paths == ['/tmp/report.txt', '~/notes.md']
 	assert 'Available local files:' in agent.task
-	assert '- /tmp/report.txt' in agent.task
-	assert '- ' in agent.task and 'notes.md' in agent.task
+	assert f'- {Path("/tmp/report.txt")}' in agent.task
+	assert f'- {Path("~/notes.md").expanduser()}' in agent.task
 
 
 def test_beta_agent_default_model_uses_browser_use_default_llm(monkeypatch):

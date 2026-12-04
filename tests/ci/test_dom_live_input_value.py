@@ -36,7 +36,7 @@ PAGE = """<!DOCTYPE html>
 
 @pytest.fixture(scope='module')
 def http_server():
-	server = HTTPServer()
+	server = HTTPServer(host='127.0.0.1', threaded=True)
 	server.start()
 	server.expect_request('/prefilled').respond_with_data(PAGE, content_type='text/html')
 	yield server

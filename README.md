@@ -222,6 +222,8 @@ async with driver, AsyncAnthropic() as client:
 
 # Browser Use Benchmark v2
 
+For the 99-task BU×Jev / Ultron evaluation in this fork, see the [Chinese operator guide](browser_use/benchmark/ULTRON_EVALUATION.md).
+
 <img alt="Browser Use Benchmark v2 - Mean rubric score by model and cost per task" src="static/hard_benchmark_v2.jpg" width="100%">
 
 This [very hard benchmark](https://github.com/browser-use/benchmark) targets the hardest browser tasks. On easier tasks, even smaller models can achieve very high success rates. Results shown are from a 60-task subset of BU Bench V2.

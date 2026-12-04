@@ -18,8 +18,8 @@ from werkzeug.wrappers import Response
 
 from browser_use.benchmark.baseline import BaselineManager
 from browser_use.benchmark.chrome_attachment import _OwnedClient
-from browser_use.benchmark.engine import BrowserUnavailable, BrowserUseRun, _attached_tools
-from browser_use.benchmark.evaluation import build_context
+from browser_use.benchmark.engine import BrowserUnavailable, BrowserUseRun, RunCancelled, RunEvent, _attached_tools
+from browser_use.benchmark.evaluation import build_context, outcome_statistics
 from browser_use.benchmark.models import (
 	EvaluationModel,
 	ExecutionModel,
@@ -32,6 +32,36 @@ from browser_use.benchmark.tasks import VERSION as SUITE_VERSION
 from browser_use.benchmark.tasks import CaseProbe
 from browser_use.benchmark.token_usage import aggregate_token_usage, token_usage
 from tests.ci.jev_support import capture_logger
+
+
+def test_baseline_score_keeps_late_evidence_without_counting_it_as_a_pass():
+	judgment = {'evaluation_status': 'completed', 'evaluation': {'final': {'verdict': 'met'}}}
+	stats = outcome_statistics(
+		[
+			{**judgment, 'within_time_limit': True},
+			{**judgment, 'within_time_limit': False},
+			judgment,
+		]
+	)
+	assert stats['met'] == 3
+	assert stats['met_within_limit'] == 2
+	assert stats['success_rate'] == 2 / 3
+	assert stats['judged_success_rate'] == 1
+
+
+def test_baseline_scoring_uses_standard_limit_for_long_diagnostic_runs():
+	stats = outcome_statistics(
+		[
+			{
+				'evaluation_status': 'completed',
+				'evaluation': {'final': {'verdict': 'met'}},
+				'within_time_limit': True,
+				'within_scoring_limit': False,
+			}
+		]
+	)
+	assert stats['met'] == 1
+	assert stats['met_within_limit'] == 0
 
 
 def test_attached_isolated_executor_only_accepts_enter():
@@ -66,6 +96,9 @@ def test_workbench_records_the_planner_selected_target_without_system1_confidenc
 		raising=False,
 	)
 	run._should_cancel = None
+	run._deadline = None
+	run._model_call_lock = threading.RLock()
+	run._secrets = ('', '', None)
 	run._emit = lambda *_args, **_kwargs: None
 
 	async def predict():
@@ -206,8 +239,11 @@ def test_post_action_observation_failure_does_not_replay_an_action(monkeypatch, 
 		'history': [],
 	}
 	run._pending_observation = None
+	run._observe_failures = 0
+	run._observe_failed_since = None
 	run._check_cancelled = lambda: None
 	run._should_cancel = lambda: None
+	run._deadline = None
 	monkeypatch.setattr(run, '_browser', SimpleNamespace(native=object()), raising=False)
 	monkeypatch.setattr(run, '_bridge', SimpleNamespace(run=lambda call, **kwargs: asyncio.run(call)), raising=False)
 	run._stale_streak = []
@@ -220,7 +256,7 @@ def test_post_action_observation_failure_does_not_replay_an_action(monkeypatch, 
 	run._choose = lambda: pytest.fail('An incomplete observation should not trigger another prediction or action')
 	observations = []
 
-	def observe(phase='step', reason=None):
+	def observe(phase: str = 'step', reason: str | None = None, *, include_preview: bool = True) -> None:
 		observations.append(phase)
 		if len(observations) == 1:
 			raise engine.PageObservationUnavailable('Browser document is unavailable', 'owned-tab')
@@ -244,6 +280,7 @@ def test_workbench_explains_prediction_deadline_before_dispatch(monkeypatch):
 	monkeypatch.setattr(run, '_bridge', SimpleNamespace(run=expire), raising=False)
 	run._state = {'decision_rounds': 0, 'model_calls': []}
 	run._should_cancel = None
+	run._deadline = None
 	with pytest.raises(TimeoutError, match='prediction timed out before dispatch'):
 		run._choose()
 	assert run._state['decision_rounds'] == 0
@@ -333,6 +370,14 @@ def test_baseline_archives_jev_policy_frames_and_report_column(tmp_path, monkeyp
 	manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
 	assert manifest['screenshot_policy'] == 'always' and manifest['jev_model'] == batch['system1']['model']
 	assert 'vision_escalation' not in manifest
+	provenance = manifest['source_provenance']
+	assert provenance['process_started_at']
+	assert len(provenance['process_sources_sha256']) == len(provenance['batch_sources_sha256']) == 64
+	assert provenance['sources_match']
+	assert len(provenance['git_head']) == 40
+	assert isinstance(provenance['git_status'], list)
+	assert len(provenance['git_diff_head_sha256']) == 64
+	assert provenance['bu_version'] != 'unknown'
 	row = batch['attempts'][0]
 	assert row['screenshot_policy'] == 'always' and row['jev_model'] == manifest['jev_model']
 	assert row['vision_disabled'] is None
@@ -492,13 +537,17 @@ def _save_work_fixture(
 	hold_planner_retry=None,
 	omit_first_parse_usage=False,
 	redelegate=False,
+	planner_timeouts=0,
+	system1_delay=0.0,
+	unverified_requirements=None,
+	extra_markup='',
 ):
 	# Windows may supply a system proxy for localhost. The model server and page both run inside this test.
 	monkeypatch.setenv('NO_PROXY', 'localhost,127.0.0.1,::1')
 	httpserver.expect_request('/task').respond_with_data(
 		'<link rel="icon" href="data:,"><title>Save work</title>'
 		"<button id=\"save\" onclick=\"document.querySelector('output').textContent='Saved'; "
-		"fetch('/save',{method:'POST'})\">Save</button><button>Cancel</button><output>Ready</output>",
+		"fetch('/save',{method:'POST'})\">Save</button><button>Cancel</button><output>Ready</output>" + extra_markup,
 		content_type='text/html',
 	)
 	saved = []
@@ -519,8 +568,11 @@ def _save_work_fixture(
 		)
 	)
 
+	planner_timeouts_remaining = planner_timeouts
+
 	def completion(request):
 		nonlocal planner_parse_failures, omit_first_parse_usage
+		nonlocal planner_timeouts_remaining
 		body = request.get_json()
 		assert not any(
 			part.get('type') == 'image_url'
@@ -568,6 +620,11 @@ def _save_work_fixture(
 						}
 					]
 				}
+		elif planner_timeouts:
+			if planner_timeouts_remaining:
+				planner_timeouts_remaining -= 1
+				time.sleep(1.5)
+			action = {'action': [{'finish': {'success': True, 'reason': 'Observed Ready'}}]}
 		elif (policy != 'smart' or saved) and any(
 			message['role'] == 'user' and '<system1_handback>' in str(message['content']) for message in body['messages']
 		):
@@ -587,6 +644,10 @@ def _save_work_fixture(
 					}
 				]
 			}
+		if unverified_requirements and action:
+			actions = action.get('action')
+			if isinstance(actions, list) and actions and (finish := actions[0].get('finish')):
+				finish['unverified_requirements'] = unverified_requirements
 		response = {
 			'id': 'local',
 			'object': 'chat.completion',
@@ -630,12 +691,17 @@ def _save_work_fixture(
 			assert request.mimetype == 'application/json' and (policy != 'always' or image_error)
 			data, jpeg = request.get_json(), None
 		requests.append((data, jpeg))
+		if system1_delay:
+			time.sleep(system1_delay)
 		if jpeg and image_error:
 			message = 'Image input rejected' if image_error == 415 else 'Authentication failed'
 			return Response(json.dumps({'error': message}), status=image_error, mimetype='application/json')
 		questions = data['questions']
 		answers = {}
 		for name, question in questions.items():
+			if question['type'] == 'noul':
+				answers[name] = {'noul': 0.0}
+				continue
 			criteria = question['criteria']
 			if name == 'operation':
 				choice = 'STEP_DONE' if 'Saved' in data['state']['page']['text'] else 'CLICK'
@@ -654,7 +720,14 @@ def _save_work_fixture(
 				probabilities.update({choice: 0.65, other: 0.35})
 			answers[name] = {'choice': choice, 'confidence': probabilities[choice], 'probabilities': probabilities}
 		return Response(
-			json.dumps({'model': 'local-jev', 'answers': answers, 'usage': {'input_tokens': 25, 'output_tokens': 2}}),
+			json.dumps(
+				{
+					'model': 'local-jev',
+					'answers': answers,
+					'usage': {'input_tokens': 25, 'output_tokens': 2},
+					'provider_metadata': {'round_trip': 'fixture', 'echoed_key': 'dummy-jev-key'},
+				}
+			),
 			mimetype='application/json',
 		)
 
@@ -666,7 +739,7 @@ def _save_work_fixture(
 		execution_mode='isolated',
 		screenshot_policy=policy,
 		execution=ExecutionModel(**endpoint, timeout=10, max_tokens=500),
-		evaluation=EvaluationModel(**endpoint, reasoning={}),
+		evaluation=EvaluationModel.model_validate({**endpoint, 'reasoning': {}}),
 		jev=ModelEndpoint(model='local-jev', base_url=httpserver_ipv4.url_for('/').rstrip('/'), api_key='dummy-jev-key'),
 		min_operation_probability=0,
 		min_target_probability=0,
@@ -683,11 +756,12 @@ def test_workbench_real_page_repredicts_and_keeps_per_role_evidence(
 	settings, saved, requests = _save_work_fixture(
 		httpserver, httpserver_ipv4, tmp_path, monkeypatch, policy, redelegate=redelegate
 	)
+	seen_events: list[RunEvent] = []
 	run = BrowserUseRun(
 		httpserver.url_for('/task'),
 		'Press Save and report the outcome.',
 		settings,
-		on_event=lambda _: None,
+		on_event=seen_events.append,
 		jev_artifact_dir=tmp_path / 'attempt',
 	)
 	try:
@@ -735,6 +809,11 @@ def test_workbench_real_page_repredicts_and_keeps_per_role_evidence(
 		assert final['screenshot_policy'] == policy and final['screenshot_mode'] == (policy == 'always')
 		assert final['vision_disabled'] is None
 		jev_calls = [call for call in calls.values() if call['kind'] == 'jev']
+		assert jev_calls
+		for call in jev_calls:
+			assert call['raw_response']['provider_metadata'] == {'round_trip': 'fixture', 'echoed_key': '[REDACTED]'}
+			assert call['response']['answers'] == call['raw_response']['answers']
+		assert any(event.name == 'model_end' and 'raw_response' in event.payload['call'] for event in seen_events)
 		assert len(jev_calls) == len(requests) == (4 if redelegate else 3)
 		for call, (body, jpeg) in zip(jev_calls, requests, strict=True):
 			assert call['request'] == body
@@ -765,6 +844,153 @@ def test_workbench_real_page_repredicts_and_keeps_per_role_evidence(
 		assert events[-1]['event'] == 'usage_summary'
 		assert [e['status'] for e in events if e['event'] == 'action_result'] == ['discarded', 'executed_ok']
 		assert all(secret not in json.dumps(final) for secret in ('dummy-llm-key', 'dummy-jev-key'))
+	finally:
+		run.close()
+
+
+def test_workbench_reobserves_after_two_planner_timeouts(httpserver, tmp_path, monkeypatch):
+	with HTTPServer(host='127.0.0.1', threaded=True) as model_server:
+		settings, _, _ = _save_work_fixture(httpserver, model_server, tmp_path, monkeypatch, 'off', planner_timeouts=2)
+		events: list[RunEvent] = []
+		run = BrowserUseRun(
+			httpserver.url_for('/task'),
+			'Report the visible page state.',
+			settings.model_copy(update={'time_limit_seconds': 120}),
+			on_event=events.append,
+			jev_artifact_dir=tmp_path / 'attempt',
+		)
+		try:
+			assert run._native is not None
+			run._native.settings.llm_timeout = 1
+			state = run.command('tick')
+			assert state['status'] == 'done'
+			assert [event.payload['reason'] for event in events if event.name == 'prediction_retry'] == ['model_timeout'] * 2
+			assert any(event.name == 'action_executed' and event.payload['action']['operation'] == 'finish' for event in events)
+		finally:
+			run.close()
+
+
+def test_workbench_deadline_cancels_system1_prediction(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	settings, _, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off', system1_delay=6)
+	run = BrowserUseRun(
+		httpserver.url_for('/task'),
+		'Press Save and report the outcome.',
+		settings,
+		jev_artifact_dir=tmp_path / 'attempt',
+	)
+	try:
+		assert run.command('tick')['history'][-1]['operation'] == 'delegate_subgoal'
+		# Exclude browser startup and delegation so this deadline falls inside the System1 request.
+		run._deadline = time.monotonic() + 5
+		with pytest.raises(RunCancelled, match='^timeout$'):
+			run.command('predict')
+		assert len(requests) == 1
+	finally:
+		run.close()
+
+
+def test_workbench_deadline_cancels_running_action(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	monkeypatch.setenv('NO_PROXY', 'localhost,127.0.0.1,::1')
+	httpserver.expect_request('/task').respond_with_data(
+		'<link rel="icon" href="data:,"><title>Wait fixture</title><p>Ready</p>', content_type='text/html'
+	)
+
+	def completion(request):
+		tool = request.get_json()['tool_choice']['function']['name']
+		message = {
+			'role': 'assistant',
+			'tool_calls': [
+				{'id': 'step', 'type': 'function', 'function': {'name': tool, 'arguments': '{"action":[{"wait":{"seconds":9}}]}'}}
+			],
+		}
+		return Response(
+			json.dumps({'choices': [{'message': message, 'finish_reason': 'tool_calls'}]}),
+			mimetype='application/json',
+		)
+
+	httpserver_ipv4.expect_request('/chat/completions', method='POST').respond_with_handler(completion)
+	endpoint = dict(model='deepseek-flash', base_url=httpserver_ipv4.url_for('/'), api_key='local-test')
+	settings = RunSettings(
+		profile='debug',
+		execution=ExecutionModel(**endpoint, timeout=10, max_tokens=300),
+		evaluation=EvaluationModel.model_validate({**endpoint, 'reasoning': {}}),
+		headless=True,
+		user_data_dir=str(tmp_path / 'profile'),
+	)
+	events: list[RunEvent] = []
+	run = BrowserUseRun(httpserver.url_for('/task'), 'Wait on the page.', settings, on_event=events.append)
+	try:
+		assert run.command('predict')['decision']['operation'] == 'wait'
+		run._deadline = time.monotonic() + 5
+		with pytest.raises(RunCancelled, match='^timeout$'):
+			run.command('act')
+		assert any(event.name == 'action_started' and event.payload['action']['operation'] == 'wait' for event in events)
+		assert not any(event.name == 'action_executed' for event in events)
+	finally:
+		run.close()
+
+
+@pytest.mark.parametrize(
+	('llm_override', 'http_override', 'expected_llm', 'expected_http'), [(None, None, 120, 120), (7, 9, 7, 9)]
+)
+def test_workbench_applies_optional_llm_timeout_overrides(
+	httpserver, httpserver_ipv4, tmp_path, monkeypatch, llm_override, http_override, expected_llm, expected_http
+):
+	from browser_use.llm.deepseek.chat import ChatDeepSeek
+
+	settings, _, _ = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	settings = RunSettings(
+		profile='debug',
+		execution_mode='isolated',
+		execution=settings.execution.model_copy(update={'timeout': http_override}),
+		evaluation=settings.evaluation,
+		jev=settings.jev,
+		headless=True,
+		user_data_dir=settings.user_data_dir,
+		time_limit_seconds=120,
+		llm_timeout_seconds=llm_override,
+	)
+	run = BrowserUseRun(httpserver.url_for('/task'), 'Read the page.', settings, jev_artifact_dir=tmp_path / 'attempt')
+	try:
+		agent = run._native
+		assert agent is not None and agent._jev is not None
+		assert agent.settings.llm_timeout == expected_llm
+		assert agent._jev.helpers.timeout == expected_llm
+		assert agent._jev.settings.answer_timeout == 120
+		assert isinstance(agent.llm, ChatDeepSeek)
+		assert agent.llm.timeout == expected_http
+	finally:
+		run.close()
+
+
+def test_workbench_delegates_on_the_current_document(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	settings, _, _ = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	httpserver.expect_request('/next').respond_with_data(
+		'<link rel="icon" href="data:,"><title>Next</title><p>New document</p>', content_type='text/html'
+	)
+	events: list[RunEvent] = []
+	run = BrowserUseRun(
+		httpserver.url_for('/task'),
+		'Press Save and report the outcome.',
+		settings,
+		on_event=events.append,
+		jev_artifact_dir=tmp_path / 'attempt',
+	)
+	try:
+		old, new = httpserver.url_for('/task'), httpserver.url_for('/next')
+		assert run.command('predict')['decision']['operation'] == 'delegate_subgoal'
+		native = run._browser.native
+		assert native is not None
+		run._bridge.run(native.navigate_to(new))
+		state = run.command('act')
+		assert state['stale_retries'] == 0
+		assert state['history'][-1]['operation'] == 'delegate_subgoal'
+		assert state['history'][-1]['stale_ignored'] == 'document_changed'
+		assert state['history'][-1]['source_url'] == old
+		assert state['history'][-1]['current_url'] == new
+		assert any(
+			event.name == 'action_executed' and event.payload['action']['operation'] == 'delegate_subgoal' for event in events
+		)
 	finally:
 		run.close()
 
@@ -842,6 +1068,56 @@ def _open_inspector(manager, settings, tmp_path, monkeypatch):
 			thread.join()
 
 
+@pytest.mark.parametrize(('delay_ms', 'retries'), [(2800, 0), (6200, 1)])
+def test_workbench_waits_for_body_of_new_tab(httpserver, httpserver_ipv4, tmp_path, monkeypatch, delay_ms, retries):
+	from browser_use.browser.events import SwitchTabEvent
+
+	settings, _, _ = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	events = []
+	run = BrowserUseRun(httpserver.url_for('/task'), 'Observe the newly opened tab.', settings, on_event=events.append)
+	browser = run._browser.native
+	assert browser is not None
+	original_target = browser.agent_focus_target_id
+
+	async def focus_new_tab():
+		async with asyncio.timeout(5):
+			while True:
+				target = next((t for t in browser.session_manager.get_all_page_targets() if t.target_id != original_target), None)
+				if target:
+					return await browser.on_SwitchTabEvent(SwitchTabEvent(target_id=target.target_id))
+				await asyncio.sleep(0.02)
+
+	try:
+		run._browser.evaluate("setTimeout(() => window.open('about:blank', '_blank'), 25)")
+		target = run._bridge.run(focus_new_tab())
+		run._bridge.run(run._browser.bind())
+		assert run._browser.evaluate(
+			"""(() => {
+				const body = document.body;
+				body.remove();
+				body.textContent = 'Delayed tab document is ready';
+				setTimeout(() => document.documentElement.append(body), DELAY_MS);
+				return true;
+			})()""".replace('DELAY_MS', str(delay_ms))
+		)
+		run.observe()
+		page = run.snapshot()['page']
+		assert page['target_id'] == target and 'Delayed tab document is ready' in page['text']
+		assert page['browser_state']['tab_count'] >= 2
+		assert page['browser_state']['visibility'] in {'visible', 'hidden'}
+		assert isinstance(page['browser_state']['has_focus'], bool)
+		timeline = [event.payload for event in events if event.name == 'browser_tab_event']
+		assert any(event['kind'] == 'created' and event['target_id'] == target for event in timeline)
+		assert any(event['kind'] == 'focused' and event['target_id'] == target for event in timeline)
+		assert all(event['browser_event_at'] for event in timeline)
+		retry_events = [event.payload for event in events if event.name == 'observation_retry']
+		assert len(retry_events) == retries
+		assert all(event['target_id'] == target for event in retry_events)
+		assert run._observe_failures == 0 and run._observe_failed_since is None
+	finally:
+		run.close()
+
+
 def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
 	settings, saved, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'always', image_error=415)
 	manager, batch, running_status = _run_save_batch(httpserver, tmp_path, monkeypatch, settings)
@@ -852,6 +1128,10 @@ def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, 
 	assert running_status == [(True, None), (False, 415), (False, 415)]
 	snapshot = manager.read_attempt(run_id, row['id'])
 	assert snapshot['vision_disabled'] == 415
+	assert row['within_time_limit'] is True and row['execution_elapsed_ms'] < 300_000
+	run_config = json.loads(Path(snapshot['jev_trace_path']).read_text(encoding='utf-8').splitlines()[0])
+	assert 0 < run_config['time_budget_seconds'] <= 300
+	assert run_config['wrap_up_seconds'] == 60 and run_config['answer_reserve_seconds'] == 25
 	assert snapshot['jev_usage_by_role']['system1']['decisions'] == 2
 	calls = snapshot['model_calls']
 	rejected, fallback, done = (call for call in calls if call['kind'] == 'jev')
@@ -866,6 +1146,16 @@ def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, 
 	assert text is None and later is None
 	assert image == manager.frame(run_id, row['id'], rejected['request_images']['page-screenshot'])
 	folder = manager.folder(run_id)
+	manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+	assert manifest['chrome']['version']['product'].startswith('Chrome/')
+	assert any(arg.startswith('--remote-debugging-port=') for arg in manifest['chrome']['command_line'])
+	assert [row['llm_time_by_role'][role]['calls'] for role in ('planner', 'system1', 'verify')] == [2, 3, 1]
+	assert row['llm_time_by_role']['planner']['latency_ms'] == sum(
+		call['latency_ms'] for call in calls if call.get('role') == 'planner'
+	)
+	assert row['llm_time_by_role']['verify']['calls'] == 1
+	assert 0 <= row['non_llm_ms'] <= row['execution_elapsed_ms']
+	assert row['planner_timeouts'] == row['stale_ignored'] == row['direct_value_inputs'] == row['merged_choices'] == 0
 	with (folder / 'summary.csv').open(encoding='utf-8-sig', newline='') as stream:
 		assert next(csv.DictReader(stream))['vision_disabled'] == '415'
 	assert '| 415 |' in (folder / 'report.zh.md').read_text(encoding='utf-8')
@@ -878,6 +1168,108 @@ def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, 
 			"const mode=document.querySelector('#execution-mode'); mode.value='isolated'; mode.dispatchEvent(new Event('change')); document.querySelector('#screenshot-smart').click()"
 		)
 		assert evaluate(hint) == 'Planner 在复盘时决定是否向 Jev 提交截图。'
+
+
+def test_workbench_records_action_metadata_without_noul_question(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	settings, saved, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	assert settings.confidence_check == 'record' and settings.record_candidate_diagnostics is True
+	run = BrowserUseRun(
+		httpserver.url_for('/task'),
+		'Press Save and report the outcome.',
+		settings,
+		jev_artifact_dir=tmp_path / 'attempt',
+	)
+	try:
+		run.command('tick')
+		state = run.command('tick')
+		assert state['history'][-1]['operation'] == 'click'
+		assert saved == [True]
+		metadata = state['history'][-1]['result'][-1]['metadata']
+		assert metadata['action_path'] == 'mouse_dispatch'
+		assert metadata['hit']['id'] == 'save'
+		body, _ = requests[0]
+		assert 'target_offered' not in body['questions']
+	finally:
+		run.close()
+
+
+def test_workbench_archives_candidates_and_offscreen_omissions(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	markup = (
+		'<div id="hidden" style="content-visibility:hidden"><input placeholder="Save hidden"></div>'
+		'<div id="transparent" style="opacity:0"><input placeholder="Save transparent"></div>'
+		'<div style="height:1600px"></div><button id="below">Export appendix</button>'
+	)
+	settings, _, _ = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off', extra_markup=markup)
+	run = BrowserUseRun(
+		httpserver.url_for('/task'),
+		'Press Save and report the outcome.',
+		settings,
+		jev_artifact_dir=tmp_path / 'attempt',
+	)
+	try:
+		run.command('tick')
+		state = run.command('predict')
+		assert state['decision']['operation'] == 'click'
+		run._bridge.run(asyncio.sleep(0.8))
+		trace = [json.loads(line) for line in Path(state['jev_trace_path']).read_text(encoding='utf-8').splitlines()]
+		omissions = next(record for record in trace if record['event'] == 'candidate_omissions')
+		assert omissions['counts']['outside_viewport'] >= 1
+		below = next(row for row in omissions['omitted'] if row['label'] == 'Export appendix')
+		assert below['reason'] == 'outside_viewport' and below['direction'] == 'below'
+		assert below['rect']['y'] >= 780
+		details = next(record for record in trace if record['event'] == 'candidate_detail')
+		save = next(node for node in details['nodes'] if node['attributes'].get('id') == 'save')
+		assert save['name'] == 'Save' and save['name_source'] and save['backend_node_id']
+		live = next(record for record in trace if record['event'] == 'candidate_detail_live')
+		assert any(probe.get('visible') and probe.get('hit', {}).get('id') == 'save' for probe in live['nodes'])
+	finally:
+		run.close()
+
+
+def test_workbench_decision_ledger_matches_the_archived_decisions(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	from browser_use.benchmark.ledger import decision_rows, write_ledger
+
+	settings, saved, _ = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	manager, batch, _ = _run_save_batch(httpserver, tmp_path, monkeypatch, settings)
+	attempt = manager.attempt_folder(batch['id'], batch['attempts'][0]['id'])
+	raw_trace = [json.loads(line) for line in (attempt / 'jev_trace.jsonl').read_text(encoding='utf-8').splitlines()]
+	rows = decision_rows(attempt)
+	assert len(rows) == sum(event['event'] == 'system1_decision' for event in raw_trace) == 2
+	click, handback = rows
+	assert saved == [True] and click.operation == 'CLICK' and click.action_status == 'executed_ok'
+	assert click.selected_target and click.top_candidates[0]['name'] == 'Save'
+	assert click.top_candidates[0]['role'] == 'button' and 'context' in click.top_candidates[0]
+	assert click.candidate_count == 2 and click.target_offered is None
+	assert click.model_call_id is not None and click.action_trace_line is not None
+	assert handback.operation == 'STEP_DONE' and handback.handback_reason == 'step_done'
+	assert handback.action_status is None
+	output = tmp_path / 'decision-ledger.csv'
+	assert write_ledger([attempt], output) == 2
+	with output.open(encoding='utf-8-sig', newline='') as stream:
+		table = csv.DictReader(stream)
+		archived = list(table)
+	assert len(archived) == 2 and table.fieldnames is not None
+	assert {'target_in_candidates', 'choice_correct', 'error_layer'} <= set(table.fieldnames)
+	assert all(not archived[0][key] for key in ('target_in_candidates', 'choice_correct', 'error_layer'))
+
+
+def test_batch_records_unverified_requirements(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	missing = ['Confirm the saved receipt.', 'Check the date.']
+	settings, _, _ = _save_work_fixture(
+		httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off', unverified_requirements=missing
+	)
+	manager, batch, _ = _run_save_batch(httpserver, tmp_path, monkeypatch, settings)
+	row = batch['attempts'][0]
+	assert row['execution_status'] == 'blocked'
+	assert row['blocked_reason'] == 'unverified_requirements'
+	assert row['unverified_requirements'] == missing
+	folder = manager.folder(batch['id'])
+	with (folder / 'summary.csv').open(encoding='utf-8-sig', newline='') as stream:
+		row = next(csv.DictReader(stream))
+	assert row['blocked_reason'] == 'unverified_requirements'
+	assert json.loads(row['unverified_requirements']) == missing
+	report = (folder / 'report.zh.md').read_text(encoding='utf-8')
+	assert all(item in report for item in missing)
 
 
 def test_smart_batch_counts_reviews_and_displays_planner_declarations(httpserver, httpserver_ipv4, tmp_path, monkeypatch):

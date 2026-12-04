@@ -12,6 +12,7 @@ from browser_use.browser.session import BrowserSession
 from browser_use.browser.watchdogs import dom_watchdog
 from browser_use.browser.watchdogs.dom_watchdog import DOMWatchdog
 from browser_use.dom.service import _MAX_JS_CLICK_LISTENER_ELEMENTS, DomService
+from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
 
 
 @pytest.fixture

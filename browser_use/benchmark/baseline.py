@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -21,12 +22,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from .archive import atomic_json
+from .archive import AttemptPublisher, atomic_json
 from .engine import MAX_STEPS, VIEWPORT, BrowserMode, BrowserUnavailable, BrowserUseRun, RunCancelled, RunEvent
 from .evaluation import attempt_status, build_context, evaluate_frozen, freeze_context, outcome_statistics
+from .metrics import MODEL_ROLES, count_jev_choices, summarize_model_timing
 from .models import (
 	_LEGACY_SETTING_UNSET,
 	DEBUG_PROFILE,
+	DEFAULT_RUN_TIMEOUT_SECONDS,
 	FINAL_REPORT_PROFILE,
 	PROVIDER,
 	RunSettings,
@@ -34,7 +37,9 @@ from .models import (
 	runtime_settings,
 )
 from .observation import indexed_elements
+from .provenance import batch_source_provenance, source_tree_sha256
 from .tasks import VERSION, CaseProbe, EnvironmentBlocked, task_catalog
+from .timeline import model_role
 from .token_usage import TOKEN_FIELDS, aggregate_token_usage, token_usage
 
 TERMINAL = {'completed', 'cancelled', 'error', 'interrupted'}
@@ -80,6 +85,9 @@ class BaselineManager:
 		timeout: int = 300,
 	):
 		self.root = Path(root).resolve()
+		self._source_root = Path(__file__).resolve().parents[1]
+		self._process_started_at = now()
+		self._process_sources_sha256 = source_tree_sha256(self._source_root)
 		self.tasks = task_catalog(origin)
 		self._run_factory = run_factory
 		self._browser_mode = browser_mode
@@ -347,6 +355,7 @@ class BaselineManager:
 			model_profile=model_profile,
 			**({'vision_escalation': vision_escalation} if vision_escalation is not _LEGACY_SETTING_UNSET else {}),
 		)
+		settings = settings.model_copy(update={'time_limit_seconds': self.timeout})
 		config = settings.system1_config()
 		jev_model = settings.jev.model if settings.jev else None
 		profile, text = settings.profile, settings.evaluation
@@ -414,6 +423,7 @@ class BaselineManager:
 					elapsed_ms=0,
 					reason='',
 					execution_status='queued',
+					scoring_seconds=DEFAULT_RUN_TIMEOUT_SECONDS,
 					evaluation_status='not_run',
 					evaluation=None,
 					token_usage=token_usage([]),
@@ -429,6 +439,7 @@ class BaselineManager:
 				created_at=now(),
 				suite_version=VERSION,
 				attempts=attempts,
+				scoring_seconds=DEFAULT_RUN_TIMEOUT_SECONDS,
 				system1=config,
 				execution_mode=settings.execution_mode,
 				planner=settings.execution.public() if settings.jev is not None else None,
@@ -453,8 +464,13 @@ class BaselineManager:
 				for p in Path(__file__).parent.rglob('*')
 				if p.suffix in {'.py', '.js', '.html', '.css', '.json'} and '__pycache__' not in p.parts
 			}
+			provenance = batch_source_provenance(self._source_root, self._process_started_at, self._process_sources_sha256)
+			batch['code_changed_since_start'] = not provenance.sources_match
+			if not provenance.sources_match:
+				logging.getLogger(__name__).warning('评测台启动后代码有改动，需要重启。')
 			manifest = {
 				'run_id': run_id,
+				'source_provenance': provenance.model_dump(mode='json'),
 				'created_at': batch['created_at'],
 				'suite_version': VERSION,
 				'tasks': tasks,
@@ -465,6 +481,7 @@ class BaselineManager:
 					'decision_rounds': MAX_STEPS,
 					'decision_calls': MAX_STEPS,
 					'seconds': self.timeout,
+					'llm_timeout_seconds': settings.effective_llm_timeout_seconds,
 				},
 				'execution_mode': settings.execution_mode,
 				'jev_model': jev_model,
@@ -476,6 +493,14 @@ class BaselineManager:
 				'model_profile': profile,
 				'system1': config,
 				**({'jev_probability_thresholds': settings.jev_probability_options()} if settings.jev is not None else {}),
+				**(
+					{
+						'jev_confidence_check': settings.confidence_check,
+						'jev_record_candidate_diagnostics': settings.record_candidate_diagnostics,
+					}
+					if settings.jev is not None
+					else {}
+				),
 				'planner': settings.execution.public() if settings.jev is not None else None,
 				'viewport': VIEWPORT,
 				'browser_mode': self._browser_mode,
@@ -533,6 +558,18 @@ class BaselineManager:
 			'verdict',
 			'evaluation_reason',
 			'execution_elapsed_ms',
+			'within_time_limit',
+			'scoring_seconds',
+			'within_scoring_limit',
+			*(f'{role}_{metric}' for role in MODEL_ROLES for metric in ('llm_calls', 'latency_ms')),
+			'non_llm_ms',
+			'llm_share',
+			'blocked_reason',
+			'unverified_requirements',
+			'planner_timeouts',
+			'stale_ignored',
+			'direct_value_inputs',
+			'merged_choices',
 			'execution_mode',
 			'system1_provider',
 			'jev_model',
@@ -577,6 +614,14 @@ class BaselineManager:
 				[
 					{
 						**row,
+						**{
+							column: timing[key]
+							for role, timing in row.get('llm_time_by_role', {}).items()
+							for column, key in ((f'{role}_llm_calls', 'calls'), (f'{role}_latency_ms', 'latency_ms'))
+						},
+						'unverified_requirements': json.dumps(row['unverified_requirements'], ensure_ascii=False)
+						if row.get('unverified_requirements')
+						else '',
 						'escalations_by_reason': _reason_counts(row.get('escalations_by_reason') or {}),
 						'verdict': (row.get('evaluation') or {}).get('final', {}).get('verdict'),
 						'evaluation_reason': (row.get('evaluation') or {}).get('final', {}).get('reason'),
@@ -599,7 +644,8 @@ class BaselineManager:
 			'',
 			f'批次：{batch["id"]}',
 			f'状态：{batch["status"]}',
-			f'目标达成：{stats["met"]} / {stats["attempts"]}（分母包含所有计划尝试）',
+			f'限时内达成：{stats["met_within_limit"]} / {stats["attempts"]}（分母包含所有计划尝试）',
+			f'独立终验判为达成：{stats["met"]}（其中超出限时或未正常结束 {stats["met"] - stats["met_within_limit"]}）',
 			'',
 			f'总成功率：{batch["success_rate"]:.1%}；环境阻塞：{counts["environment_blocked"]} 次',
 			'',
@@ -653,6 +699,31 @@ class BaselineManager:
 				)
 				+ f'{row.get("replans", 0)} | {row["elapsed_ms"]} |'
 			)
+		if batch.get('code_changed_since_start'):
+			report[2:2] = ['**评测台启动后代码有改动，需要重启。**', '']
+		if any('llm_time_by_role' in row for row in batch['attempts']):
+			report += [
+				'',
+				'## 模型调用耗时（次数 / 毫秒）',
+				'',
+				'| 任务 | Planner | Text | Summary | Answer | System1 | Verify | 非 LLM (ms) | LLM 时间占比 | '
+				'规划超时 | 跨页面继续 | 直接取值 | 候选合并 |',
+				'|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+			]
+			for row in batch['attempts']:
+				if timing := row.get('llm_time_by_role'):
+					roles = ' | '.join(f'{timing[role]["calls"]} / {timing[role]["latency_ms"]}' for role in MODEL_ROLES)
+					share = f'{row["llm_share"]:.1%}' if row.get('llm_share') is not None else '—'
+					report.append(
+						f'| {row["name"]} | {roles} | {row["non_llm_ms"]} | {share} | {row["planner_timeouts"]} | '
+						f'{row["stale_ignored"]} | {row["direct_value_inputs"]} | {row["merged_choices"]} |'
+					)
+			blocked = [row for row in batch['attempts'] if row.get('blocked_reason')]
+			if blocked:
+				report += ['', '## 未完成条件', '']
+				for row in blocked:
+					report.append(f'- {row["name"]}（第 {row["repeat"]} 轮） {row["blocked_reason"]}')
+					report.extend(f'  - {item}' for item in row.get('unverified_requirements', []))
 		report += [
 			'',
 			'## Token 消耗（排除 Verify）',
@@ -817,33 +888,57 @@ class BaselineManager:
 				with self.lock:
 					self.active = False
 
+	def _record_browser_metadata(self, run_id, agent: BrowserUseRun) -> None:
+		manifest_path = self.folder(run_id) / 'manifest.json'
+		with self.io_lock:
+			manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+			if 'chrome' not in manifest:
+				manifest['chrome'] = agent.browser_metadata()
+				atomic_json(manifest_path, self.clean(manifest))
+
 	def run_attempt(self, run_id, row, task):
 		settings = self._settings
 		assert settings is not None
 		folder = self.attempt_folder(run_id, row['id'])
 		(folder / 'screenshots').mkdir(parents=True)
 		started = time.monotonic()
+		deadline = started + self.timeout
+		settings = settings.model_copy(update={'time_limit_seconds': self.timeout, 'deadline_monotonic': deadline})
 		evaluation_started_at = now()
 		observations, evaluations, execution_events = [], [], []
 		agent = None
 		fatal = ''
+		terminal_time: tuple[float, str] | None = None
+		model_starts: dict[int, float] = {}
+		model_intervals: list[tuple[float, float]] = []
+		attempt_counts: Counter[str] = Counter()
+		terminal_finish: dict[str, Any] = {}
 
 		def cancelled():
 			if self.stop_event.is_set():
 				return 'cancelled'
-			return 'timeout' if time.monotonic() - started >= self.timeout else None
+			return 'timeout' if time.monotonic() >= deadline else None
 
 		def append(event, payload):
 			with (folder / 'events.jsonl').open('a', encoding='utf-8') as stream:
 				stream.write(json.dumps(self.clean({'time': now(), 'event': event, **payload}), ensure_ascii=False) + '\n')
 
-		def publish(snapshot: dict[str, Any]):
-			"""Persist the same state that the page can read while the attempt is running."""
-			snapshot = deepcopy(snapshot)
-			snapshot['page'].pop('screenshot', None)
-			snapshot['observations'] = observations
+		def prepare_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+			prepared = {**snapshot, 'observations': observations.copy()}
+			for key in ('page', 'history', 'elements'):
+				if key in snapshot:
+					prepared[key] = deepcopy(snapshot[key])
+			if 'model_calls' in snapshot:
+				prepared['model_calls'] = [
+					deepcopy(call) if call.get('status') == 'pending' else call for call in snapshot['model_calls']
+				]
+			page = prepared['page']
+			page.pop('screenshot', None)
 			if observations:
-				snapshot['page']['screenshot_url'] = observations[-1].get('screenshot_url')
+				page['screenshot_url'] = observations[-1].get('screenshot_url')
+			return prepared
+
+		def write_snapshot(snapshot: dict[str, Any]) -> None:
 			snapshot = self.clean(snapshot)
 			atomic_json(folder / 'trace.json', snapshot)
 			result = snapshot.get('result')
@@ -851,6 +946,8 @@ class BaselineManager:
 			(folder / 'result.md').write_text((result or {}).get('markdown', ''), encoding='utf-8')
 			if partial := snapshot.get('partial_result'):
 				(folder / 'partial-result.md').write_text(partial['markdown'], encoding='utf-8')
+
+		def publish_memory(snapshot: dict[str, Any]) -> None:
 			calls = snapshot.get('model_calls', [])
 			verify_calls = [call for call in calls if call['kind'] == 'verify']
 			verify_usage = Counter()
@@ -888,8 +985,25 @@ class BaselineManager:
 						risk_calls=roles['risk']['calls'],
 					)
 
+		publisher = AttemptPublisher(publish_memory, write_snapshot, prepare=prepare_snapshot)
+
 		def event(record: RunEvent):
+			nonlocal terminal_time, terminal_finish
 			name, payload, snapshot = record.name, record.payload, record.snapshot
+			is_terminal = name == 'action_result' and snapshot.get('status') in {'done', 'blocked'}
+			if is_terminal:
+				terminal_time = (time.monotonic(), now())
+				terminal_finish = payload['action']['native_action'].get('finish', {})
+			if name in {'model_start', 'model_end'} and model_role(call := payload['call']) != 'verify':
+				call_id = call['id']
+				if name == 'model_start':
+					model_starts[call_id] = time.monotonic()
+				elif (call_started := model_starts.pop(call_id, None)) is not None:
+					model_intervals.append((call_started, time.monotonic()))
+			if name == 'prediction_timeout' and payload.get('role') == 'planner':
+				attempt_counts['planner_timeouts'] += 1
+			if name == 'action_started' and payload['action'].get('stale_ignored'):
+				attempt_counts['stale_ignored'] += 1
 			append(name, payload)
 			if name in {'action_started', 'action_executed', 'action_result', 'observation_error'}:
 				execution_events.append({'event': name, 'time': now(), **deepcopy(payload)})
@@ -898,7 +1012,7 @@ class BaselineManager:
 				step = len(snapshot['history'])
 				phase = payload['phase']
 				evaluations.append(
-					{'step': step, 'time': now(), 'phase': phase, 'event_seq': payload['event_seq'], **preview.sample}
+					self.clean({'step': step, 'time': now(), 'phase': phase, 'event_seq': payload['event_seq'], **preview.sample})
 				)
 				frame = {
 					'step': step,
@@ -926,11 +1040,10 @@ class BaselineManager:
 				append('observed', {'page': page, 'evaluation': preview.sample, 'frame': frame})
 				atomic_json(
 					folder / 'evaluation.json',
-					self.clean(
-						{'observations': evaluations, 'metrics_status': 'not_computed', 'ever_met': None, 'first_met_step': None}
-					),
+					{'observations': evaluations, 'metrics_status': 'not_computed', 'ever_met': None, 'first_met_step': None},
+					indent=None,
 				)
-			publish(snapshot)
+			publisher.publish(snapshot, force=is_terminal)
 
 		try:
 			append('attempt_start', {'task': task, 'repeat': row['repeat']})
@@ -976,6 +1089,8 @@ class BaselineManager:
 			append('error', {'error': message})
 		finally:
 			try:
+				ended, execution_ended_at = terminal_time or (time.monotonic(), now())
+				execution_elapsed_ms = round((ended - started) * 1000)
 				if agent:
 					try:
 						if settings.jev is not None:
@@ -989,16 +1104,20 @@ class BaselineManager:
 						)
 					if row.get('execution_status') == 'timeout':
 						agent.record_timeout_evidence()
-				execution_ended_at = now()
 				execution_status = row.get('execution_status', 'error')
 				execution_reason = row.get('execution_reason', row.get('reason', ''))
 				row.update(
 					execution_reason=execution_reason,
 					execution_ended_at=execution_ended_at,
-					execution_elapsed_ms=round((time.monotonic() - started) * 1000),
+					execution_elapsed_ms=execution_elapsed_ms,
+					within_time_limit=execution_status in {'done', 'blocked'} and ended <= deadline,
+					within_scoring_limit=execution_status in {'done', 'blocked'}
+					and ended <= started + DEFAULT_RUN_TIMEOUT_SECONDS,
 				)
-				state = deepcopy(agent.snapshot()) if agent else {'goal': task['goal'], 'history': []}
-				state['observations'] = deepcopy(observations)
+				state = agent.snapshot() if agent else {'goal': task['goal'], 'history': []}
+				if agent:
+					publisher.publish(state, force=True)
+				state['observations'] = observations.copy()
 				context = self.clean(
 					build_context(
 						state,
@@ -1049,8 +1168,25 @@ class BaselineManager:
 					'evaluation_status': final['evaluation_status'],
 					'final': final,
 				}
+				model_calls = agent.snapshot().get('model_calls', []) if agent else []
+				metrics = summarize_model_timing(model_calls, model_intervals, started, ended)
+				choices = count_jev_choices(folder / 'jev_trace.jsonl')
+				missing = terminal_finish.get('unverified_requirements') or []
 				with self.lock:
 					row.update(
+						**metrics,
+						planner_timeouts=attempt_counts['planner_timeouts'],
+						stale_ignored=attempt_counts['stale_ignored'],
+						direct_value_inputs=choices['direct_value_inputs'],
+						merged_choices=choices['merged_choices'],
+						blocked_reason=(
+							'unverified_requirements'
+							if missing
+							else terminal_finish.get('reason') or execution_reason or 'blocked'
+						)
+						if execution_status == 'blocked'
+						else None,
+						unverified_requirements=missing if execution_status == 'blocked' else [],
 						status=attempt_status(execution_status, final),
 						evaluation=evaluation,
 						evaluation_status=final['evaluation_status'],
@@ -1066,8 +1202,13 @@ class BaselineManager:
 						execution_reason=execution_reason,
 						evaluation_status=final['evaluation_status'],
 					)
-					publish(snapshot)
+					publisher.publish(snapshot, force=True)
 				atomic_json(folder / 'evaluation.json', self.clean({**evaluation, 'observations': evaluations}))
+				if agent:
+					try:
+						self._record_browser_metadata(run_id, agent)
+					except Exception as error:
+						append('browser_metadata_error', {'error_type': type(error).__name__})
 				append('attempt_end', {'result': row})
 			finally:
 				if agent:

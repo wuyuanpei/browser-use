@@ -80,7 +80,9 @@ async def _delegated(server, tmp_path, monkeypatch, declared, *, checks=None, ch
 	)
 
 	async def observe(_browser, _summary, _settings, step):
-		return obs.model_copy(update={'step': step, 'fingerprint': 'saved' if step == changed_step else obs.fingerprint})
+		if step == changed_step:
+			return obs.model_copy(update={'step': step, 'fingerprint': 'saved', 'visible_text': '草稿\n已更新\n保存\n预览'})
+		return obs.model_copy(update={'step': step})
 
 	monkeypatch.setattr(state, 'observe', observe)
 	monkeypatch.setattr(BrowserSession, 'get_current_page_url', AsyncMock(return_value=obs.url))
@@ -93,7 +95,7 @@ async def _delegated(server, tmp_path, monkeypatch, declared, *, checks=None, ch
 			jev_base_url=server.url_for(''),
 			trace_path=tmp_path / 'trace.jsonl',
 			screenshot_policy='smart',
-			checks=checks or JevChecks(),
+			checks=checks or JevChecks(default='enforce'),
 		),
 		use_judge=False,
 		use_vision=False,
@@ -120,7 +122,7 @@ async def _route_and_complete_click(agent: Agent, executor: JevExecutor, summary
 	assert 'click' in result.model_output.action[0].model_dump(exclude_unset=True)
 	# Supply a successful browser action result while routing and the next observation remain separate.
 	assert await executor.on_dispatch(agent) is None
-	executor.on_executed(agent, [ActionResult()])
+	await executor.on_executed(agent, [ActionResult()])
 	agent.state.n_steps += 1
 
 
@@ -170,7 +172,7 @@ async def test_smart_runtime_triggers_stay_text_only(
 	httpserver, tmp_path, monkeypatch, declared, trigger, steps, completed, expected_requests
 ):
 	fake = _RecordingJev(httpserver, steps)
-	checks = JevChecks(confidence='off') if trigger == 'unable' else None
+	checks = JevChecks(default='enforce', confidence='off') if trigger == 'unable' else None
 	# In the repetition case, Preview returns to the page on which Save has already been tried twice.
 	changed_step = 3 if trigger == 'repeated_action' else None
 	async with _delegated(httpserver, tmp_path, monkeypatch, declared, checks=checks, changed_step=changed_step) as (

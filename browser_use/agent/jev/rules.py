@@ -27,6 +27,13 @@ _EFFECT_LABELS = {
 }
 _SETTING_NAME = re.compile(r'(?:(?:启用|开启|停用|禁用).+功能|(?:enable|disable) .+)')
 SEND_EFFECTS = frozenset({'send', 'publish', 'share'})
+_SITE_FAMILIES = (
+	frozenset({'taobao.com', 'tmall.com'}),
+	frozenset({'jd.com', '3.cn', 'jd.hk'}),
+	frozenset({'weibo.com', 'weibo.cn'}),
+	frozenset({'163.com', '126.com', 'yeah.net'}),
+	frozenset({'qq.com', 'weixin.qq.com'}),
+)
 
 
 def http_url(value: object) -> bool:
@@ -82,6 +89,10 @@ def site_of(url: str) -> str | None:
 	return registrable_domain(urlsplit(url).hostname or '') if http_url(url) else None
 
 
+def same_site_family(a: str | None, b: str | None) -> bool:
+	return a == b or (a is not None and b is not None and any(a in group and b in group for group in _SITE_FAMILIES))
+
+
 def is_ordinary_submit(tag: str, input_type: str | None, button_type: str | None, in_form: bool) -> bool:
 	if tag == 'input':
 		return input_type in {'submit', 'image'}
@@ -129,7 +140,8 @@ def enter_effect(field: Candidate, click_candidates: list[Candidate]) -> tuple[s
 		controls = [c for c in click_candidates if c.form_key == field.form_key and c.risky_effect]
 		controls.sort(key=lambda c: not c.is_submit)
 	else:
-		controls = [c for c in click_candidates if c.dialog_key == field.dialog_key and c.risky_effect in SEND_EFFECTS]
+		allowed = {'send'} if field.rich_text else SEND_EFFECTS
+		controls = [c for c in click_candidates if c.dialog_key == field.dialog_key and c.risky_effect in allowed]
 	for control in controls:
 		if control.risky_effect:
 			return control.risky_effect, control

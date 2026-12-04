@@ -82,7 +82,9 @@ const baselineGroups = {
   all: { label: '全部用例', action: '运行全部', help: '切换分组可查看各组用例。' },
   success: { label: '已成功', action: '复测已成功组', help: '最近一次确认达成目标的用例。' },
   partial: { label: '部分成功', action: '复测部分成功组', help: '已交付报告，部分任务要求仍未达成。' },
-  other: { label: '其他用例', action: '复测其他用例', help: '包含失败、未运行或按本轮范围跳过的用例。' },
+  failed: { label: '失败用例', action: '复测失败用例组', help: '包含指定重点排查及最近一次未通过的用例。' },
+  simple: { label: '简单用例', action: '复测简单用例组', help: '包含 case 01–10 及本地静态网页基线用例。' },
+  'site-issue': { label: '网页问题', action: '复测网页问题组', help: '目标网站自身存在异常或功能缺陷的用例。' },
 };
 let baselineGroup = 'success', baselineSearch = '';
 try {
@@ -702,8 +704,16 @@ function baselineGroupTasks(group = baselineGroup) {
   if (group === 'all') return baseline.tasks;
   const confirmed = new Set(baseline.confirmed_success?.task_ids || []);
   const partial = new Set(baseline.confirmed_success?.partial_task_ids || []);
+  const failed = new Set(baseline.confirmed_success?.failed_task_ids || []);
+  const simple = new Set(baseline.confirmed_success?.simple_task_ids || []);
+  const siteIssue = new Set(baseline.confirmed_success?.site_issue_task_ids || []);
   return baseline.tasks.filter(task => {
-    const taskGroup = confirmed.has(task.id) ? 'success' : partial.has(task.id) ? 'partial' : 'other';
+    const taskGroup = confirmed.has(task.id) ? 'success'
+      : partial.has(task.id) ? 'partial'
+      : simple.has(task.id) ? 'simple'
+      : siteIssue.has(task.id) ? 'site-issue'
+      : failed.has(task.id) ? 'failed'
+      : 'failed';
     return taskGroup === group;
   });
 }
@@ -796,7 +806,7 @@ function renderBaseline() {
   const blocked = attempts.filter(a => resultName(a) === '环境阻塞' || a.status === 'environment_blocked').length;
   const stats = batch?.outcome_statistics;
   $('baseline-summary').textContent = stats
-    ? `${stats.met} / ${stats.attempts} 目标达成 · ${stats.not_met} 未达成 · ${stats.unknown} 证据不足 · ${stats.evaluation_errors} 评估调用失败 · ${stats.not_run} 未评估 · ${stats.legacy_unknown} 旧档案未判定 · 未判决 ${(100 * (stats.unjudged_rate || 0)).toFixed(1)}%`
+    ? `${stats.met_within_limit ?? stats.met} / ${stats.attempts} 限时内达成 · 终验判为达成 ${stats.met} · ${stats.not_met} 未达成 · ${stats.unknown} 证据不足 · ${stats.evaluation_errors} 评估调用失败 · ${stats.not_run} 未评估 · ${stats.legacy_unknown} 旧档案未判定 · 未判决 ${(100 * (stats.unjudged_rate || 0)).toFixed(1)}%`
     : attempts.length ? `${passed} / ${attempts.length} 通过 · ${blocked} 环境阻塞（旧方法）` : '';
   stableHTML('baseline-token-summary', batch ? tokenPanel(batch.token_usage, '批次累计 Token') : '', selectedRunId);
   const screenshotCounts = screenshotDecisionCounts(batch);

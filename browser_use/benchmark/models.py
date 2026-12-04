@@ -3,7 +3,7 @@
 import math
 import os
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
@@ -18,6 +18,7 @@ from browser_use.agent.jev.views import (
 
 PROVIDER = 'browser_use'
 _LEGACY_SETTING_UNSET = object()
+DEFAULT_RUN_TIMEOUT_SECONDS = 345
 ExecutionMode = Literal['direct', 'isolated', 'collaborative']
 DEBUG_PROFILE = 'debug'
 FINAL_REPORT_PROFILE = 'final_report'
@@ -55,12 +56,16 @@ class ModelEndpoint(BaseModel):
 
 
 class ExecutionModel(ModelEndpoint):
-	timeout: float
+	timeout: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 	max_tokens: int
+
+
+RetryDelay = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
 class EvaluationModel(ModelEndpoint):
 	reasoning: dict[str, Any]
+	retry_backoff_seconds: tuple[RetryDelay, RetryDelay, RetryDelay] = (5, 15, 30)
 
 
 class RunSettings(BaseModel):
@@ -74,10 +79,19 @@ class RunSettings(BaseModel):
 	jev: ModelEndpoint | None = None
 	min_operation_probability: float | None = Field(default=None, ge=0, le=1)
 	min_target_probability: float | None = Field(default=None, ge=0, le=1)
+	confidence_check: Literal['enforce', 'record'] = 'record'
+	record_candidate_diagnostics: bool = True
 	execution: ExecutionModel
 	evaluation: EvaluationModel
 	headless: bool
 	user_data_dir: str | None
+	time_limit_seconds: int | None = Field(default=None, gt=0)
+	llm_timeout_seconds: int | None = Field(default=None, gt=0)
+	deadline_monotonic: float | None = Field(default=None, exclude=True, repr=False)
+
+	@property
+	def effective_llm_timeout_seconds(self) -> int:
+		return self.llm_timeout_seconds or self.time_limit_seconds or DEFAULT_RUN_TIMEOUT_SECONDS
 
 	def jev_probability_options(self) -> dict[str, float]:
 		return self.model_dump(include=set(JEV_PROBABILITY_ENV), exclude_none=True)
@@ -156,7 +170,9 @@ def _report_evaluation() -> EvaluationModel:
 	key = os.getenv('REPORT_TEXT_MODEL_API_KEY', '').strip()
 	if not key:
 		raise ValueError('Final report needs REPORT_TEXT_MODEL_API_KEY')
-	return EvaluationModel(**REPORT_MODEL, api_key=key, reasoning={'thinking': {'type': 'disabled'}})
+	return EvaluationModel(
+		model=REPORT_MODEL['model'], base_url=REPORT_MODEL['base_url'], api_key=key, reasoning={'thinking': {'type': 'disabled'}}
+	)
 
 
 def model_profiles() -> list[dict[str, Any]]:
@@ -232,8 +248,9 @@ def runtime_settings(
 		if not evaluation.api_key:
 			raise ValueError('调试终验需要 TEXT_MODEL_API_KEY。')
 
-	timeout = float(os.getenv('PLANNER_TIMEOUT_SECONDS') or '60')
-	if not math.isfinite(timeout) or timeout <= 0:
+	configured_timeout = os.getenv('PLANNER_TIMEOUT_SECONDS')
+	timeout = float(configured_timeout) if configured_timeout else None
+	if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
 		raise ValueError('PLANNER_TIMEOUT_SECONDS must be positive and finite')
 	try:
 		max_tokens = int(os.getenv('PLANNER_MAX_TOKENS') or '4096')
@@ -242,11 +259,15 @@ def runtime_settings(
 	except ValueError:
 		raise ValueError('PLANNER_MAX_TOKENS must be a positive integer') from None
 
+	raw_confidence_check = os.getenv('BROWSER_USE_BENCHMARK_JEV_CONFIDENCE_CHECK', '').strip().lower() or 'record'
 	return RunSettings(
 		profile=profile,
 		execution_mode=mode,
 		screenshot_policy=policy,
 		candidate_pipeline=candidate_pipeline,
+		confidence_check=cast(Literal['enforce', 'record'], raw_confidence_check),
+		record_candidate_diagnostics=jev is not None
+		and os.getenv('BROWSER_USE_BENCHMARK_JEV_RECORD_CANDIDATES', 'true').strip().lower() not in {'0', 'false'},
 		jev=jev,
 		execution=ExecutionModel(
 			model=endpoint.model, base_url=endpoint.base_url, api_key=endpoint.api_key, timeout=timeout, max_tokens=max_tokens

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import os
 import re
 import secrets
 from contextlib import suppress
@@ -82,6 +83,13 @@ class _OwnedClient(TimeoutWrappedCDPClient):
 		self.fixture_origin = fixture_origin
 		self.context_id: str | None = None
 		self._closing_case = False
+		self.fixture_upload_dir: Path | None = None
+		self.fixture_files: frozenset[Path] = frozenset()
+
+	def allows_fixture_path(self, path: Path) -> bool:
+		if self.fixture_files:
+			return path in self.fixture_files
+		return self.fixture_upload_dir is not None and path.is_relative_to(self.fixture_upload_dir)
 
 	async def start(self) -> None:
 		logger = logging.getLogger(__name__ + '.transport')
@@ -174,6 +182,8 @@ class _OwnedClient(TimeoutWrappedCDPClient):
 		try:
 			self.require_url(target.get('url', ''))
 			await self._request('Target.attachToTarget', {'targetId': target_id, 'flatten': True})
+			with suppress(BrowserUnavailable, RuntimeError, TimeoutError):
+				await self.send_raw('Target.activateTarget', {'targetId': target_id})
 		except ChromeScopeViolation:
 			await self._request('Target.closeTarget', {'targetId': target_id})
 
@@ -242,7 +252,25 @@ class _OwnedClient(TimeoutWrappedCDPClient):
 			raise ChromeScopeViolation('该协议操作不适用于已打开的 Chrome。')
 		if method.startswith('Network.') and 'cookie' in method.lower():
 			raise ChromeScopeViolation('附着模式不读取浏览器凭据。')
-		if method in ('DOM.setFileInputFiles', 'Page.handleJavaScriptDialog'):
+		if method == 'DOM.setFileInputFiles':
+			files = params.get('files')
+			if (
+				(not self.fixture_files and self.fixture_upload_dir is None)
+				or not isinstance(files, list)
+				or not all(isinstance(f, str) for f in files)
+			):
+				raise ChromeScopeViolation('附着模式只允许上传已配置的测试目录内的文件。')
+			requested = [Path(file) for file in files]
+			if any(not path.is_absolute() or not self.allows_fixture_path(path) for path in requested):
+				raise ChromeScopeViolation('附着模式只允许上传已配置的测试目录内的文件。')
+			try:
+				paths = [path.resolve(strict=True) for path in requested]
+			except (OSError, ValueError, RuntimeError):
+				raise ChromeScopeViolation('无法解析测试上传文件。') from None
+			if any(not path.is_file() or not self.allows_fixture_path(path) for path in paths):
+				raise ChromeScopeViolation('附着模式只允许上传已配置的测试目录内的文件。')
+			params = {**params, 'files': [str(path) for path in paths]}
+		if method == 'Page.handleJavaScriptDialog':
 			raise ChromeScopeViolation('附着模式不接管本机文件选择或浏览器确认。')
 		if method == 'Page.navigate':
 			self.require_url(params.get('url', ''))
@@ -323,6 +351,13 @@ class _AttachedBrowser(BrowserSession):
 			enable_default_extensions=False,
 			permissions=[],
 		)
+		self._verify_pointer_coordinates = True
+
+	async def _cdp_set_viewport(
+		self, width: int, height: int, device_scale_factor: float = 1.0, mobile: bool = False, target_id: str | None = None
+	) -> None:
+		# Keep the attached Chrome's native device scale while emulating the benchmark's layout size.
+		await super()._cdp_set_viewport(width, height, device_scale_factor=0, mobile=mobile, target_id=target_id)
 
 	async def initialize_owned(self, client: _OwnedClient) -> None:
 		self._cdp_client_root = client
@@ -365,7 +400,29 @@ class _AttachedBrowser(BrowserSession):
 class ChromeAttachment:
 	"""Keep one approved connection and use its event loop across serial benchmark attempts."""
 
-	excluded_tools = _EXCLUDED_TOOLS
+	@property
+	def excluded_tools(self) -> list[str]:
+		return [
+			name
+			for name in _EXCLUDED_TOOLS
+			if name != 'upload_file'
+			or self._client is None
+			or (self._client.fixture_upload_dir is None and not self._client.fixture_files)
+		]
+
+	def upload_fixtures(self) -> list[str]:
+		if self._client and self._client.fixture_files:
+			return sorted(str(path) for path in self._client.fixture_files)
+		root = self._client.fixture_upload_dir if self._client else None
+		if root is None:
+			return []
+		files = []
+		for path in root.rglob('*'):
+			with suppress(OSError, RuntimeError):
+				resolved = path.resolve(strict=True)
+				if resolved.is_file() and resolved.is_relative_to(root):
+					files.append(str(resolved))
+		return sorted(set(files))
 
 	def __init__(self, active_port: Path):
 		self._active_port = active_port
@@ -424,13 +481,22 @@ class ChromeAttachment:
 				raise
 			raise BrowserUnavailable('Chrome 未获批准或测试页验证失败。') from None
 
-	async def begin_case(self) -> BrowserSession:
+	async def begin_case(self, *, allow_fixture_upload: bool = False, fixture_files: list[str] | None = None) -> BrowserSession:
 		self.check_connection()
 		assert self._client is not None and self._browser is not None
 		if self._client.pages:
 			raise BrowserUnavailable('上一测试的 Chrome 标签尚未清理。请重新连接后再运行。')
 		try:
+			if fixture_files and allow_fixture_upload:
+				self._client.fixture_files = frozenset(Path(file).resolve(strict=True) for file in fixture_files)
+			elif allow_fixture_upload and (configured := os.getenv('BROWSER_USE_POC_ALLOW_UPLOAD_DIR', '').strip()):
+				with suppress(OSError, ValueError, RuntimeError):
+					root = Path(configured).resolve(strict=True)
+					if root.is_dir() and root != root.parent:
+						self._client.fixture_upload_dir = root
 			target_id = await self._client.new_page()
+			with suppress(BrowserUnavailable, RuntimeError, TimeoutError):
+				await self._client.send_raw('Target.activateTarget', {'targetId': target_id})
 			await self._browser.get_or_create_cdp_session(target_id, focus=True)
 			await self._browser.event_bus.dispatch(TabCreatedEvent(target_id=target_id, url='about:blank'))
 			await self._browser.event_bus.dispatch(AgentFocusChangedEvent(target_id=target_id, url='about:blank'))
@@ -446,6 +512,8 @@ class ChromeAttachment:
 			self._browser._cached_browser_state_summary = None
 		try:
 			if self._client is not None:
+				self._client.fixture_upload_dir = None
+				self._client.fixture_files = frozenset()
 				await self._client.close_case()
 		finally:
 			if self._browser is not None and self._browser.session_manager is not None:

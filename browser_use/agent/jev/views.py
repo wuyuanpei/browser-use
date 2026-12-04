@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SkipValidation, field_validator, model_validator
 
+from browser_use.dom.views import EnhancedDOMTreeNode
 from browser_use.llm.base import BaseChatModel
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,12 @@ SEGMENT_ACTIONS_LIMIT = 30
 TASK_ACTIONS_LIMIT = 10
 REPEAT_WINDOW = 8
 REPEAT_LIMIT = 3
+LOOP_CYCLE_REPEATS = 3
+LOOP_MAX_PERIOD = 3
+LOOP_REPEAT_CLICK = 4
+LOOP_REPEAT_TYPE = 3
+NEW_TEXT_MAX_LINES = 8
+NEW_TEXT_MAX_CHARS = 600
 NO_EFFECT_LIMIT = 2
 NO_ACTION_HANDBACK_LIMIT = 2
 SCROLL_PAGES = 0.8
@@ -49,16 +56,17 @@ class JevModel(BaseModel):
 
 
 CheckMode = Literal['enforce', 'record', 'off']
-CheckName = Literal['risky_action', 'submit', 'completion', 'confidence', 'scope']
+CheckName = Literal['risky_action', 'submit', 'completion', 'confidence', 'scope', 'snapshot_alignment']
 
 
 class JevChecks(JevModel):
-	default: CheckMode = 'enforce'
+	default: CheckMode = 'record'
 	risky_action: CheckMode | None = None
 	submit: CheckMode | None = None
 	completion: CheckMode | None = None
 	confidence: CheckMode | None = None
 	scope: CheckMode | None = None
+	snapshot_alignment: CheckMode | None = None
 
 	def mode(self, name: CheckName) -> CheckMode:
 		value = getattr(self, name)
@@ -95,6 +103,7 @@ class JevSettings(JevModel):
 	jev_model: str = 'jev-latest'
 	jev_api_key: str | None = Field(default=None, repr=False, exclude=True)
 	jev_timeout: float = Field(default=10, gt=0, le=120)
+	record_candidate_diagnostics: bool = True
 	screenshot_policy: Literal['off', 'always', 'smart'] = 'off'
 	candidate_pipeline: CandidatePipeline | None = None
 	pruning_budget_ms: float = Field(default=300, ge=0, allow_inf_nan=False)
@@ -112,6 +121,9 @@ class JevSettings(JevModel):
 	answer_llm: BaseChatModel | None = None
 	answer_prompt: str | None = None
 	answer_timeout: float = Field(default=120, gt=0)
+	time_budget_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+	wrap_up_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
+	answer_reserve_seconds: float = Field(default=25, ge=0, allow_inf_nan=False)
 	# thresholds and limits
 	min_read_operation_probability: float = Field(default=0.6, ge=0, le=1)
 	min_operation_probability: float = Field(default=0.8, ge=0, le=1)
@@ -122,6 +134,7 @@ class JevSettings(JevModel):
 	trace_path: str | Path | None = None
 	capture_dir: str | Path | None = None
 	# programmatic checks
+	verify_typed_text: bool = True
 	checks: Annotated[JevChecks, BeforeValidator(_parse_checks)] = Field(default_factory=JevChecks)
 	risky_action_labels: list[str] | None = None
 
@@ -156,20 +169,25 @@ class JevSettings(JevModel):
 		return self
 
 
+TextMode = Literal['replace', 'append', 'auto']
+
+
 class DelegateSubgoalParams(JevModel):
 	objective: str = Field(
 		description='What System1 should achieve in this stage only. State the result, not clicks, element indices, selectors or coordinates.'
 	)
 	completion: str = Field(description='A condition directly visible on the page when this stage is done.')
 	reason: str = Field(
-		description='Why this subgoal now. After a handback, first state your verification of the previous stage: what was achieved, the evidence, and what is missing. Use the language of the task.'
+		description='Why this subgoal now. After a handback, first state your verification of the previous stage: what was achieved, the evidence, and what is missing. Use the language of the task.',
 	)
 	inputs: str | None = Field(
-		default=None, description='Values System1 must enter, e.g. "From=Zurich; To=London". Omit if nothing needs typing.'
+		default=None,
+		description='Values System1 must enter, e.g. "From=Zurich; To=London". Omit if nothing needs typing. '
+		'For multiple fields, write visible field labels as "Label=value" pairs.',
 	)
-	text_mode: Literal['replace', 'append'] = Field(
-		default='replace',
-		description='How to type into an existing field. Use append for text that must preserve and follow its current contents. Use a separate stage when another field needs replacement.',
+	text_mode: TextMode = Field(
+		default='auto',
+		description='How to type. Auto appends in rich-text editors and replaces ordinary field values. Use append to preserve content explicitly, or replace to overwrite it.',
 	)
 	may_submit: bool = Field(
 		default=False,
@@ -191,6 +209,18 @@ class DelegateSubgoalParams(JevModel):
 		default=None,
 		description='Required when you re-delegate the same objective and completion after rejecting STEP_DONE: what is still missing and why the stage is not done.',
 	)
+
+	@model_validator(mode='before')
+	@classmethod
+	def _recover_missing_reason(cls, data: Any) -> Any:
+		# The Planner contract still asks for a reason. A missing reason need not invalidate the objective.
+		if isinstance(data, dict) and (
+			data.get('reason') is None or isinstance(data['reason'], str) and not data['reason'].strip()
+		):
+			fallback = data.get('screenshot_reason') or data.get('objective')
+			if isinstance(fallback, str):
+				return {**data, 'reason': fallback[:200]}
+		return data
 
 
 class DelegateSubgoalParamsSmart(DelegateSubgoalParams):
@@ -217,6 +247,10 @@ class DelegateSubgoalParamsSmart(DelegateSubgoalParams):
 class FinishParams(JevModel):
 	success: bool = Field(description='True only if every requirement of the task is supported by evidence.')
 	reason: str = Field(description='Concrete observations supporting this decision. Use the language of the task.')
+	unverified_requirements: list[str] | None = Field(
+		default=None,
+		description='For a collected task, list unmet or unverified user requirements. Use [] when every requirement is supported.',
+	)
 
 
 class ScrollRegionParams(JevModel):
@@ -258,7 +292,9 @@ class ScrollEffect(JevModel):
 
 	@property
 	def page_changed(self) -> bool | None:
-		if self.url_changed or any((self.root_delta_y, self.center_delta_y, self.target_delta_y)):
+		if self.url_changed or any(
+			delta is not None and abs(delta) >= 5 for delta in (self.root_delta_y, self.center_delta_y, self.target_delta_y)
+		):
 			return True
 		return False if self.measurable else None
 
@@ -274,6 +310,8 @@ HandbackReason = Literal[
 	'low_confidence',
 	'no_effect',
 	'repeated_action',
+	'loop_revisit',
+	'loop_repeat',
 	'wait_limit',
 	'action_error',
 	'step_error',
@@ -289,6 +327,7 @@ HandbackReason = Literal[
 	'risk_denied',
 	'unsupported_page',
 	'step_limit',
+	'time_budget',
 	'verification_stalled',
 	'observation_changed',
 ]
@@ -311,10 +350,15 @@ class ActionRecord(JevModel):
 	bu_action: dict[str, dict[str, Any]]  # e.g. {'click': {'index': 1530}}
 	fingerprint_before: str
 	url_before: str
+	state_before: str | None = None
+	state_after: str | None = None
+	target_signature: str | None = None
 	status: ActionStatus = 'predicted'
 	error: str | None = None
 	verified: bool | None = None  # SELECT only: the chosen option was selected in the next observation (5.8)
 	page_changed: bool | None = None
+	field_value_changed: bool | None = Field(default=None, exclude=True)
+	stalled_click: bool = Field(default=False, exclude=True)
 	scroll_effect: ScrollEffect | None = None
 	url_after: str | None = None
 	applied: bool = False  # counts as an actual change (D15), set when status becomes executed_ok
@@ -334,6 +378,8 @@ class Handback(JevModel):
 	target_probability: float | None = None
 	fingerprint: str | None = None  # observation at handback time, if one was made
 	evidence_key: str | None = None
+	new_text: list[str] = Field(default_factory=list)
+	reverted_inputs: list[str] = Field(default_factory=list)
 
 
 class SubgoalRun(JevModel):
@@ -345,6 +391,8 @@ class SubgoalRun(JevModel):
 	start_url: str  # page URL after start_url / start_tab was applied
 	start_site: str | None  # registrable_domain(start_url), None for non-http pages
 	actions: list[ActionRecord] = Field(default_factory=list)
+	start_lines: list[str] | None = Field(default=None, exclude=True)
+	new_text: list[str] = Field(default_factory=list)
 	applied: bool = False  # any applied action in this run
 	no_effect_streak: int = 0
 	new_evidence: bool = False
@@ -376,9 +424,11 @@ class Candidate(JevModel):
 	value: str | None = None
 	states: dict[str, bool] = Field(default_factory=dict)
 	placeholder: str | None = None
+	aria_label: str | None = Field(default=None, exclude=True)
 	href: str | None = None
 	context: dict[str, str] = Field(default_factory=dict)
 	editable: bool = False
+	rich_text: bool = False
 	is_submit: bool = False
 	risky_effect: str | None = None  # appendix D, filled from T14 on
 	tab_id: str | None = None  # 4-character BU tab id, for kind='tab'
@@ -387,6 +437,7 @@ class Candidate(JevModel):
 	form_key: str | None = None  # backend node id of the nearest form ancestor, as str (D31)
 	dialog_key: str | None = None  # backend node id of the nearest dialog ancestor, as str (D31)
 	rect: dict[str, int] | None = None  # clipped CSS viewport coordinates
+	click_path: tuple[int, ...] = Field(default=(), exclude=True)
 
 	def element(self) -> str:
 		if self.key == 'page' and self.kind == 'scroll':
@@ -416,6 +467,22 @@ class Candidate(JevModel):
 		return data
 
 
+OmissionReason = Literal['not_visible', 'no_rect', 'outside_viewport', 'disabled', 'wrapper_dropped', 'pruned', 'candidate_limit']
+
+
+class CandidateOmission(JevModel):
+	operation: Operation
+	key: str
+	label: str
+	reason: OmissionReason
+
+
+class DiagnosticOmission(CandidateOmission):
+	rect: dict[str, float] | None = None
+	direction: Literal['above', 'below', 'left', 'right'] | None = None
+	node: SkipValidation[EnhancedDOMTreeNode | None] = Field(default=None, exclude=True)
+
+
 class Observation(JevModel):
 	step: int  # agent.state.n_steps when observed
 	url: str
@@ -423,11 +490,14 @@ class Observation(JevModel):
 	scroll: dict[str, int]  # y, viewport_height, page_height, pixels_above, pixels_below
 	scroll_regions: list[ScrollRegion] = Field(default_factory=list)
 	scroll_observation: ScrollObservation | None = Field(default=None, exclude=True)
+	audit: list[CandidateOmission] = Field(default_factory=list, exclude=True)
+	diagnostic_omissions: list[DiagnosticOmission] | None = Field(default=None, exclude=True)
 	viewport_width: int = 0
 	viewport_height: int = 0
 	visible_text: str  # full visible text, appendix F, at most 50,000 characters
 	links: list[dict[str, str]]  # visible http(s) links: {'text', 'url'}
 	candidates: dict[str, list[Candidate]]  # keyed by CLICK, TYPE_TEXT, SELECT, SCROLL_UP, SCROLL_DOWN
+	offscreen_clicks: list[Candidate] = Field(default_factory=list, exclude=True)
 	tabs: list[dict[str, str]]  # other open tabs: {'key', 'tab_id', 'title', 'url'}
 	can_go_back: bool
 	is_pdf: bool

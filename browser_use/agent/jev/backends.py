@@ -9,7 +9,7 @@ from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from browser_use.agent.jev.decision import TARGET_OPERATIONS, request_body
 from browser_use.agent.jev.questions import LLM_SYSTEM1_INSTRUCTION
@@ -58,9 +58,16 @@ def _validate_questions(questions: dict[str, dict[str, Any]]) -> None:
 	if not 1 <= len(questions) <= 32:
 		raise ValueError('System1 requires 1 to 32 questions')
 	for question in questions.values():
+		if question.get('type') == 'noul' and isinstance(question.get('instructions'), str):
+			continue
 		criteria = question.get('criteria')
 		if question.get('type') != 'choice' or not isinstance(criteria, dict) or not 1 <= len(criteria) <= MAX_CHOICE_OPTIONS:
 			raise ValueError('Each choice question requires 1 to 255 options')
+
+
+class JevBackendReply(System1Reply):
+	# Excluded from the normalized reply schema emitted by other callers.
+	raw_response: dict[str, Any] = Field(exclude=True)
 
 
 class JevBackend:
@@ -136,12 +143,14 @@ class JevBackend:
 					payload = response.json()
 					if not isinstance(payload, dict) or not isinstance(payload.get('answers'), dict):
 						raise ValueError('Missing answers')
-					if not questions.keys() <= payload['answers'].keys():
+					required = {name for name, question in questions.items() if question['type'] == 'choice'}
+					if not required <= payload['answers'].keys():
 						raise ValueError('Incomplete answers')
 					usage = payload.get('usage') or {}
 					if not isinstance(usage, dict):
 						raise ValueError('Invalid usage')
-					return System1Reply(
+					return JevBackendReply(
+						raw_response=payload,
 						answers=payload['answers'],
 						model=payload.get('model'),
 						input_tokens=usage.get('input_tokens'),

@@ -9,20 +9,26 @@ import os
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from uuid import uuid4
 
+from openai import APIStatusError, APITimeoutError
+
+from browser_use.llm.exceptions import ModelProviderError
+
 from .decision_guard import decision_validity, read_document, same_document, stale_disposition, target_guard
 from .models import PROVIDER, RunSettings, redact_secrets
 from .observation import READ_STATE, document_key, fingerprint, indexed_elements
 from .tasks import EnvironmentBlocked
-from .token_usage import token_usage
+from .token_usage import TOKEN_FIELDS, token_usage
 
 if TYPE_CHECKING:
 	from browser_use.agent.service import Agent
@@ -33,8 +39,14 @@ if TYPE_CHECKING:
 	from .tasks import CaseProbe
 
 MAX_STEPS = 100
-DOCUMENT_READY_TIMEOUT = 1.0
+STEP_TIMEOUT_WITHOUT_DEADLINE = 600.0
+DOCUMENT_READY_TIMEOUT = 5.0
 DOCUMENT_READY_POLL = 0.05
+OBSERVATION_RETRIES = 3
+OBSERVATION_RETRY_DELAY = 1.0
+OBSERVATION_FAILURE_LIMIT = 5
+OBSERVATION_RECOVERY_TIMEOUT = 35.0
+PREVIEW_TIMEOUT = 2.5
 VIEWPORT = {'width': 1366, 'height': 780}
 BrowserMode = Literal['isolated', 'attached_chrome']
 _Result = TypeVar('_Result')
@@ -61,6 +73,10 @@ class RunCancelled(RuntimeError):
 	"""Cooperative cancellation at a boundary before browser input."""
 
 	is_cancellation = True
+
+
+class _BridgeTimeout(TimeoutError):
+	"""The execution bridge reached its own time limit."""
 
 
 class BrowserUnavailable(EnvironmentBlocked):
@@ -141,14 +157,19 @@ class _BrowserLoop:
 			if cancel is None:
 				return await asyncio.wait_for(operation, timeout=timeout)
 			task = asyncio.create_task(operation)
+			timer = asyncio.timeout(timeout)
 			try:
-				async with asyncio.timeout(timeout):
+				async with timer:
 					while not task.done():
 						reason = cancel()
 						if reason:
 							raise RunCancelled(str(reason))
 						await asyncio.wait({task}, timeout=0.12)
 					return task.result()
+			except TimeoutError:
+				if timer.expired():
+					raise _BridgeTimeout() from None
+				raise
 			finally:
 				if not task.done():
 					task.cancel()
@@ -167,7 +188,79 @@ class _BoundBrowser:
 	def __init__(self, bridge):
 		self.bridge = bridge
 		self.native: BrowserSession | None = None
+		self._known_tab_ids: set[str] = set()
+		self.tab_events: deque[dict[str, Any]] = deque(maxlen=128)
+		self.tab_handlers: list[tuple[str, Callable[..., Any]]] = []
 		self.bound: CDPSession | None = None
+
+	def register_tab_observers(self, browser: BrowserSession) -> None:
+		from browser_use.browser.events import AgentFocusChangedEvent, TabCreatedEvent
+
+		async def created(event: TabCreatedEvent) -> None:
+			if event.target_id in self._known_tab_ids:
+				return
+			self._known_tab_ids.add(event.target_id)
+			self.tab_events.append(
+				{
+					'kind': 'created',
+					'target_id': event.target_id,
+					'url': event.url,
+					'browser_event_at': event.event_created_at.isoformat(),
+				}
+			)
+
+		async def focused(event: AgentFocusChangedEvent) -> None:
+			self.tab_events.append(
+				{
+					'kind': 'focused',
+					'target_id': event.target_id,
+					'url': event.url,
+					'browser_event_at': event.event_created_at.isoformat(),
+				}
+			)
+
+		browser.event_bus.on(TabCreatedEvent, created)
+		browser.event_bus.on(AgentFocusChangedEvent, focused)
+		self.tab_handlers = [('TabCreatedEvent', created), ('AgentFocusChangedEvent', focused)]
+
+	def unregister_tab_observers(self, browser: BrowserSession) -> None:
+		for name, handler in self.tab_handlers:
+			if handler in (handlers := browser.event_bus.handlers.get(name, [])):
+				handlers.remove(handler)
+		self.tab_handlers.clear()
+
+	def _record_discovered_tabs(self) -> None:
+		browser = self.native
+		if browser is None or not browser.session_manager:
+			return
+		for tab in browser.session_manager.get_all_page_targets():
+			if tab.target_id not in self._known_tab_ids:
+				self._known_tab_ids.add(tab.target_id)
+				self.tab_events.append(
+					{
+						'kind': 'created',
+						'target_id': tab.target_id,
+						'url': tab.url,
+						'browser_event_at': datetime.now(timezone.utc).isoformat(),
+						'timestamp_source': 'first_observed',
+					}
+				)
+
+	async def _read_browser_state(self, target: str, page: dict[str, Any]) -> None:
+		browser = self.native
+		if browser is None or not isinstance(page.get('browser_state'), dict):
+			return
+		data = page['browser_state']
+		data['target_id'] = target
+		if browser.session_manager:
+			data['tab_count'] = len(browser.session_manager.get_all_page_targets())
+		try:
+			async with asyncio.timeout(0.25):
+				data['window_bounds'] = (
+					await browser.cdp_client.send.Browser.getWindowForTarget(params={'targetId': target})
+				).get('bounds')
+		except Exception:
+			data['window_bounds'] = None
 
 	async def bind(self) -> str:
 		browser = self.native
@@ -221,7 +314,13 @@ class _BoundBrowser:
 			except RuntimeError as error:
 				message = str(error).casefold()
 				if not isinstance(error, EnvironmentBlocked) and any(
-					text in message for text in ('execution context was destroyed', 'cannot find context with specified id')
+					text in message
+					for text in (
+						'execution context was destroyed',
+						'cannot find context with specified id',
+						'inspected target navigated or closed',
+						'navigation is commitment pending',
+					)
 				):
 					return None
 				raise
@@ -240,13 +339,18 @@ class _BoundBrowser:
 		except TimeoutError as error:
 			raise PageObservationUnavailable('Browser document is unavailable', target) from error
 
-	def observe(self, *, cancel: Callable[[], str | None] | None = None) -> dict[str, Any]:
+	def observe(
+		self, *, cancel: Callable[[], str | None] | None = None, timeout: float = OBSERVATION_RECOVERY_TIMEOUT
+	) -> dict[str, Any]:
 		async def read():
 			target = await self.bind()
-			return target, await self._read_page(target)
+			self._record_discovered_tabs()
+			page = await self._read_page(target)
+			await self._read_browser_state(target, page)
+			return target, page
 
 		try:
-			target, page = self.bridge.run(read(), cancel=cancel, timeout=20)
+			target, page = self.bridge.run(read(), cancel=cancel, timeout=timeout)
 		except TimeoutError as error:
 			raise PageObservationUnavailable(
 				'Browser observation timed out', self.bound.target_id if self.bound else None
@@ -255,7 +359,7 @@ class _BoundBrowser:
 		page['dom_fingerprint'] = page['fingerprint'] = fingerprint(page)
 		return page
 
-	def screenshot(self, timeout: int = 20) -> str:
+	def screenshot(self, timeout: float = 20) -> str:
 		return self.call(
 			'Page.captureScreenshot', format='jpeg', quality=72, captureBeyondViewport=False, _response_timeout=timeout
 		)['data']
@@ -281,17 +385,26 @@ class BrowserUseRun:
 	):
 		# Only tasks that declare a packaged fixture may upload, and only that exact file.
 		self._upload_files = list(upload_files or [])
+		self._started = time.monotonic()
+		self._deadline = settings.deadline_monotonic
+		if self._deadline is None and settings.time_limit_seconds is not None:
+			self._deadline = self._started + settings.time_limit_seconds
 		self._secrets = (settings.execution.api_key, settings.evaluation.api_key, settings.jev.api_key if settings.jev else None)
 		self._on_event, self._should_cancel, self._probe = on_event, should_cancel, probe
 		self._record_dir = record_dir
 		self._chrome = chrome
 		self._stale_streak: list[str] = []
 		self._pending_observation: tuple[str, str | None] | None = None
+		self._observe_failures = 0
+		self._observe_failed_since: float | None = None
 		self._jev_dir = None
 		if settings.jev is not None:
 			self._jev_dir = jev_artifact_dir or Path.cwd() / 'artifacts' / 'jev-runs' / uuid4().hex
 			self._jev_dir.mkdir(parents=True, exist_ok=True)
 		self._model_role: ContextVar[str | None] = ContextVar('benchmark_jev_model_role', default=None)
+		self._model_call_lock = threading.RLock()
+		self._planner_parse_feedback: tuple[int, dict[str, Any]] | None = None
+		self._model_token_usage = dict.fromkeys((*TOKEN_FIELDS, 'missing_usage_calls'), 0)
 		config = settings.system1_config()
 		self._state: dict[str, Any] = dict(
 			goal=goal,
@@ -330,7 +443,6 @@ class BrowserUseRun:
 			self._state.update(jev_trace_path=str(self._jev_dir / 'jev_trace.jsonl'), planner=settings.execution.public())
 		if scenario is not None:
 			self._state['scenario'] = scenario
-		self._started = time.monotonic()
 		self._closed = False
 		self._browser_start_dispatched = False
 		self._check_cancelled()
@@ -353,9 +465,28 @@ class BrowserUseRun:
 				self.close()
 			raise
 
+	def _remaining_budget(self) -> float | None:
+		return None if self._deadline is None else self._deadline - time.monotonic()
+
+	def _cancel_reason(self) -> str | None:
+		if self._should_cancel is not None and (reason := self._should_cancel()):
+			return reason
+		remaining = self._remaining_budget()
+		return 'timeout' if remaining is not None and remaining <= 0 else None
+
+	def _run_budgeted(self, operation: Coroutine[Any, Any, _Result]) -> _Result:
+		remaining = self._remaining_budget()
+		timeout = STEP_TIMEOUT_WITHOUT_DEADLINE if remaining is None else max(0, remaining)
+		try:
+			return self._bridge.run(operation, cancel=self._cancel_reason, timeout=timeout)
+		except TimeoutError as error:
+			reason = self._cancel_reason()
+			if reason is not None or (remaining is not None and isinstance(error, _BridgeTimeout)):
+				raise RunCancelled(reason or 'timeout') from None
+			raise
+
 	def _check_cancelled(self):
-		reason = self._should_cancel() if self._should_cancel else None
-		if reason:
+		if (reason := self._cancel_reason()) is not None:
 			raise RunCancelled(reason)
 		if self._chrome is not None:
 			self._chrome.check_connection()
@@ -368,6 +499,7 @@ class BrowserUseRun:
 			self._on_event(RunEvent(name, payload, self.snapshot(), preview))
 
 	def snapshot(self) -> dict[str, Any]:
+		self._sync_planner_parse_feedback()
 		executor = getattr(self._native, '_jev', None)
 		final_observation = executor.final_browser_observation if executor is not None else None
 		roles = executor.usage_by_role() if executor is not None else {}
@@ -375,9 +507,13 @@ class BrowserUseRun:
 		disabled = system1_usage.get('vision_disabled')
 		runs = executor.runs if executor is not None else []
 		reviews = [run for run in runs if run.review_delegation]
-		return redact_secrets(
+		with self._model_call_lock:
+			public_state = self._state.copy()
+			calls = public_state.pop('model_calls').copy()
+			usage = self._model_token_usage.copy()
+		snapshot = redact_secrets(
 			{
-				**self._state,
+				**public_state,
 				**(
 					{
 						'jev_usage_by_role': roles,
@@ -394,26 +530,56 @@ class BrowserUseRun:
 				'screenshot_decisions_missing': (
 					sum(run.screenshot_declared is None for run in reviews) if self._state['screenshot_policy'] == 'smart' else 0
 				),
-				'token_usage': token_usage(self._state['model_calls']),
+				'token_usage': {**usage, 'complete': usage['missing_usage_calls'] == 0},
 				'elements': indexed_elements(self._state['page'].get('actions', [])),
 			},
 			*self._secrets,
 		)
+		snapshot['model_calls'] = calls
+		return snapshot
+
+	def _public_call(self, record: dict[str, Any]) -> dict[str, Any]:
+		cleaned = redact_secrets(record, *self._secrets)
+		return deepcopy(record) if cleaned is record else cleaned
+
+	def _account_model_call(self, record: dict[str, Any], sign: int) -> None:
+		usage = token_usage([record])
+		for key in self._model_token_usage:
+			self._model_token_usage[key] += sign * usage[key]
+
+	def _update_model_call(self, call_id: int, **metadata: Any) -> None:
+		# A previously published snapshot can still reference the old record.
+		with self._model_call_lock:
+			calls = self._state['model_calls']
+			calls[call_id - 1] = {**calls[call_id - 1], **self._public_call(metadata)}
+
+	def _sync_planner_parse_feedback(self) -> None:
+		# Planner marks this error after the provider call has already ended.
+		with self._model_call_lock:
+			if self._planner_parse_feedback is not None:
+				call_id, failure = self._planner_parse_feedback
+				if failure['planner_feedback_retry']:
+					self._update_model_call(call_id, parse_failures=[failure])
+					self._planner_parse_feedback = None
 
 	@contextmanager
 	def model_call(self, kind: str, **metadata: Any) -> Iterator[dict[str, Any]]:
 		"""Record one real execution or verification request with the same sequencing."""
-		calls = self._state['model_calls']
-		record = dict(
-			id=len(calls) + 1,
-			kind=kind,
-			status='pending',
-			observation_index=self._state['observation_index'],
-			event_seq=self._state['event_seq'] + 1,
-			**metadata,
-		)
-		calls.append(record)
-		self._emit('model_start', call=record)
+		with self._model_call_lock:
+			calls = self._state['model_calls']
+			call_id = len(calls) + 1
+			record: dict[str, Any] = dict(
+				id=call_id,
+				kind=kind,
+				status='pending',
+				observation_index=self._state['observation_index'],
+				event_seq=self._state['event_seq'] + 1,
+				**metadata,
+			)
+			pending = self._public_call(record)
+			calls.append(pending)
+			self._account_model_call(pending, 1)
+		self._emit('model_start', call=pending)
 		started = time.perf_counter()
 		try:
 			yield record
@@ -423,7 +589,12 @@ class BrowserUseRun:
 			raise
 		finally:
 			record['latency_ms'] = round((time.perf_counter() - started) * 1000)
-			self._emit('model_end', call=record)
+			completed = self._public_call(record)
+			with self._model_call_lock:
+				calls[call_id - 1] = completed
+				self._account_model_call(pending, -1)
+				self._account_model_call(completed, 1)
+			self._emit('model_end', call=completed)
 
 	async def _start(self, url: str, settings: RunSettings):
 		self._check_cancelled()
@@ -431,11 +602,12 @@ class BrowserUseRun:
 		from browser_use.llm.exceptions import ModelOutputFormatError
 
 		self._check_cancelled()
+		upload_fixtures = self._upload_files
 		if self._chrome is not None:
-			browser = await self._chrome.begin_case()
+			browser = await self._chrome.begin_case(allow_fixture_upload=True, fixture_files=self._upload_files)
+			upload_fixtures = self._chrome.upload_fixtures()
 			mode = settings.execution_mode if settings.jev is not None and self._jev_dir is not None else 'direct'
-			excluded = [name for name in self._chrome.excluded_tools if not (self._upload_files and name == 'upload_file')]
-			tools = _attached_tools(excluded, mode)
+			tools = _attached_tools(self._chrome.excluded_tools, mode)
 		else:
 			executable = os.getenv('BROWSER_USE_EXECUTABLE_PATH')
 			profile = settings.user_data_dir or str(Path(self._temp.name) / 'profile')
@@ -451,18 +623,21 @@ class BrowserUseRun:
 			browser = BrowserSession(**options)
 			tools = None
 		self._browser.native = browser
+		browser._record_action_diagnostics = True
+		self._browser.register_tab_observers(browser)
 		execution = settings.execution
 		llm = ChatDeepSeek(
 			model=execution.model,
 			api_key=execution.api_key,
 			base_url=execution.base_url,
-			timeout=execution.timeout,
+			timeout=execution.timeout or settings.effective_llm_timeout_seconds,
 			max_tokens=execution.max_tokens,
 			thinking=False,
 		)
 		original = llm.ainvoke
 
 		async def traced(messages, output_format=None, **kwargs):
+			self._sync_planner_parse_feedback()
 			request = dict(model=execution.model, messages=[message.model_dump(mode='json') for message in messages])
 			role = self._model_role.get()
 			kind = role or PROVIDER
@@ -470,9 +645,17 @@ class BrowserUseRun:
 				try:
 					reply = await original(messages, output_format=output_format, **kwargs)
 				except ModelOutputFormatError as error:
-					record['parse_failures'] = [error.trace_record(role=role or 'planner', model=execution.model)]
+					failure = error.trace_record(role=role or 'planner', model=execution.model)
+					record['parse_failures'] = [failure]
+					if role == 'planner':
+						with self._model_call_lock:
+							self._planner_parse_feedback = (record['id'], failure)
 					if error.usage is not None:
 						record['response'] = {'usage': error.usage.model_dump(mode='json', exclude_none=True)}
+					raise
+				except ModelProviderError as error:
+					if isinstance(error.__cause__, APIStatusError):
+						record['http_status'] = error.__cause__.status_code
 					raise
 				record['response'] = reply.model_dump(mode='json', exclude_none=True)
 				return reply
@@ -487,9 +670,15 @@ class BrowserUseRun:
 			from browser_use.agent.jev import JevSettings
 
 			assert settings.execution_mode in ('isolated', 'collaborative')
+			# The baseline deadline started before this constructor and includes browser setup.
+			budget = None if self._deadline is None else self._deadline - time.monotonic()
+			if budget is not None and budget <= 0:
+				raise RunCancelled('timeout')
 			jev_config['jev'] = JevSettings.model_validate(
 				{
 					'mode': settings.execution_mode,
+					'record_candidate_diagnostics': settings.record_candidate_diagnostics,
+					'checks': {'confidence': settings.confidence_check},
 					'screenshot_policy': settings.screenshot_policy,
 					'candidate_pipeline': settings.candidate_pipeline,
 					'min_read_operation_probability': settings.min_read_operation_probability,
@@ -498,6 +687,7 @@ class BrowserUseRun:
 					'jev_api_key': settings.jev.api_key,
 					'trace_path': self._jev_dir / 'jev_trace.jsonl',
 					'capture_dir': self._jev_dir / 'jev_captures',
+					'time_budget_seconds': budget,
 					**settings.jev_probability_options(),
 				}
 			)
@@ -511,10 +701,11 @@ class BrowserUseRun:
 			enable_signal_handler=False,
 			register_external_agent_status_raise_error_callback=check_stop,
 			use_vision=False,
+			available_file_paths=upload_fixtures,
 			max_actions_per_step=1,
+			llm_timeout=settings.effective_llm_timeout_seconds,
 			enable_planning=False,
 			file_system_path=str(Path(self._temp.name) / 'agent-files'),
-			available_file_paths=list(self._upload_files),
 			**jev_config,
 		)
 		if executor := getattr(self._native, '_jev', None):
@@ -530,7 +721,7 @@ class BrowserUseRun:
 
 	def _trace_jev_calls(self, executor):
 		"""Capture actual requests on this run's native clients; the executor owns costs and roles."""
-		from browser_use.agent.jev.backends import System1Error, image_rejection_status
+		from browser_use.agent.jev.backends import JevBackendReply, System1Error, image_rejection_status
 		from browser_use.agent.jev.decision import request_body
 
 		invoke = executor.usage.invoke
@@ -576,6 +767,8 @@ class BrowserUseRun:
 						record['vision_rejected'] = True
 					raise
 				record['attempts'] = reply.attempts
+				if isinstance(reply, JevBackendReply):
+					record['raw_response'] = reply.raw_response
 				record['response'] = {
 					'model': reply.model,
 					'answers': json.loads(reply.model_dump_json(include={'answers'}))['answers'],
@@ -594,24 +787,65 @@ class BrowserUseRun:
 					return (self._jev_dir / name).read_bytes()
 		raise ValueError('Unknown Jev screenshot')
 
-	def observe(self, phase: str = 'step', reason: str | None = None):
+	def _observation_recovery_exhausted(self) -> bool:
+		return self._observe_failures >= OBSERVATION_FAILURE_LIMIT or (
+			self._observe_failed_since is not None
+			and time.monotonic() - self._observe_failed_since >= OBSERVATION_RECOVERY_TIMEOUT
+		)
+
+	def _sample_with_retries(self, phase: str, cancel: Callable[[], str | None] | None):
+		if phase == 'final':
+			self._observe_failed_since = None
+			self._observe_failures = 0
+		started = self._observe_failed_since if self._observe_failed_since is not None else time.monotonic()
+		deadline = started + OBSERVATION_RECOVERY_TIMEOUT
+		for retry in range(OBSERVATION_RETRIES + 1):
+			try:
+				# Each attempt binds to the currently focused tab before reading its document.
+				page = self._browser.observe(cancel=cancel, timeout=max(0, deadline - time.monotonic()))
+				sample = self._probe.inspect(self._browser.evaluate, page) if self._on_event and self._probe else {}
+			except PageObservationUnavailable as error:
+				self._observe_failures += 1
+				self._observe_failed_since = started
+				if self._observation_recovery_exhausted() or retry == OBSERVATION_RETRIES:
+					raise
+				delay = min(OBSERVATION_RETRY_DELAY, max(0, deadline - time.monotonic()))
+				self._emit(
+					'observation_retry',
+					phase=phase,
+					attempt=self._observe_failures,
+					target_id=error.target_id,
+					reason=str(error),
+				)
+				self._bridge.run(asyncio.sleep(delay), cancel=cancel, timeout=OBSERVATION_RETRY_DELAY + 1)
+			else:
+				self._observe_failures = 0
+				self._observe_failed_since = None
+				return page, sample
+		raise AssertionError('Observation retry loop must return a sample or raise its last error')
+
+	def observe(self, phase: str = 'step', reason: str | None = None, *, include_preview: bool = True):
 		cancel = self._should_cancel if phase != 'final' and self._state['status'] == 'ready' else None
-		page = self._browser.observe(cancel=cancel)
+		page, sample = self._sample_with_retries(phase, cancel)
 		self._state.pop('observation_error', None)
 		metadata: dict[str, Any] = {'stale_reason': reason} if reason else {}
 		self._state['page'] = page
 		self._state['observation_index'] += 1
+		for _ in range(len(self._browser.tab_events)):
+			self._emit('browser_tab_event', **self._browser.tab_events.popleft())
 		if self._on_event:
-			sample = self._probe.inspect(self._browser.evaluate, page) if self._probe else {}
 			try:
-				preview = Preview(self._browser.screenshot(timeout=15), None, sample)
+				preview = Preview(self._browser.screenshot(timeout=PREVIEW_TIMEOUT) if include_preview else None, None, sample)
 			except Exception as error:
 				preview = Preview(None, str(error), sample)
 			self._emit('observation', preview=preview, phase=phase, **metadata)
 			return
 
-		image = self._browser.screenshot()
-		page['screenshot'] = image
+		if include_preview:
+			try:
+				page['screenshot'] = self._browser.screenshot(timeout=PREVIEW_TIMEOUT)
+			except (TimeoutError, RuntimeError):
+				pass
 		self._state.setdefault('observations', []).append(
 			dict(
 				page=page,
@@ -623,39 +857,51 @@ class BrowserUseRun:
 			)
 		)
 		self._emit('observation', phase=phase, **metadata)
-		if self._record_dir:
+		if self._record_dir and (image := page.get('screenshot')):
 			self._record_dir.mkdir(parents=True, exist_ok=True)
 			if phase == 'initial':
 				self._record_started = time.monotonic()
 			elapsed = round((time.monotonic() - self._record_started) * 1000)
 			(self._record_dir / f'{elapsed:06d}.jpg').write_bytes(base64.b64decode(image, validate=True))
 
-	async def _predict(self, *, retry_timeout: bool = True):
+	async def _predict(self):
 		from browser_use.agent.views import AgentStepInfo
 
 		agent = self._native
 		if agent is None:
 			raise RuntimeError('Browser Use agent is unavailable')
-		agent.step_start_time = time.time()
-		browser = self._browser.native
-		assert browser is not None
-		before = await read_document(browser)
-		summary = await agent._prepare_context(AgentStepInfo(agent.state.n_steps - 1, MAX_STEPS))
-		document = await read_document(browser)
-		# BrowserStateSummary has a URL but no document identity. A navigation
-		# during native capture makes that observation ambiguous even at the same URL.
-		stable = same_document(before, document) and same_document(document, {**document, 'url': summary.url})
-		document['url'] = summary.url
-		self._summary = summary
-		agent.state.last_model_output = agent.state.last_result = None
-		try:
-			await agent._get_next_action(summary)
-		except TimeoutError:
-			if not retry_timeout or agent._jev is None:
-				raise
-			# No action has been dispatched. Reobserve before the single prediction retry.
-			self._emit('prediction_retry', reason='model_timeout')
-			return await self._predict(retry_timeout=False)
+		executor = agent._jev
+		wrap_up = max(executor.settings.wrap_up_seconds, executor.settings.answer_reserve_seconds) if executor else 0
+		retried_without_deadline = False
+		while True:
+			agent.step_start_time = time.time()
+			browser = self._browser.native
+			assert browser is not None
+			before = await read_document(browser)
+			summary = await agent._prepare_context(AgentStepInfo(agent.state.n_steps - 1, MAX_STEPS))
+			document = await read_document(browser)
+			# BrowserStateSummary has a URL but no document identity. A navigation
+			# during native capture makes that observation ambiguous even at the same URL.
+			stable = same_document(before, document) and same_document(document, {**document, 'url': summary.url})
+			document['url'] = summary.url
+			self._summary = summary
+			agent.state.last_model_output = agent.state.last_result = None
+			try:
+				await agent._get_next_action(summary)
+				break
+			except (TimeoutError, ModelProviderError) as error:
+				if isinstance(error, ModelProviderError) and not isinstance(error.__cause__, APITimeoutError):
+					raise
+				self._emit('prediction_timeout', role='planner')
+				remaining = self._remaining_budget()
+				if remaining is not None and remaining <= wrap_up:
+					raise RunCancelled('timeout') from error
+				if remaining is None:
+					if executor is None or retried_without_deadline:
+						raise
+					retried_without_deadline = True
+				# No action has been dispatched. Refresh the observation before retrying.
+				self._emit('prediction_retry', reason='model_timeout')
 		model_output = agent.state.last_model_output
 		if model_output is None:
 			raise RuntimeError('Browser Use did not return a decision')
@@ -708,8 +954,13 @@ class BrowserUseRun:
 			if self._state['status'] in {'done', 'blocked'}:
 				return self.snapshot()
 			if self._pending_observation is not None:
-				self.observe(*self._pending_observation)
-				self._pending_observation = None
+				try:
+					self.observe(*self._pending_observation)
+				except PageObservationUnavailable:
+					if self._observation_recovery_exhausted():
+						raise
+				else:
+					self._pending_observation = None
 				return self.snapshot()
 			if name in {'predict', 'tick'} and self._state['decision'] is None:
 				self._choose()
@@ -722,9 +973,12 @@ class BrowserUseRun:
 			self._state['elapsed_ms'] = round((time.monotonic() - self._started) * 1000)
 		return self.snapshot()
 
-	def _observe_after_change(self, phase: str, reason: str | None = None):
+	def _observe_after_change(self, phase: str, reason: str | None = None, *, include_preview: bool = True):
 		try:
-			self.observe(phase, reason)
+			if include_preview:
+				self.observe(phase, reason)
+			else:
+				self.observe(phase, reason, include_preview=False)
 		except (PageObservationUnavailable, BrowserUnavailable) as error:
 			if isinstance(error, BrowserUnavailable) and self._state['status'] == 'ready':
 				raise
@@ -732,6 +986,8 @@ class BrowserUseRun:
 			self._state['observation_error'] = failure
 			self._emit('observation_error', **failure)
 			if self._state['status'] == 'ready':
+				if self._observation_recovery_exhausted():
+					raise
 				self._pending_observation = (phase, reason)
 
 	def _choose(self):
@@ -739,9 +995,7 @@ class BrowserUseRun:
 			raise RunCancelled('timeout')
 		calls_before = len(self._state['model_calls'])
 		try:
-			raw, operation, target, guard, document, stable = self._bridge.run(
-				self._predict(), cancel=self._should_cancel, timeout=150
-			)
+			raw, operation, target, guard, document, stable = self._run_budgeted(self._predict())
 		except TimeoutError as error:
 			if str(error):
 				raise
@@ -796,7 +1050,7 @@ class BrowserUseRun:
 							(c['id'] for c in reversed(calls) if c.get('role') == 'planner' and c['status'] == 'success'), None
 						),
 					)
-			call.update(decision=decision, operation=operation, target=target)
+			self._update_model_call(call['id'], decision=decision, operation=operation, target=target)
 		self._emit('decision', decision=decision)
 
 	def _execute(self, expected_fingerprint):
@@ -805,19 +1059,31 @@ class BrowserUseRun:
 			raise ValueError('Predict a Browser Use action first')
 		self._check_cancelled()
 		page = decision['document_guard']
+		current = page
+		can_follow_document = decision['target_guard'] is None and not decision.get('requires_fresh_target')
+		stable_capture = decision['document_stable_during_capture']
 		if expected_fingerprint is not None and expected_fingerprint != decision['fingerprint']:
 			reason = 'ui_out_of_sync'
-		elif not decision['document_stable_during_capture']:
+		elif not stable_capture and not can_follow_document:
 			reason = 'document_changed'
 		else:
 
 			async def check():
 				browser = self._browser.native
 				assert browser is not None
-				return await decision_validity(browser, decision['target_guard'], page, await read_document(browser))
+				visible_document = await read_document(browser)
+				if not stable_capture:
+					return 'document_changed', visible_document
+				reason = await decision_validity(browser, decision['target_guard'], page, visible_document)
+				return reason, visible_document
 
-			reason = self._bridge.run(check(), cancel=self._should_cancel, timeout=20)
-		disposition = stale_disposition(len(self._stale_streak), reason)
+			reason, current = self._bridge.run(check(), cancel=self._cancel_reason, timeout=20)
+		ignore_document_change = reason == 'document_changed' and can_follow_document
+		if ignore_document_change:
+			decision.update(stale_ignored=reason, source_url=page['url'], current_url=current['url'])
+			if (call_id := decision.get('model_call_id')) is not None:
+				self._update_model_call(call_id, decision=decision)
+		disposition = stale_disposition(len(self._stale_streak), None if ignore_document_change else reason)
 		if decision.get('requires_fresh_target') and reason is not None and disposition in {'execute', 'force'}:
 			disposition = 'retry'
 		if disposition != 'execute':
@@ -830,6 +1096,8 @@ class BrowserUseRun:
 			if disposition == 'retry':
 				self._state['stale_retries'] += 1
 			decision['stale_reason'] = reason
+			if (call_id := decision.get('model_call_id')) is not None:
+				self._update_model_call(call_id, decision=decision)
 			self._state.update(decision=None, status='ready')
 			self._observe_after_change('stale_retry', reason=reason)
 			return
@@ -847,6 +1115,8 @@ class BrowserUseRun:
 			source_document=page.get('document_id'),
 			step=len(self._state['history']) + 1,
 		)
+		if ignore_document_change:
+			action.update(stale_ignored=reason, current_url=current['url'])
 		if disposition == 'force':
 			self._state['forced_after_stale'] += 1
 			action.update(forced_after_stale=True, stale_reasons=list(self._stale_streak))
@@ -856,7 +1126,7 @@ class BrowserUseRun:
 		self._emit('action_started', action=action)
 		self._state.update(decision=None, status='ready')
 		try:
-			results = self._bridge.run(self._act(), cancel=self._should_cancel, timeout=150)
+			results = self._run_budgeted(self._act())
 		except BaseException as error:
 			self._emit('action_result', action=action, error=str(error) or type(error).__name__)
 			raise
@@ -866,7 +1136,6 @@ class BrowserUseRun:
 			self._state['history'].append(action)
 		self._emit('action_executed', action=action)
 		if result.get('is_done'):
-			self.finish_execution()
 			answer = result.get('extracted_content') or result.get('long_term_memory') or ''
 			self._state.update(
 				status='blocked' if result.get('success') is False else 'done', plan_index=1, result={'markdown': answer}
@@ -874,7 +1143,9 @@ class BrowserUseRun:
 		elif not results:
 			self._state.update(status='blocked', stop_reason='Browser Use returned no action result')
 		self._emit('action_result', action=action, result=results)
-		self._observe_after_change('step')
+		if result.get('is_done'):
+			self.finish_execution()
+		self._observe_after_change('step', include_preview=operation != 'delegate_subgoal')
 
 	def close(self):
 		if self._closed:
@@ -901,6 +1172,44 @@ class BrowserUseRun:
 		self._state['partial_result'] = {'markdown': '\n'.join(lines)}
 		self._emit('partial_result')
 
+	def browser_metadata(self) -> dict[str, Any]:
+		async def read() -> dict[str, Any]:
+			browser = self._browser.native
+			assert browser is not None
+			send = browser.cdp_client.send.Browser
+			metadata: dict[str, Any] = {}
+			try:
+				metadata['version'] = await asyncio.wait_for(send.getVersion(), timeout=1)
+			except Exception as error:
+				metadata['version_error'] = type(error).__name__
+			try:
+				metadata['command_line'] = (await asyncio.wait_for(send.getBrowserCommandLine(), timeout=1))['arguments']
+				metadata['command_line_source'] = 'cdp'
+			except Exception as error:
+				metadata['command_line_error'] = type(error).__name__
+				metadata['command_line_source'] = 'unavailable'
+				# Chrome can hide the CDP command line when it was started without --enable-automation.
+				try:
+					from psutil import Process
+
+					if self._chrome is None:
+						process = getattr(browser._local_browser_watchdog, '_subprocess', None)
+					else:
+						processes = await asyncio.wait_for(browser.cdp_client.send.SystemInfo.getProcessInfo(), timeout=0.8)
+						process_id = next((item['id'] for item in processes['processInfo'] if item['type'] == 'browser'), None)
+						process = Process(process_id) if process_id is not None else None
+					if process is not None:
+						command = await asyncio.wait_for(asyncio.to_thread(process.cmdline), timeout=0.5)
+						if command:
+							metadata['command_line'] = command
+							metadata['command_line_source'] = 'local_process'
+							metadata.pop('command_line_error', None)
+				except Exception as process_error:
+					metadata['command_line_error'] = type(process_error).__name__
+			return metadata
+
+		return self._bridge.run(read(), timeout=4)
+
 	def finish_execution(self):
 		"""Flush Jev's last action outcome and role totals while the test page is still observable."""
 		executor = getattr(self._native, '_jev', None)
@@ -915,6 +1224,9 @@ class BrowserUseRun:
 				await self._native.eventbus.stop(clear=True, timeout=1)
 		finally:
 			browser = self._browser.native
+			if browser is not None:
+				self._browser.unregister_tab_observers(browser)
+				browser._record_action_diagnostics = False
 			if self._chrome is not None:
 				await self._chrome.finish_case()
 			elif self._browser_start_dispatched and browser is not None:

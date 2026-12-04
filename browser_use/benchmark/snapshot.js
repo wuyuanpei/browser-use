@@ -919,6 +919,7 @@
   actions.push({ id: 'wait', kind: 'wait', label: 'Wait for the page to update' });
   return {
     url: location.href, title: document.title, w: innerWidth, h: innerHeight, text, content, links,
-    scroll: { y: scrollY, height }, actions, marker, page_key, omitted_actions
+    scroll: { y: scrollY, height }, actions, marker, page_key, omitted_actions,
+    browser_state: {visibility: document.visibilityState, has_focus: document.hasFocus()}
   };
 })()

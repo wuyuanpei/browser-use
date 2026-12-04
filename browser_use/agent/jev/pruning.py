@@ -5,7 +5,7 @@ import logging
 from time import perf_counter
 
 from browser_use.agent.jev.decision import ranked_target_indices
-from browser_use.agent.jev.views import Candidate, Observation
+from browser_use.agent.jev.views import Candidate, Observation, ScrollObservation
 from browser_use.browser.session import BrowserSession
 from browser_use.browser.views import BrowserStateSummary
 from browser_use.dom.views import EnhancedDOMTreeNode, NodeType
@@ -161,7 +161,10 @@ async def prune_click_targets(
 		budget_exhausted=False,
 		js_ms=0.0,
 	)
-	if not enabled or len(clicks) <= maximum:
+	has_overlay = (isinstance(obs.scroll_observation, ScrollObservation) and obs.scroll_observation.page_suppressed) or any(
+		c.dialog_key for c in clicks
+	)
+	if not enabled or (len(clicks) <= maximum and not has_overlay):
 		return clicks, stats
 	if budget_ms == 0:
 		stats['budget_exhausted'] = True

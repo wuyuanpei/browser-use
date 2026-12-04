@@ -1,5 +1,6 @@
 """Agent entry points, planner output schemas and end-to-end effects on real local pages."""
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -14,7 +15,7 @@ from pytest_httpserver import HTTPServer
 
 from browser_use import Agent, BrowserProfile, BrowserSession, ChatDeepSeek, Tools
 from browser_use.agent.jev import JevSettings
-from browser_use.agent.jev.prompts import SYSTEM1_VISION_EXTENSION
+from browser_use.agent.jev.prompts import ANSWER_PROMPT, SYSTEM1_VISION_EXTENSION
 from browser_use.agent.jev.state import read_visible_text
 from browser_use.agent.prompts import SystemPrompt
 from browser_use.agent.views import AgentHistoryList, AgentStepInfo
@@ -63,6 +64,51 @@ def make_agent(task, outputs, settings, **kwargs):
 	)
 
 
+@pytest.mark.parametrize('period', ['All-time ranking', 'Past 24 hours'])
+async def test_planner_checks_original_capture_after_leaving_source(httpserver, tmp_path, period, monkeypatch):
+	daily = period == 'Past 24 hours'
+	url = serve_page(httpserver, '/ranking', f'<h1>{period}</h1><p>1. Alpha</p><a href="/other">Next page</a>')
+	serve_page(httpserver, '/other', '<h1>Other page</h1>')
+	fake = FakeJev(
+		httpserver, [{'operation': 'COLLECT'}, {'operation': 'CLICK', 'target': 'Next page'}, {'operation': 'STEP_DONE'}]
+	)
+	answer = 'Daily leader: Alpha.' if daily else 'Alpha leads the chart. The daily leader is unverified.'
+	agent = make_agent(
+		f'Open {url} and collect the leader of the daily chart.',
+		[
+			subgoal('Read and save the chart', 'The chart is saved and the next page is open'),
+			planner_action(
+				'finish',
+				success=True,
+				reason='Alpha is ranked first in p1.',
+				unverified_requirements=[] if daily else ['The requested daily ranking period is unverified.'],
+			),
+		],
+		JevSettings(
+			jev_base_url=httpserver.url_for('/'),
+			jev_api_key='local-test',
+			trace_path=tmp_path / 'trace.jsonl',
+			capture_dir=tmp_path / 'captures',
+			summary_llm=create_mock_llm(['{"summary":"Alpha is ranked first."}']),
+			answer_llm=create_mock_llm([json.dumps({'text': answer})]),
+		),
+	)
+	predict = AsyncMock(wraps=agent.get_model_output)
+	monkeypatch.setattr(agent, 'get_model_output', predict)
+	history = await agent.run(max_steps=8)
+
+	assert not fake.errors and history.is_done() and history.is_successful() is daily
+	assert history.final_result() == answer
+	assert predict.await_count == 2
+	assert predict.await_args is not None
+	messages = [m.content for m in predict.await_args.args[0] if isinstance(m.content, str)]
+	evidence = next((m for m in messages if m.startswith('Saved capture evidence')), '')
+	assert evidence, 'Planner must receive the saved original text in its finish decision'
+	assert period in evidence and url in evidence and 'p1' in evidence
+	assert any('Current viewport' in m and 'Other page' in m for m in messages)
+	assert agent._jev is not None and agent._jev.usage.roles['planner'].calls == 2
+
+
 def action_names(output):
 	schema = output.model_json_schema()
 
@@ -80,10 +126,25 @@ def pr5_planner():
 
 
 def assert_pr5_prompt(golden, key, prompt):
+	if '/override' not in key:
+		for addition in (
+			'After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.',
+			'Before finishing, check that every required action was delegated or executed and verify its outcome.',
+			'Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.',
+			'State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.',
+		):
+			line = f'- {addition}\n'
+			assert prompt.count(line) == 1
+			prompt = prompt.replace(line, '')
 	prompt_bytes = prompt.encode()
 	digest = golden['prompt_sha256'][key]
 	assert prompt_bytes == golden['prompts'][digest].encode()
 	assert hashlib.sha256(prompt_bytes).hexdigest() == digest
+
+
+def test_answer_prompt_preserves_supported_judgments_and_counts_nights():
+	assert 'a consistency judgment or contradiction only when the completion review or a saved page supports it' in ANSWER_PROMPT
+	assert 'subtract the check-in date from the checkout date' in ANSWER_PROMPT
 
 
 @pytest.mark.parametrize('mode', ['isolated', 'collaborative'])
@@ -111,6 +172,23 @@ async def test_planner_screenshot_policy_schema_and_prompt(mode, variant, flash,
 					assert key not in delegate['required']
 					field = delegate['properties'].pop(key)
 					assert field['default'] is None and field['anyOf'] == [{'type': datatype}, {'type': 'null'}]
+			inputs = schema['$defs']['DelegateSubgoalParams']['properties']['inputs']
+			label_guidance = ' For multiple fields, write visible field labels as "Label=value" pairs.'
+			assert inputs['description'].endswith(label_guidance)
+			inputs['description'] = inputs['description'].removesuffix(label_guidance)
+			if mode == 'isolated':
+				finish_schema = schema['$defs']['FinishParams']
+				assert 'unverified_requirements' not in finish_schema['required']
+				field = finish_schema['properties'].pop('unverified_requirements')
+				assert field == {
+					'anyOf': [{'type': 'array', 'items': {'type': 'string'}}, {'type': 'null'}],
+					'default': None,
+					'description': (
+						'For a collected task, list unmet or unverified user requirements. '
+						'Use [] when every requirement is supported.'
+					),
+					'title': 'Unverified Requirements',
+				}
 			assert json.dumps(schema, ensure_ascii=False).encode() == json.dumps(expected, ensure_ascii=False).encode()
 			assert_pr5_prompt(pr5_planner, f'{mode}/{variant}', prompt)
 		finally:
@@ -376,6 +454,37 @@ async def test_single_step_driver_has_final_answer(entry_point, httpserver, tmp_
 		assert agent.history.final_result() == 'Answer from the finishing page'
 		await agent._jev.finalize_if_done(agent)
 		assert agent._jev.usage_by_role()['answer']['calls'] == 1
+	finally:
+		await agent.eventbus.stop(clear=True, timeout=3)
+		await agent.close()
+
+
+async def test_time_budget_preserves_planner_result_when_answer_helper_is_slow(httpserver, tmp_path):
+	url = serve_page(httpserver, '/budget-done', '<p>No matches</p>')
+	trace = tmp_path / 'budget.jsonl'
+	reason = 'The page reports no matches for the requested filters.'
+	agent = make_agent(
+		'Apply the filters and report the matches or data insufficiency.',
+		[planner_action('finish', success=False, reason=reason)],
+		JevSettings(jev_api_key='test', time_budget_seconds=3, trace_path=trace),
+	)
+	assert agent._jev is not None
+
+	async def slow_answer(_payload):
+		await asyncio.sleep(4)
+		return 'Answer delivered too late'
+
+	agent._jev.helpers.answer = AsyncMock(side_effect=slow_answer)
+	try:
+		await agent.browser_session.start()
+		await agent.browser_session.navigate_to(url)
+		agent._jev.on_new_task()
+		await agent.take_step(AgentStepInfo(step_number=0, max_steps=4))
+		assert agent.history.final_result() == reason
+		assert not agent.history.is_successful()
+		agent._jev.helpers.answer.assert_awaited_once()
+		events = [json.loads(line) for line in trace.read_text(encoding='utf-8').splitlines()]
+		assert any(event['event'] == 'final_answer' and event['error'] == 'time_budget' for event in events)
 	finally:
 		await agent.eventbus.stop(clear=True, timeout=3)
 		await agent.close()

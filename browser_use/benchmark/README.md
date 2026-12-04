@@ -20,6 +20,30 @@ Jev 的操作和目标置信门限默认都是 `0.8`。把对应参数设置为 
 .venv\Scripts\python.exe -m browser_use.benchmark --jev-min-operation-probability 0 --jev-min-target-probability 0
 ```
 
+每条基线用例的执行上限默认是 345 秒。用 `--run-timeout 900` 可以提高诊断运行的执行预算，批次的 `manifest.json` 将实际预算写入 `limits.seconds`。评分仍使用 345 秒，报表中的 `within_time_limit` 按本次执行预算计算，`within_scoring_limit` 按 `scoring_seconds` 计算。
+
+计时从用例启动开始，包含浏览器准备、首次导航和生成答复。Jev Planner 会看到剩余时间，进入最后 60 秒时开始收尾。答复辅助模型耗尽剩余时间时，保留 Planner 已给出的结论和证据缺口。执行结束后的独立终验单独计时。
+
+`RunSettings.llm_timeout_seconds` 可指定规划器和 Jev 文本、摘要助手的单次等待上限，默认取运行预算，未配置运行预算时取 345 秒。批次记录在 `limits.llm_timeout_seconds`。规划器 HTTP 客户端默认沿用该值，可通过 `PLANNER_TIMEOUT_SECONDS` 单独覆盖。答案助手的等待上限仍为 120 秒。
+
+每个批次的 manifest 记录启动时和批次开始时的源码摘要、Git 状态、Chrome 版本及可读取的实际启动参数。源码摘要不一致时，工作台和报告会提示重启。
+
+要合并多个窗口的模型调用，将包含各批次的目录传给离线工具，并选择新的输出目录。
+
+```powershell
+uv run python -m browser_use.benchmark.timeline <archive-dir> --output-dir <analysis-dir>
+```
+
+`timeline.csv` 按请求列出在途数，`timeline-minute.csv` 按分钟汇总并标出验收 429 的时间。完成时间缺失的请求保留为 `unmatched_start`，在途数按已配对的区间计算。基线 summary 的 LLM 时间占比以执行阶段为分母，独立验收的耗时在 Verify 列单独显示。
+
+用已归档的 attempt 生成 System1 决策台账。可在一次命令中传入多个 attempt。
+
+```powershell
+uv run python -m browser_use.benchmark.ledger <attempt-dir> --output <decision-ledger.csv>
+```
+
+每行对应一次 System1 决策。输出保留证据行号，并留出候选覆盖、选择正确性和归因三列供标注。
+
 ## 复用正在运行的 Chrome
 
 在 Chrome 打开 `chrome://inspect/#remote-debugging` 并开启远程调试。`DevToolsActivePort` 位于 Chrome 用户数据目录，可在 `chrome://version` 查看 `Profile Path` 并取其上一级目录。启动测试台时用 `--chrome-active-port-file` 传入该文件，或配置 `BROWSER_USE_BENCHMARK_CHROME_ACTIVE_PORT_FILE`。

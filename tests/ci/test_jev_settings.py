@@ -29,6 +29,12 @@ SCREENSHOT_REASON = 'Locate the save button from the screenshot.'
 
 
 def test_configuration():
+	defaults = JevSettings()
+	assert defaults.record_candidate_diagnostics is True
+	assert [
+		defaults.checks.mode(k) for k in ('risky_action', 'submit', 'completion', 'confidence', 'scope', 'snapshot_alignment')
+	] == ['record'] * 6
+	assert JevSettings.model_validate({'checks': 'enforce'}).checks.mode('confidence') == 'enforce'
 	assert JevSettings.model_validate({'checks': 'record'}).checks.mode('scope') == 'record'
 	checks = JevChecks(default='record', confidence='enforce')
 	assert [checks.mode(k) for k in ('risky_action', 'submit', 'completion', 'confidence', 'scope')] == [
@@ -72,6 +78,7 @@ async def fixture_request(httpserver, policy, tmp_path, monkeypatch, *, planner_
 			'jev_api_key': 'test-only',
 			'jev_base_url': httpserver.url_for(''),
 			'trace_path': tmp_path / 'trace.jsonl',
+			'checks': 'enforce',
 			**({'screenshot_policy': policy} if policy is not None else {}),
 		}
 	)
@@ -173,7 +180,7 @@ async def test_image_request_extends_pr5_http_body(httpserver, policy, tmp_path,
 		legacy_body = (FIXTURES / 'jev_always_request.json.golden').read_bytes()
 		assert request_body == legacy_body.replace(
 			b'"requires_action": true, "pending_apply": true',
-			b'"requires_action": true, "text_mode": "replace", "pending_apply": true',
+			b'"requires_action": true, "text_mode": "auto", "pending_apply": true',
 			1,
 		)
 	with_image = json.loads(request_body)

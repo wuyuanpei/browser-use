@@ -286,6 +286,45 @@ def test_combined_decision_uses_selected_probabilities(obs, run):
 	assert chosen.target.key == '1' and chosen.operation_probability is None and chosen.choice_is_argmax is None
 
 
+@pytest.mark.parametrize('wrapper_width, chosen', [(30, '3'), (160, '1')])
+def test_click_probability_merge_requires_equivalent_click_points(obs, run, wrapper_width, chosen):
+	obs.candidates['CLICK'] = [
+		Candidate(key='1', kind='element', role='combobox', name='Choose'),
+		Candidate(
+			key='2',
+			kind='element',
+			role='listitem',
+			name='Alternatively',
+			rect={'x': 0, 'y': 0, 'w': wrapper_width, 'h': 30},
+			click_path=(20,),
+		),
+		Candidate(
+			key='3',
+			kind='element',
+			role='span',
+			name='Alternatively',
+			rect={'x': 5, 'y': 5, 'w': 20, 'h': 20},
+			click_path=(30, 20),
+		),
+	]
+	questions = d.build_questions(obs, run, ['CLICK'])
+	reply = System1Reply(
+		answers={
+			'operation': {'choice': 'CLICK', 'probabilities': {'CLICK': 1}, 'confidence': 1},
+			'click_target': {'choice': '1', 'probabilities': {'1': 0.45, '2': 0.3, '3': 0.25}, 'confidence': 0.45},
+		},
+		latency_ms=1,
+		attempts=[],
+		has_probabilities=True,
+	)
+	decision = d.combine(reply, questions, obs)
+	assert decision.target is not None and decision.target.key == chosen
+	if chosen == '3':
+		assert decision.merged_choice == {'original_key': '1', 'target_key': '3', 'members': ['2', '3'], 'probability': 0.55}
+	else:
+		assert decision.merged_choice is None
+
+
 def test_native_mapping_and_memory(obs):
 	tools = Tools()
 

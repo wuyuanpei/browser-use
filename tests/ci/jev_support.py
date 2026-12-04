@@ -270,6 +270,9 @@ class FakeJev:
 		answers = {}
 		try:
 			for name, question in body['questions'].items():
+				if question['type'] == 'noul':
+					answers[name] = {'noul': step.get('target_offered', 0.0)}
+					continue
 				keys = list(question['criteria'])
 				if name == 'operation':
 					choice, p = operation, step.get('p', 0.95)

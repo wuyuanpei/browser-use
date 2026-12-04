@@ -14,7 +14,14 @@
 
 ## 1. 运行一题，得到工作台批次
 
-在 Browser Use 仓库根目录执行。已有安装过本分支依赖的环境时，直接使用它的 Python。
+PR #13 合并前，请使用 PR 分支。新机器可以这样取得代码：
+
+```powershell
+git clone --branch feat/eval-align-ultron-export https://github.com/wuyuanpei/browser-use.git browser-use-ultron
+Set-Location browser-use-ultron
+```
+
+以下命令从 Browser Use 仓库根目录执行。已有安装过本分支依赖的环境时，直接使用它的 Python。
 
 ```powershell
 uv venv --python 3.12
@@ -23,7 +30,7 @@ $Bu = (Resolve-Path .venv/Scripts/python.exe).Path
 & $Bu -m browser_use.benchmark --port 8824 --artifacts artifacts/baselines
 ```
 
-用仓库根目录的 `.env` 或启动参数 `--profile-env <本机配置文件>` 提供模型配置。调试配置读取 `PLANNER_API_KEY` 和 `TEXT_MODEL_API_KEY`，分别用于执行、工作台独立终验；Jev 模式另需 `TYPESAFE_API_KEY`。如果要复用已登录的 Chrome，请先按[工作台 README 的连接步骤](README.md#复用正在运行的-chrome)完成接管。
+用仓库根目录的 `.env` 或启动参数 `--profile-env <本机配置文件>` 提供模型配置。调试配置读取 `PLANNER_API_KEY` 和 `TEXT_MODEL_API_KEY`，分别用于执行、工作台独立终验；Jev 模式另需 `TYPESAFE_API_KEY`。本机需要可用的 Chromium 或 Chrome；使用独立浏览器时可通过环境变量 `BROWSER_USE_EXECUTABLE_PATH` 指定可执行文件。要复用已登录的 Chrome，请先按[工作台 README 的连接步骤](README.md#复用正在运行的-chrome)完成接管。
 
 打开 [本地基线测试台](http://127.0.0.1:8824/#baseline)，选择「BU 直接执行」或「Jev 隔离模式」。第一次建议在全部用例中搜索 **20**，运行该行的携程酒店查询，重复次数设为 **1**。批次结束后点「打开结果文件夹」。分组按钮会运行当前分组；正式对标用带 `ultron_case_id` 的 99 题。
 
@@ -116,6 +123,14 @@ $Ultron = (Resolve-Path (Read-Host '输入 Ultron 的 regroup_merge 或扁平结
 & $Bu -m browser_use.benchmark.ultron_summary --bu $Prepared --ultron $Ultron --out "$Work/comparison"
 ```
 
-交付 `summary.md` 阅读，`summary.json` 用于逐题复核。主指标为 `(完全成功 + 部分成功) / 99`，执行耗时 **超过** 345 秒降为失败。缺少判分或出现 `judge_failure`，先补齐对应题号的判分；真实 BU 轨迹耗时未知，先核对批次和 repeat；正式汇总报告题面不一致，先检查输入批次、端口和第 33 题的原始路径。单独传 `--ultron` 可复算对方基线，11 月 27 日已归档的 99 题结果为 **80 完全成功、2 部分成功、17 失败，82/99 = 82.83%**。
+交付 `summary.md` 阅读，`summary.json` 用于逐题复核。主指标为 `(完全成功 + 部分成功) / 99`，执行耗时 **超过** 345 秒降为失败。缺少判分或出现 `judge_failure`，先补齐对应题号的判分；真实 BU 轨迹耗时未知，先核对批次和 repeat；正式汇总报告题面不一致，先检查输入批次、端口和第 33 题的原始路径。如果只想验证安装或先看报告，可在仓库根目录用已有 Ultron 数据运行下面的命令。这条路径不需要模型凭据、BU 批次或 judger。
+
+```powershell
+$Bu = (Resolve-Path .venv/Scripts/python.exe).Path
+$Ultron = (Resolve-Path (Read-Host '输入 Ultron 已判分的 regroup_merge 目录')).Path
+& $Bu -m browser_use.benchmark.ultron_summary --ultron $Ultron --out artifacts/ultron-baseline-report
+```
+
+11 月 27 日已归档的 99 题结果为 **80 完全成功、2 部分成功、17 失败，82/99 = 82.83%**。
 
 历史 Phase 4 演练有专用入口：用 `--from-ours-cases <ours_cases.json> --ultron-trace <regroup_merge> --out <新目录>` 替换第 2 步的导出参数，再执行第 3、4 步。历史题面及判据日期差异记录在 manifest；该分数只用于回填核验。

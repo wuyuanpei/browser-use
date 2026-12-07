@@ -1177,11 +1177,13 @@ async def test_capture_deferred_screenshot_allows_counter_only_drift_and_rejects
 	assert await state.capture_deferred_screenshot(browser, summary, include_regions=True) is None
 
 
-async def test_capture_aligned_state_waits_briefly_on_same_document_retry_preserving_two_attempts(monkeypatch):
+async def test_capture_aligned_state_rereads_fresh_before_after_same_doc_settle(monkeypatch):
+	"""Wave A1: after settling sleep on same-doc retry, attempt 2 MUST bracket with a fresh post-sleep before."""
 	v0 = viewport(text='Loading...')
-	v1 = viewport(text='Hydrated content')
-	v2 = viewport(text='Hydrated content')
-	read = AsyncMock(side_effect=[v0, v1, v2])
+	v1 = viewport(text='Half-hydrated')
+	v2 = viewport(text='Settled content')
+	v3 = viewport(text='Settled content')
+	read = AsyncMock(side_effect=[v0, v1, v2, v3])
 	sleeps: list[float] = []
 
 	async def fake_sleep(delay: float):
@@ -1194,5 +1196,58 @@ async def test_capture_aligned_state_waits_briefly_on_same_document_retry_preser
 	browser.get_browser_state_summary = AsyncMock(side_effect=[s1, s2])
 	result = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode='enforce')
 	assert result is s2
-	assert read.await_count == 3
-	assert sleeps == [0.35]
+	assert read.await_count == 4
+	assert sleeps == [0.25]
+
+
+async def test_alignment_ignores_title_marquee_and_center_scroll_height_but_keeps_none_distinction(monkeypatch):
+	"""Wave A1: <head> title marquee on text-bearing pages and centerScroll[1] scrollHeight do not invalidate DOM."""
+	b1 = {**viewport(text='Inbox\nMail 1'), 'title': '您有1封新邮件', 'centerScroll': [120, 800]}
+	a1 = {**viewport(text='Inbox\nMail 1'), 'title': '封新邮件 您有1', 'centerScroll': [120, 1400]}
+	assert state._alignment(b1) == state._alignment(a1)
+	# Must still distinguish centerScroll=None vs centerScroll=[0, 500] (e.g. modal appearing over scroller)
+	assert state._alignment({**b1, 'centerScroll': None}) != state._alignment({**b1, 'centerScroll': [0, 500]})
+	# Empty-text canvas pages keep title in alignment
+	assert state._alignment({**b1, 'text': '   ', 'title': 'Sheet 1'}) != state._alignment(
+		{**b1, 'text': '   ', 'title': 'Sheet 2'}
+	)
+
+
+async def test_alignment_safe_links_and_attempt2_ambient_carousel_bounds(monkeypatch):
+	"""Wave A1: exact-URL link counter drift passes on attempt 1; 1-card ambient carousel passes on attempt 2 ONLY; modals rejected."""
+	l_old = [{'text': '12 条评论', 'url': 'https://example.org/p/1'}]
+	l_new = [{'text': '13 条评论', 'url': 'https://example.org/p/1'}]
+	l_retarget = [{'text': '12 条评论', 'url': 'https://example.org/p/1?id=2'}]
+	assert state._safe_links_equivalent(l_old, l_new) is True
+	assert state._safe_links_equivalent(l_old, l_retarget) is False
+
+	# Attempt-1 counter-only drift keeps screenshot even in non-enforce mode!
+	v_a = {**viewport(text='Post\n12 条评论'), 'links': l_old}
+	v_b = {**viewport(text='Post\n13 条评论'), 'links': l_new}
+	monkeypatch.setattr(state, 'read_visible_text', AsyncMock(side_effect=[v_a, v_b]))
+	browser = Mock()
+	s1 = native_summary()
+	browser.get_browser_state_summary = AsyncMock(return_value=s1)
+	res = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode='record')
+	assert res is s1 and res.screenshot == 'png' and not res.jev_screenshot_deferred
+
+	# Attempt-2 bounded 1-card ambient ad rotation (2 symmetric link diff, 4 lines text, 0 scroll) passes on attempt 2
+	ad1 = {**viewport(text='Main\nAd A\nLine 2'), 'links': [{'text': 'Ad A', 'url': 'https://example.org/ad1'}]}
+	ad2 = {**viewport(text='Main\nAd B\nLine 2'), 'links': [{'text': 'Ad B', 'url': 'https://example.org/ad2'}]}
+	monkeypatch.setattr(state, 'read_visible_text', AsyncMock(side_effect=[ad1, ad2, ad2, ad1]))
+	monkeypatch.setattr(state.asyncio, 'sleep', AsyncMock())
+	s_a, s_b = native_summary(), native_summary()
+	browser.get_browser_state_summary = AsyncMock(side_effect=[s_a, s_b])
+	res2 = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode='enforce')
+	assert res2 is s_b and res2.screenshot == 'png' and res2.jev_alignment_drift is not None
+
+	# Negative safety: modal / large list mutation (>6 lines or >2 links) MUST STILL BE REJECTED on attempt 2!
+	big1 = {**viewport(text='Main'), 'links': [{'text': 'A', 'url': 'https://example.org/a'}]}
+	big2 = {
+		**viewport(text='Main\n' + '\n'.join(f'Row {i}' for i in range(10))),
+		'links': [{'text': f'L{i}', 'url': f'https://example.org/{i}'} for i in range(4)],
+	}
+	monkeypatch.setattr(state, 'read_visible_text', AsyncMock(side_effect=[big1, big2, big1, big2]))
+	browser.get_browser_state_summary = AsyncMock(side_effect=[native_summary(), native_summary()])
+	res3 = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode='enforce')
+	assert isinstance(res3, state.UnalignedState)

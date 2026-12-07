@@ -245,7 +245,13 @@ async def read_visible_text(browser_session: BrowserSession, *, include_regions:
 def _alignment(view: dict) -> dict:
 	# The PR5 fields include the document identity. Only a region's node identity and scroll position
 	# affect this comparison; labels, lazy-loaded dimensions and moving boxes can change independently.
-	stable = {k: v for k, v in view.items() if k not in ('regions', 'scrollDiagnostics')}
+	has_text = bool(str(view.get('text') or '').strip())
+	skip = {'regions', 'scrollDiagnostics'} | ({'title'} if has_text else set())
+	stable = {k: v for k, v in view.items() if k not in skip}
+	if 'centerScroll' in stable:
+		cs = stable['centerScroll']
+		# Preserve None vs int while stripping scrollHeight-dependent remaining distance (cs[1]).
+		stable['centerScroll'] = cs[0] if isinstance(cs, (list, tuple)) and cs else cs
 	stable['regions'] = [(r['backendNodeId'], r['scrollTop']) for r in view.get('regions', []) if r.get('backendNodeId')]
 	return stable
 
@@ -293,13 +299,53 @@ def _alignment_attempt(attempt: int, before: dict, after: dict, summary_url: str
 	}
 
 
+def _safe_links_equivalent(before_links: list[Any], after_links: list[Any]) -> bool:
+	"""Allow link drift only when exact URLs match and link text differs solely in digits."""
+	if len(before_links) != len(after_links):
+		return False
+	for old_link, new_link in zip(before_links, after_links, strict=True):
+		if not isinstance(old_link, dict) or not isinstance(new_link, dict):
+			return False
+		if old_link.get('url') != new_link.get('url'):
+			return False
+		old_txt = re.sub(r'\d+', '#', str(old_link.get('text', '')))
+		new_txt = re.sub(r'\d+', '#', str(new_link.get('text', '')))
+		if old_txt != new_txt:
+			return False
+	return True
+
+
 def _counter_only_text_drift(before: dict, after: dict, comparison: dict) -> bool:
 	"""Allow enforce-mode alignment when only digits/timers changed without structural drift."""
 	if not before.get('target_id') or before.get('document') is None:
 		return False
-	if comparison['components'] != ['text']:
+	comps = set(comparison['components'])
+	if not comps or comps - {'text', 'links'}:
 		return False
-	return progress_lines(before.get('text', '')) == progress_lines(after.get('text', ''))
+	if 'text' in comps and progress_lines(before.get('text', '')) != progress_lines(after.get('text', '')):
+		return False
+	if 'links' in comps and not _safe_links_equivalent(before.get('links') or [], after.get('links') or []):
+		return False
+	return True
+
+
+def _ambient_carousel_drift(before: dict, after: dict, comparison: dict) -> bool:
+	"""Attempt-2 fallback for 1-2 card ambient sidebar/banner carousels with zero scroll/region/URL drift."""
+	if not before.get('target_id') or before.get('document') is None:
+		return False
+	if before.get('document') != after.get('document') or before.get('url') != after.get('url'):
+		return False
+	comps = set(comparison['components'])
+	if not comps or comps - {'text', 'links'}:
+		return False
+	if max(comparison['text'].values()) > 6:
+		return False
+	if 'links' in comps:
+		old_links = {(str(x.get('text', '')), str(x.get('url', ''))) for x in (before.get('links') or []) if isinstance(x, dict)}
+		new_links = {(str(x.get('text', '')), str(x.get('url', ''))) for x in (after.get('links') or []) if isinstance(x, dict)}
+		if len(old_links ^ new_links) > 2:
+			return False
+	return True
 
 
 def _minor_alignment_drift(before: dict, after: dict, comparison: dict) -> bool:
@@ -346,19 +392,27 @@ async def capture_aligned_state(
 			summary.jev_viewport = after
 			return summary
 		comparison = _alignment_attempt(attempt, before, after, summary.url)
-		if (alignment_mode != 'enforce' and _minor_alignment_drift(before, after, comparison)) or (
-			matches_url and after['url'] and _counter_only_text_drift(before, after, comparison)
-		):
+		safe_counter = matches_url and after['url'] and _counter_only_text_drift(before, after, comparison)
+		safe_ambient = attempt == 2 and matches_url and after['url'] and _ambient_carousel_drift(before, after, comparison)
+		minor = alignment_mode != 'enforce' and _minor_alignment_drift(before, after, comparison)
+		if safe_counter or safe_ambient or minor:
 			summary.jev_viewport = after
 			summary.jev_alignment_drift = comparison
-			if alignment_mode != 'enforce' and set(comparison['components']) - {'links'}:
+			if not safe_counter and not safe_ambient and alignment_mode != 'enforce' and set(comparison['components']) - {'links'}:
 				summary.screenshot = None
 				summary.jev_screenshot_deferred = True
 			return summary
 		rejected.append(comparison)
-		if attempt == 1 and before.get('document') == after.get('document') and before.get('url') == after.get('url'):
-			await asyncio.sleep(0.35)
-		before = after
+		if (
+			attempt == 1
+			and before.get('target_id') == after.get('target_id')
+			and before.get('document') == after.get('document')
+			and before.get('url') == after.get('url')
+		):
+			await asyncio.sleep(0.25)
+			before = await read(browser)
+		else:
+			before = after
 
 	# These selectors must not survive a capture made across two versions of the page.
 	browser.update_cached_selector_map({})

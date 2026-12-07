@@ -1598,7 +1598,12 @@ class JevExecutor:
 				f'Could not confirm the page after the confidence recheck: {type(exc).__name__}.',
 			)
 			return retry, retry_reply, retry_choice, obs, retry_stop
-		if fresh.jev_viewport != summary.jev_viewport or current.fingerprint != obs.fingerprint:
+		viewport_changed = (fresh.jev_viewport is None) != (summary.jev_viewport is None) or (
+			fresh.jev_viewport is not None
+			and summary.jev_viewport is not None
+			and state._alignment(fresh.jev_viewport) != state._alignment(summary.jev_viewport)
+		)
+		if viewport_changed or current.fingerprint != obs.fingerprint:
 			self.last_observation = self.observations[-1] = current
 			self._evidence_key = state.evidence_key(current)
 			retry_stop = (

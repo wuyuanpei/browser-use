@@ -1259,6 +1259,76 @@ def _form_row_label(node: EnhancedDOMTreeNode) -> str:
 	return ''
 
 
+_SEMANTIC_ICON_DATA_ATTRS = (
+	'data-tooltip',
+	'title',
+	'data-action',
+	'data-cmd',
+	'data-icon',
+	'data-icon-name',
+	'data-lucide',
+	'data-e2e',
+	'data-testid',
+	'data-name',
+)
+_ICON_PREFIX_CLASS_RE = re.compile(
+	r'^(?:[A-Z]{2,5}--|woo-font--|el-icon-|anticon-|ant-icon-|lucide-|fa-|bi-|ri-|mdi-|ti-|icon-|i-)([A-Za-z][A-Za-z0-9_-]{1,30})$'
+)
+_SAFE_ICON_ACTION_STEMS = re.compile(
+	r'(?:barchart|poll|vote|hash|topic|emo(?:ji)?|image|photo|video|camera|close|search|like|heart|star|'
+	r'collect|bookmark|share|comment|chat|edit|pencil|delete|trash|plus|add|minus|bold|italic|underline|'
+	r'list|link|table|upload|download|send|setting|gear|menu|more|arrow|caret|chevron|check|calendar|'
+	r'clock|bell|mail|user|profile|filter|sort|refresh|undo|redo|insert)',
+	re.IGNORECASE,
+)
+
+
+def _extract_semantic_icon_hint(node: EnhancedDOMTreeNode, descendants: list[EnhancedDOMTreeNode]) -> str:
+	for attr in _SEMANTIC_ICON_DATA_ATTRS:
+		if val := _short(node.attributes.get(attr), 40):
+			return val
+	for child in descendants:
+		if child.tag_name == 'title':
+			if title_text := _short(child.get_all_children_text(max_depth=1), 40):
+				return title_text
+		if child.tag_name == 'use':
+			href = child.attributes.get('href') or child.attributes.get('xlink:href') or ''
+			if symbol := href.lstrip('#').removeprefix('icon-').strip():
+				return _short(symbol, 40)
+	cls_blob = ' '.join(
+		part for elem in (node, *descendants[:4]) if (part := elem.attributes.get('class', ''))
+	).lower()
+	if any(token in cls_blob for token in ('split-btn-right', 'dropdown-trigger', 'down-icon', 'arrow-down', 'caret')):
+		return 'dropdown'
+	for elem in (node, *descendants[:4]):
+		if elem is not node and elem.tag_name not in {'svg', 'i', 'span', 'use'}:
+			continue
+		for token in elem.attributes.get('class', '').split():
+			m = _ICON_PREFIX_CLASS_RE.match(token)
+			if not m:
+				continue
+			stem = re.sub(r'(?:Fill|Line|Outline|Solid)?\d{1,2}$', '', m.group(1)).strip('-_')
+			if len(stem) >= 2 and _SAFE_ICON_ACTION_STEMS.search(stem):
+				return _short(stem, 40)
+	return ''
+
+
+def _has_icon_indicator(node: EnhancedDOMTreeNode, descendants: list[EnhancedDOMTreeNode]) -> bool:
+	if any(child.tag_name == 'svg' for child in descendants):
+		return True
+	if any(node.attributes.get(attr) for attr in _SEMANTIC_ICON_DATA_ATTRS):
+		return True
+	# Recognize iconfont buttons whose visible text was purely PUA glyphs stripped by _clean_label.
+	raw_text = node.get_all_children_text(max_depth=2)
+	if raw_text and any(unicodedata.category(ch) == 'Co' for ch in raw_text):
+		return True
+	return any(
+		child.tag_name in {'i', 'span'}
+		and any(_ICON_PREFIX_CLASS_RE.match(tok) for tok in child.attributes.get('class', '').split())
+		for child in descendants[:4]
+	)
+
+
 def _describe_unlabeled_icons(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
 	scopes: dict[int, list[Candidate]] = defaultdict(list)
 	for field in clicks:
@@ -1277,40 +1347,28 @@ def _describe_unlabeled_icons(clicks: list[Candidate], nodes: dict[int, Enhanced
 		)
 		if scope is not None:
 			scopes[id(scope)].append(field)
+	scoped_keys: set[str] = set()
 	for group in scopes.values():
 		for ordinal, field in enumerate(group, 1):
 			if field.name or field.index is None:
 				continue
 			node = nodes[field.index]
 			descendants = list(_descendants(node))
-			if any(child.tag_name == 'svg' for child in descendants):
+			if _has_icon_indicator(node, descendants):
 				field.context['unlabeled'] = 'icon'
 				field.context['item_position'] = f'{ordinal} of {len(group)}'
-				hint = _short(node.attributes.get('data-tooltip') or node.attributes.get('title'), 40)
-				if not hint:
-					for child in descendants:
-						if child.tag_name == 'title':
-							if title_text := _short(child.get_all_children_text(max_depth=1), 40):
-								hint = title_text
-								break
-						if child.tag_name == 'use':
-							href = child.attributes.get('href') or child.attributes.get('xlink:href') or ''
-							if symbol := href.lstrip('#').removeprefix('icon-').strip():
-								hint = _short(symbol, 40)
-								break
-				if not hint:
-					cls_blob = ' '.join(
-						part
-						for elem in (node, *descendants[:4])
-						if (part := elem.attributes.get('class', ''))
-					).lower()
-					if any(
-						token in cls_blob
-						for token in ('split-btn-right', 'dropdown-trigger', 'down-icon', 'arrow-down', 'caret')
-					):
-						hint = 'dropdown'
-				if hint:
+				if hint := _extract_semantic_icon_hint(node, descendants):
 					field.context['icon_hint'] = hint
+				scoped_keys.add(field.key)
+	for field in clicks:
+		if field.key in scoped_keys or field.name or field.index is None or field.editable:
+			continue
+		node = nodes[field.index]
+		descendants = list(_descendants(node))
+		if _has_icon_indicator(node, descendants):
+			field.context['unlabeled'] = 'icon'
+			if hint := _extract_semantic_icon_hint(node, descendants):
+				field.context['icon_hint'] = hint
 
 
 _TOOLBAR_ACTIVE_TOKENS = frozenset({'active', 'is-active', 'ql-active', 'btn-active', 'pressed', 'is-pressed'})
@@ -1548,6 +1606,23 @@ def _clipped_area(outer: dict[str, int], inner: dict[str, int]) -> int:
 	return max(0, x2 - x1) * max(0, y2 - y1)
 
 
+def _has_own_media(node: EnhancedDOMTreeNode, exclude_ids: set[int]) -> bool:
+	stack = [child for child in node.children if id(child) not in exclude_ids]
+	seen = 0
+	while stack and seen < 60:
+		cur = stack.pop()
+		seen += 1
+		if cur.tag_name in {'img', 'video', 'canvas'}:
+			rect = cur.absolute_position
+			if rect and rect.width >= 48 and rect.height >= 48:
+				return True
+			continue
+		for child in cur.children:
+			if id(child) not in exclude_ids:
+				stack.append(child)
+	return False
+
+
 def _drop_click_wrappers(
 	clicks: list[Candidate],
 	nodes: dict[int, EnhancedDOMTreeNode],
@@ -1695,9 +1770,17 @@ def _drop_click_wrappers(
 				c = unlabeled_ids[node_id]
 				n = nodes[c.index] if c.index is not None else None
 				area = (c.rect['w'] * c.rect['h']) if c.rect else 10**9
+				semantic_control = bool(
+					n
+					and (
+						(n.tag_name == 'a' and n.attributes.get('href'))
+						or n.tag_name == 'button'
+						or n.attributes.get('role') in {'button', 'link', 'menuitem'}
+					)
+				)
 				return (
+					semantic_control,
 					bool(n and n.has_js_click_listener),
-					bool(n and (n.tag_name in {'button', 'a'} or n.attributes.get('role') in {'button', 'link', 'menuitem'})),
 					bool(n and n.snapshot_node and n.snapshot_node.is_clickable),
 					bool(n and n.tag_name not in {'svg', 'img', 'image', 'path'}),
 					-area,
@@ -1754,7 +1837,29 @@ def _drop_click_wrappers(
 			and container.rect['h'] >= 0.45 * vh
 		)
 		has_own_text = bool(_scope_text(node, exclude=None, skip_controls=True))
-		unlabeled_delegated = not has_explicit_label and not container.states and (not container.name or not has_own_text)
+		kid_ids = {id(nodes[k.index]) for k in kids if k.index is not None}
+		has_own_media = node.has_js_click_listener and _has_own_media(node, kid_ids)
+		# Protect clickable cards (e.g. <section onclick="open()"><img/><a/><button/></section>):
+		# if the container carries its own JS click listener AND its own media surface, only drop it
+		# when clickable descendants tightly partition >=85% of its area and cover its center.
+		tight_partition = True
+		if has_own_media:
+			cx = container.rect['x'] + container.rect['w'] / 2
+			cy = container.rect['y'] + container.rect['h'] / 2
+			center_covered = any(
+				k.rect is not None
+				and k.rect['x'] <= cx <= k.rect['x'] + k.rect['w']
+				and k.rect['y'] <= cy <= k.rect['y'] + k.rect['h']
+				for k in kids
+			)
+			covered_area = sum(_clipped_area(container.rect, k.rect) for k in kids if k.rect is not None)
+			tight_partition = center_covered and covered_area >= 0.85 * c_area
+		unlabeled_delegated = (
+			not has_explicit_label
+			and not container.states
+			and (not container.name or not has_own_text)
+			and tight_partition
+		)
 		if oversized or unlabeled_delegated:
 			removed.add(container.key)
 	return [candidate for candidate in clicks if candidate.key not in removed]

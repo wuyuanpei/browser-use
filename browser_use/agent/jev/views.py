@@ -446,7 +446,7 @@ class Candidate(JevModel):
 	rect: dict[str, int] | None = None  # clipped CSS viewport coordinates
 	click_path: tuple[int, ...] = Field(default=(), exclude=True)
 
-	def element(self) -> str:
+	def element(self, *, include_href: bool = True) -> str:
 		if self.key == 'page' and self.kind == 'scroll':
 			return '[page] the whole page'
 		if self.kind == 'tab':
@@ -462,7 +462,7 @@ class Candidate(JevModel):
 				label += f' type={self.input_type}'
 			if self.placeholder:
 				label += f' placeholder={json.dumps(self.placeholder, ensure_ascii=False)}'
-			if self.href:
+			if include_href and self.href:
 				label += f' href={self.href}'
 		return label.rstrip()[:ELEMENT_TEXT_LIMIT]
 

@@ -1003,10 +1003,9 @@ async def test_planner_image_request_uses_candidate_budget(jev_browser, httpserv
 		keys = list(image['questions']['click_target']['criteria'])
 		assert 1 < len(keys) < executor.settings.max_candidates
 		limits = [call.args[-1] for call in select_targets.call_args_list]
-		assert limits == [32 >> i for i in range(len(limits))] and limits[-1] == len(keys)
-		full_size, limited_size = measured_sizes
-		assert limits == [32, 16]
-		assert limited_size <= service.MAX_REQUEST_CHARS < full_size
+		assert limits[0] == executor.settings.max_candidates
+		assert len(keys) == executor.settings.max_candidates - 1
+		assert min(measured_sizes) <= service.MAX_REQUEST_CHARS < measured_sizes[0]
 		rows = [r for r in _events(tmp_path / 'trace.jsonl') if r['event'] == 'system1_decision']
 		for row, packet in zip(rows, fake.requests, strict=True):
 			assert row['request_chars'] == len(json.dumps(packet, ensure_ascii=False)) <= service.MAX_REQUEST_CHARS

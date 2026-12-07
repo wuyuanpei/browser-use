@@ -1314,3 +1314,204 @@ async def test_alignment_safe_links_and_attempt2_ambient_carousel_bounds(monkeyp
 	browser.get_browser_state_summary = AsyncMock(side_effect=[native_summary(), native_summary()])
 	res3 = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode='enforce')
 	assert isinstance(res3, state.UnalignedState)
+
+
+# ---------------------------------------------------------------------------
+# Wave A2: Candidate Recall, Binary-Search Budget, Icon Hints & Vision Escalation
+# ---------------------------------------------------------------------------
+
+
+def test_wave_a2_operation_href_strip_keeps_click_target_href_and_tab_href():
+	link = Candidate(key='10', kind='element', role='link', name='详情', tag='a', href='https://example.org/item?token=abc')
+	tab = Candidate(key='tab:1', kind='tab', role='tab', name='Docs', href='https://docs.example.org')
+	assert 'https://example.org/item?token=abc' in link.element(include_href=True)
+	assert 'https://example.org/item?token=abc' not in link.element(include_href=False)
+	assert 'https://docs.example.org' in tab.element(include_href=False)
+
+	obs = Observation(
+		step=1,
+		url='https://example.org',
+		title='List',
+		scroll={'y': 0, 'viewport_height': 800, 'page_height': 800, 'pixels_above': 0, 'pixels_below': 0},
+		visible_text='List',
+		links=[],
+		candidates={'CLICK': [link, tab], 'TYPE_TEXT': [], 'SELECT': [], 'SCROLL_UP': [], 'SCROLL_DOWN': []},
+		tabs=[],
+		can_go_back=False,
+		is_pdf=False,
+		state_error=None,
+		fingerprint='fp-href',
+	)
+	run = SubgoalRun(
+		id='sg1',
+		identity='id',
+		params=DelegateSubgoalParams(objective='打开详情', completion='详情已打开', reason='查看'),
+		max_actions=10,
+		started_step=1,
+		start_url='https://example.org',
+		start_site='example.org',
+	)
+	q_full = decision.build_questions(obs, run, ['CLICK'], include_operation_href=True)
+	q_compact = decision.build_questions(obs, run, ['CLICK'], include_operation_href=False)
+	assert 'https://example.org/item?token=abc' in q_full['operation']['criteria']['CLICK']['current_targets'][0]
+	assert 'https://example.org/item?token=abc' not in q_compact['operation']['criteria']['CLICK']['current_targets'][0]
+	# Full href MUST remain intact inside click_target.criteria!
+	assert 'https://example.org/item?token=abc' in q_compact['click_target']['criteria']['10']['element']
+
+
+def test_wave_a2_newly_appeared_gating_and_bounded_vision_icon_quota():
+	from browser_use.agent.jev.service import _newly_appeared_click_keys
+
+	def make_obs(keys: list[str], *, url: str = 'https://example.org/p', scroll_y: int = 0) -> Observation:
+		return Observation(
+			step=1,
+			url=url,
+			title='T',
+			scroll={'y': scroll_y, 'viewport_height': 800, 'page_height': 2000, 'pixels_above': scroll_y, 'pixels_below': 1200},
+			visible_text='T',
+			links=[],
+			candidates={
+				'CLICK': [Candidate(key=k, kind='element', role='button', name=f'Btn {k}') for k in keys],
+				'TYPE_TEXT': [],
+				'SELECT': [],
+				'SCROLL_UP': [],
+				'SCROLL_DOWN': [],
+			},
+			tabs=[],
+			can_go_back=False,
+			is_pdf=False,
+			state_error=None,
+			fingerprint=f'fp-{len(keys)}-{scroll_y}',
+		)
+
+	run = SubgoalRun(
+		id='sg1',
+		identity='id',
+		params=DelegateSubgoalParams(objective='点击菜单项', completion='菜单项已点击', reason='操作'),
+		max_actions=10,
+		started_step=1,
+		start_url='https://example.org/p',
+		start_site='example.org',
+	)
+	prev = make_obs([str(i) for i in range(1, 21)])
+	# Popover opens: +4 items, 0 removed -> accepted
+	popover = make_obs([str(i) for i in range(1, 25)])
+	assert _newly_appeared_click_keys(prev, popover, run) == {'21', '22', '23', '24'}
+	# Scrolled down -> rejected
+	scrolled = make_obs([str(i) for i in range(1, 25)], scroll_y=300)
+	assert _newly_appeared_click_keys(prev, scrolled, run) == set()
+	# Modal close / tab switch: >10 removed -> rejected
+	switched = make_obs([str(i) for i in range(15, 25)])
+	assert _newly_appeared_click_keys(prev, switched, run) == set()
+
+	# Vision icon boost is capped at _VISION_ICON_BOOST_QUOTA (20) and preserves named goal matches first
+	goal_btn = Candidate(key='goal', kind='element', role='button', name='打开菜单')
+	dialog_icons = [
+		Candidate(key=f'd{i}', kind='element', role='button', name='', dialog_key='dlg1', context={'unlabeled': 'icon'})
+		for i in range(5)
+	]
+	plain_icons = [
+		Candidate(key=f'p{i}', kind='element', role='button', name='', context={'unlabeled': 'icon'}) for i in range(30)
+	]
+	filler_named = [Candidate(key=f'n{i}', kind='element', role='button', name=f'其他按钮{i}') for i in range(10)]
+	targets = filler_named + plain_icons + dialog_icons + [goal_btn]
+	ranked = decision.ranked_target_indices(targets, decision.subgoal_terms(run), vision=True)
+	ranked_keys = [targets[i].key for i in ranked]
+	assert ranked_keys[0] == 'goal'
+	# All 5 dialog icons boosted ahead of filler_named, total boosted icons bounded to 20 (5 dialog + 15 plain)
+	top_icons = [k for k in ranked_keys[:21] if k.startswith(('d', 'p'))]
+	assert len(top_icons) == 20 and all(f'd{i}' in top_icons for i in range(5))
+
+
+async def test_wave_a2_semantic_icon_hints_safe_allowlist_and_fixed_popover_not_pruned(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/wave-a2-dom',
+		"""
+		<div style="display:flex;gap:8px;margin-bottom:12px">
+			<button id="b-poll" type="button" data-tooltip="投票" style="width:32px;height:32px"><svg width="16" height="16"></svg></button>
+			<button id="b-topic" type="button" style="width:32px;height:32px"><svg width="16" height="16"><use xlink:href="#icon-topic"></use></svg></button>
+			<button id="b-emo" type="button" style="width:32px;height:32px"><i class="woo-font--emoticon"></i></button>
+			<button id="b-junk" type="button" class="woo-box-flex s7K4YLGp" style="width:32px;height:32px"><i class="forbidden-99"></i></button>
+		</div>
+		<div id="card" onclick="window.cardClicked=true" style="width:260px;height:140px;border:1px solid #ccc;padding:12px;position:relative">
+			<a href="/author" style="display:inline-block;width:60px;height:20px">作者</a>
+			<a href="/tag" style="display:inline-block;width:60px;height:20px">标签</a>
+			<p>卡片主体文字区域</p>
+		</div>
+		<section id="media-card" onclick="window.mediaClicked=true" style="width:200px;height:220px;border:1px solid #aaa">
+			<canvas width="180" height="160" style="display:block;width:180px;height:160px;background:#eef"></canvas>
+			<a href="/u1" style="display:inline-block;width:60px;height:20px">博主</a>
+			<button type="button" style="width:50px;height:20px">赞</button>
+		</section>
+		<div style="width:120px;height:40px;overflow:hidden;border:1px solid #999;margin-top:12px">
+			<button id="fixed-btn" type="button" style="position:fixed;left:420px;top:240px;width:90px;height:32px">固定浮层按钮</button>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	clicks = obs.candidates['CLICK']
+	hints = {c.context.get('icon_hint') for c in clicks if c.context.get('icon_hint')}
+	assert '投票' in hints
+	assert 'topic' in hints
+	assert 'emoticon' in hints
+	assert not any(bad in hints for bad in ('woo-box-flex', 's7K4YLGp', 'forbidden', 'forbidden-99'))
+	# Clickable text card AND clickable media-only card (<85% inner control coverage) MUST be preserved!
+	ids = {summary.dom_state.selector_map[c.index].attributes.get('id') for c in clicks if c.index is not None}
+	assert {'card', 'media-card'} <= ids
+	# Fixed-position button inside overflow:hidden ancestor MUST survive extended pruning!
+	pruned, _ = await pruning.prune_click_targets(jev_browser, summary, obs, 50, enabled=True, budget_ms=500)
+	assert any(c.name == '固定浮层按钮' for c in pruned)
+
+
+async def test_wave_a2_loop_retry_refused_allows_single_vision_escalation(jev_browser, httpserver, tmp_path):
+	from browser_use.agent.jev.views import DelegateSubgoalParamsSmart
+
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		screenshot_policy='smart',
+		body='<button type="button">图标按钮</button>',
+	)
+	try:
+		p1 = DelegateSubgoalParamsSmart(
+			objective='点击图标',
+			completion='弹窗打开',
+			reason='第一次尝试',
+			screenshot_required=False,
+			screenshot_reason='先纯文本',
+		)
+		# Simulate two consecutive text-only loop handbacks with the same goal
+		executor.runs[-1].params = p1
+		executor.runs[-1].vision = False
+		executor.runs[-1].status = 'handed_back'
+		executor.runs[-1].handback = Handback(reason='loop_repeat', detail='loop 1', step=2)
+		run2 = executor.runs[-1].model_copy(update={'id': 'sg2', 'started_step': 3})
+		executor.runs.append(run2)
+		assert executor.active_run is None
+
+		# Escalating from vision=False -> screenshot_required=True MUST be allowed once!
+		escalated = DelegateSubgoalParamsSmart(
+			objective='点击图标',
+			completion='弹窗打开',
+			reason='切视觉排查图标',
+			review_note='纯文本无法区分图标位置，开启截图定位',
+			screenshot_required=True,
+			screenshot_reason='需要查看图标视觉外观',
+		)
+		res_ok = await executor.delegate(escalated, jev_browser)
+		assert res_ok.error is None
+		assert executor.active_run is not None and executor.active_run.vision is True
+
+		# If the vision run ALSO loops, a subsequent retry MUST be refused!
+		run3 = executor.active_run
+		run3.status = 'handed_back'
+		run3.handback = Handback(reason='loop_repeat', detail='loop 3', step=5)
+		assert executor.active_run is None
+		res_refused = await executor.delegate(escalated, jev_browser)
+		assert res_refused.error is not None and 'loop twice' in res_refused.error
+	finally:
+		await close_driver(agent)

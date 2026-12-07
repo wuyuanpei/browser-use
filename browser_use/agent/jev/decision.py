@@ -201,31 +201,60 @@ def _candidate_terms(text: str) -> set[str]:
 	return terms
 
 
-def ranked_target_indices(targets: list[Candidate], goal_terms: set[str]) -> list[int]:
-	"""Prioritize by PR #5 relevance, preserving input order on ties."""
+_VISION_ICON_BOOST_QUOTA = 20
 
-	def priority(index: int) -> tuple[bool, int, bool]:
+
+def ranked_target_indices(
+	targets: list[Candidate],
+	goal_terms: set[str],
+	*,
+	newly_appeared_keys: Collection[str] | None = None,
+	vision: bool = False,
+) -> list[int]:
+	"""Prioritize by PR #5 relevance plus foreground structure, preserving input order on ties."""
+	boosted_icons: set[int] = set()
+	if vision:
+		icon_indices = [i for i, c in enumerate(targets) if c.context.get('unlabeled') == 'icon']
+		# Prefer icons inside dialogs or grouped toolbars/lists before generic standalone icons, capped by quota.
+		icon_indices.sort(key=lambda i: (targets[i].dialog_key is not None, 'item_position' in targets[i].context), reverse=True)
+		boosted_icons = set(icon_indices[:_VISION_ICON_BOOST_QUOTA])
+
+	def priority(index: int) -> tuple[bool, int, bool, bool]:
 		candidate = targets[index]
 		label = _candidate_terms(f'{candidate.name} {candidate.placeholder or ""}')
 		scope = _candidate_terms(' '.join(candidate.context.values()))
+		foreground = (
+			bool(newly_appeared_keys and candidate.key in newly_appeared_keys)
+			or candidate.dialog_key is not None
+			or candidate.editable
+			or candidate.kind == 'tab'
+		)
 		return (
 			candidate.key == 'page',
 			2 * sum(len(term) for term in label & goal_terms) + len(scope & goal_terms),
-			candidate.editable or candidate.kind == 'tab',
+			foreground,
+			index in boosted_icons,
 		)
 
 	return sorted(range(len(targets)), key=priority, reverse=True)
 
 
-def _limit_targets(targets: list[Candidate], maximum: int, goal_terms: set[str]) -> list[Candidate]:
+def _limit_targets(
+	targets: list[Candidate],
+	maximum: int,
+	goal_terms: set[str],
+	*,
+	newly_appeared_keys: Collection[str] | None = None,
+	vision: bool = False,
+) -> list[Candidate]:
 	if len(targets) <= maximum:
 		return targets
-	selected = ranked_target_indices(targets, goal_terms)[:maximum]
+	selected = ranked_target_indices(targets, goal_terms, newly_appeared_keys=newly_appeared_keys, vision=vision)[:maximum]
 	return [targets[index] for index in sorted(selected)]
 
 
-def _operation_target(candidate: Candidate) -> str:
-	label = candidate.element()
+def _operation_target(candidate: Candidate, *, include_href: bool = True) -> str:
+	label = candidate.element(include_href=include_href)
 	notes: list[str] = []
 	if candidate.editable and candidate.states.get('focused'):
 		notes.append('editable and already focused')
@@ -248,11 +277,24 @@ def matching_offscreen_clicks(obs: Observation, run: SubgoalRun) -> list[Candida
 
 
 def select_targets(
-	obs: Observation, run: SubgoalRun, offered: list[Operation], registered_actions: Collection[str] | None, maximum: int
+	obs: Observation,
+	run: SubgoalRun,
+	offered: list[Operation],
+	registered_actions: Collection[str] | None,
+	maximum: int,
+	*,
+	newly_appeared_keys: Collection[str] | None = None,
+	vision: bool = False,
 ) -> dict[str, list[Candidate]]:
 	goal_terms = subgoal_terms(run)
 	return {
-		op: _limit_targets(_targets(obs, op, registered_actions), maximum, goal_terms)
+		op: _limit_targets(
+			_targets(obs, op, registered_actions),
+			maximum,
+			goal_terms,
+			newly_appeared_keys=newly_appeared_keys if op == 'CLICK' else None,
+			vision=vision if op == 'CLICK' else False,
+		)
 		for op in offered
 		if op in TARGET_OPERATIONS
 	}
@@ -269,6 +311,7 @@ def build_questions(
 	enter_field: Candidate | None = None,
 	vision: PreparedImage | bool | None = None,
 	selected_targets: dict[str, list[Candidate]] | None = None,
+	include_operation_href: bool = True,
 ) -> dict[str, dict[str, Any]]:
 	params = run.params
 	if selected_targets is None:
@@ -316,7 +359,10 @@ def build_questions(
 			continue
 		targets = selected_targets[op]
 		if op in ('CLICK', 'TYPE_TEXT', 'SELECT'):
-			criteria[op] = {'description': description, 'current_targets': [_operation_target(c) for c in targets]}
+			criteria[op] = {
+				'description': description,
+				'current_targets': [_operation_target(c, include_href=include_operation_href) for c in targets],
+			}
 		target_rules = [f'Operation: {op}', wording.TARGET_RULES]
 		if op == 'TYPE_TEXT':
 			target_rules.append(wording.TYPE_TEXT_TARGET_RULE)

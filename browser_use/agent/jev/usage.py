@@ -62,6 +62,8 @@ class UsageLedger:
 		self.cost = token_cost
 		self.trace = trace
 		self.cursor = len(token_cost.usage_history)
+		self._in_flight = 0
+		self._claimed_ids: set[int] = set()
 		self.vision_requests = 0
 		self.vision_rejections = 0
 		self.vision_disabled: dict[str, int] | None = None
@@ -110,25 +112,41 @@ class UsageLedger:
 		)
 
 	async def sync_other(self, step: int):
+		if self._in_flight > 0:
+			return
 		entries = self.cost.usage_history
 		if self.cursor > len(entries):
 			self.cursor = 0
+			self._claimed_ids.clear()
 		pending = entries[self.cursor :]
 		self.cursor = len(entries)
+		claimed_ids = self._claimed_ids
+		self._claimed_ids = set()
 		for entry in pending:
-			await self._record_llm('other', entry.model, entry.usage, step, None, True, None, 1)
+			if id(entry) not in claimed_ids:
+				await self._record_llm('other', entry.model, entry.usage, step, None, True, None, 1)
 
 	async def _claim_usage(self, step: int, model: str, usage: ChatInvokeUsage | None):
-		# Claim this response's entry. Unrelated calls still belong to 'other'.
+		# Claim this response's entry. While another tracked call is in flight, defer flushing
+		# unclaimed entries to 'other' so concurrent helpers are never misattributed.
 		entries = self.cost.usage_history
+		if self.cursor > len(entries):
+			self.cursor = 0
+			self._claimed_ids.clear()
 		pending = entries[self.cursor :]
-		self.cursor = len(entries)
 		claimed = False
 		for entry in reversed(pending):
-			if not claimed and usage is not None and entry.model == model and entry.usage == usage:
+			if not claimed and id(entry) not in self._claimed_ids and usage is not None and entry.model == model and entry.usage == usage:
+				self._claimed_ids.add(id(entry))
 				claimed = True
-			else:
-				await self._record_llm('other', entry.model, entry.usage, step, None, True, None, 1)
+				break
+		if self._in_flight == 0:
+			self.cursor = len(entries)
+			claimed_ids = self._claimed_ids
+			self._claimed_ids = set()
+			for entry in reversed(pending):
+				if id(entry) not in claimed_ids:
+					await self._record_llm('other', entry.model, entry.usage, step, None, True, None, 1)
 
 	async def record_format_error(
 		self,
@@ -154,15 +172,19 @@ class UsageLedger:
 	):
 		await self.sync_other(step)
 		start = monotonic()
+		self._in_flight += 1
 		try:
 			response = await llm.ainvoke(messages, **kwargs)
 		except ModelOutputFormatError as error:
+			self._in_flight -= 1
 			if role != 'planner' or not _planner_feedback_scope.get():
 				await self.record_format_error(step, role, llm.model, error, start=start, attempt=attempt)
 			raise
 		except BaseException as exc:
+			self._in_flight -= 1
 			await self._record_llm(role, llm.model, None, step, start, False, type(exc).__name__, attempt)
 			raise
+		self._in_flight -= 1
 		await self._claim_usage(step, llm.model, response.usage)
 		await self._record_llm(role, llm.model, response.usage, step, start, True, None, attempt)
 		return response

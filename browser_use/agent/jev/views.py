@@ -359,6 +359,8 @@ class ActionRecord(JevModel):
 	url_before: str
 	state_before: str | None = None
 	state_after: str | None = None
+	progress_before: str | None = Field(default=None, exclude=True)
+	progress_after: str | None = Field(default=None, exclude=True)
 	target_signature: str | None = None
 	status: ActionStatus = 'predicted'
 	error: str | None = None

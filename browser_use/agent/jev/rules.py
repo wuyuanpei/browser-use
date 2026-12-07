@@ -132,7 +132,7 @@ def risky_effect(role: str, name: str, extra_labels: list[str] | None = None) ->
 					or remainder[0].isspace()
 					or unicodedata.category(remainder[0]).startswith('P')
 				):
-					if remainder and _NON_SUBMISSION_SUFFIX.fullmatch(remainder):
+					if effect != 'delete' and remainder and _NON_SUBMISSION_SUFFIX.fullmatch(remainder):
 						return None
 					return effect
 	if _SETTING_NAME.fullmatch(normalized):

@@ -90,7 +90,7 @@ _NO_PROGRESS_STOPS = frozenset(
 _LOOP_HANDBACKS = frozenset({'loop_revisit', 'loop_repeat', 'repeated_action', 'no_effect'})
 _VISION_REQUEST_CHAR_BUDGET = 55_000
 _INCREMENT_CONTROL = re.compile(
-	r'^(?:[+−-]|加|减)$|下一页|上一页|展开|更多|撤销|重做|\b(?:next|prev(?:ious)?|more|undo|redo)\b', re.I
+	r'^(?:[+−<>‹›«»-]|加|减)$|下一页|上一页|展开|更多|撤销|重做|\b(?:next|prev(?:ious)?|more|undo|redo)\b', re.I
 )
 
 
@@ -181,8 +181,14 @@ def _newly_appeared_click_keys(previous: Observation | None, obs: Observation, r
 	return added
 
 
-def _cycle_period(states: list[str | None], intents: Sequence[tuple[str, str | None, str | None]] | None = None) -> int | None:
-	for period in range(1, LOOP_MAX_PERIOD + 1):
+def _cycle_period(
+	states: list[str | None],
+	intents: Sequence[tuple[str, str | None, str | None]] | None = None,
+	*,
+	min_period: int = 1,
+	require_distinct_intents: bool = False,
+) -> int | None:
+	for period in range(min_period, LOOP_MAX_PERIOD + 1):
 		action_count = period * (LOOP_CYCLE_REPEATS - 1)
 		tail = states[-action_count - 1 :]
 		if len(tail) != action_count + 1 or None in tail or tail[:-period] != tail[period:]:
@@ -190,6 +196,8 @@ def _cycle_period(states: list[str | None], intents: Sequence[tuple[str, str | N
 		if intents is not None:
 			steps = intents[-action_count:]
 			if len(steps) != action_count or steps[:-period] != steps[period:]:
+				continue
+			if require_distinct_intents and len(set(steps[:period])) < 2:
 				continue
 			operations = {op for op, _, _ in steps}
 			# Saving and waiting can make progress without changing the visible page. Scrolling
@@ -200,16 +208,28 @@ def _cycle_period(states: list[str | None], intents: Sequence[tuple[str, str | N
 	return None
 
 
+def _state_chain(actions: list[ActionRecord], *, progress: bool = False) -> list[str | None]:
+	before_attr, after_attr = ('progress_before', 'progress_after') if progress else ('state_before', 'state_after')
+	states = [getattr(actions[0], before_attr)]
+	for action in actions:
+		if states[-1] != getattr(action, before_attr):
+			states[-1] = None
+		states.append(getattr(action, after_attr))
+	return states
+
+
 def _action_cycle(actions: list[ActionRecord]) -> int | None:
 	if not actions:
 		return None
-	states = [actions[0].state_before]
-	for action in actions:
-		if states[-1] != action.state_before:
-			states[-1] = None
-		states.append(action.state_after)
 	intents = [(action.operation, action.target_signature, action.text) for action in actions]
-	period = _cycle_period(states, intents)
+	period = _cycle_period(_state_chain(actions, progress=False), intents, min_period=1)
+	if period is None:
+		# For genuine multi-step cycles (period >= 2 with >= 2 distinct intents), ignore ticking counters/timers
+		# while preserving exact values/URLs. Degenerate single-button repeats stay on raw evidence_key so
+		# pagination / increment buttons (Next, Next, Next, Next) are never falsely flagged.
+		period = _cycle_period(
+			_state_chain(actions, progress=True), intents, min_period=2, require_distinct_intents=True
+		)
 	if period is None:
 		return None
 	pattern = actions[-period * (LOOP_CYCLE_REPEATS - 1) :]
@@ -223,11 +243,20 @@ def _action_cycle(actions: list[ActionRecord]) -> int | None:
 def _intent_target(target: Candidate | None) -> str | None:
 	if target is None:
 		return None
-	return f'{target.role}|{target.name}' if target.name else f'key:{target.key}'
+	base = f'{target.role}|{target.name}' if target.name else f'key:{target.key}'
+	ctx = '|'.join(
+		f'{k}={v}' for k in ('row', 'table_row', 'table_column', 'item_position') if (v := target.context.get(k))
+	)
+	return f'{base}|{ctx}' if ctx else base
 
 
 def _repeated_intent(
-	actions: list[ActionRecord], operation: Operation, target: str | None, text: str | None
+	actions: list[ActionRecord],
+	operation: Operation,
+	target: str | None,
+	text: str | None,
+	*,
+	target_name: str | None = None,
 ) -> list[ActionRecord]:
 	if operation not in ('CLICK', 'SELECT', 'PRESS_ENTER', 'TYPE_TEXT'):
 		return []
@@ -241,14 +270,26 @@ def _repeated_intent(
 		return []
 
 	match_numbers = {action.n for action in matches}
-	seen = set()
-	revisits = 0
-	for action in actions:
-		seen.add(action.state_before)
-		if action.n in match_numbers and action.state_after is not None and action.state_after in seen:
-			revisits += 1
-		seen.add(action.state_after)
-	return matches if revisits >= 2 else []
+
+	def _count_revisits(before_attr: str, after_attr: str) -> int:
+		seen: set[str | None] = set()
+		revisits = 0
+		for action in actions:
+			before = getattr(action, before_attr)
+			after = getattr(action, after_attr)
+			if before is not None:
+				seen.add(before)
+			if action.n in match_numbers and after is not None and after in seen:
+				revisits += 1
+			if after is not None:
+				seen.add(after)
+		return revisits
+
+	if _count_revisits('state_before', 'state_after') >= 2:
+		return matches
+	if not (target_name and _INCREMENT_CONTROL.search(target_name)) and _count_revisits('progress_before', 'progress_after') >= 2:
+		return matches
+	return []
 
 
 def _stalled_actions(actions: list[ActionRecord], limit: int) -> list[ActionRecord]:
@@ -326,6 +367,7 @@ class JevExecutor:
 		self._seen_evidence: set[str] = set()
 		self._confidence_rechecked: set[str] = set()
 		self._evidence_key: str | None = None
+		self._progress_state_key: str | None = None
 		self._last_candidate_audit: list[CandidateOmission] = []
 		self._last_candidate_limit_omitted: int = 0
 		self._last_rich_text_format: str | None = None
@@ -975,6 +1017,12 @@ class JevExecutor:
 			numbers = [action.n for action in executed[-period * (LOOP_CYCLE_REPEATS - 1) :]]
 			self.trace.write('loop_detected', self.step, run_id=run.id, kind='loop_revisit', period=period, actions=numbers)
 			return 'loop_revisit', f'The page keeps returning to the same evidence in a {period}-action cycle.'
+		discarded = sum(1 for action in run.actions if action.status == 'discarded')
+		if discarded >= 3:
+			return (
+				'observation_changed',
+				f'System1 had {discarded} predicted actions discarded before dispatch in this subgoal. Review the current page.',
+			)
 		if len(executed) >= run.max_actions:
 			return 'action_budget', f'The action budget of this subgoal ({run.max_actions}) is used up. Review the result.'
 		return None
@@ -1064,7 +1112,13 @@ class JevExecutor:
 
 	def _loop_repeat(self, run: SubgoalRun, choice: decision.Decision, text: str | None) -> Stop | None:
 		target = _intent_target(choice.target)
-		matches = _repeated_intent(run.executed_actions, choice.operation, target, text)
+		matches = _repeated_intent(
+			run.executed_actions,
+			choice.operation,
+			target,
+			text,
+			target_name=choice.target.name if choice.target else None,
+		)
 		if matches:
 			self.trace.write(
 				'loop_detected',
@@ -1800,6 +1854,7 @@ class JevExecutor:
 		self.last_observation = obs
 		self.observations = [*self.observations[-11:], obs]
 		key = self._evidence_key = state.evidence_key(obs)
+		self._progress_state_key = state.progress_state_key(obs) if not obs.state_error else None
 		if not obs.state_error:
 			sensitive = collect_sensitive_data_values(self.agent.sensitive_data or {})
 			_track_progress(run, redact_sensitive_string(obs.visible_text, sensitive))
@@ -2061,6 +2116,7 @@ class JevExecutor:
 			fingerprint_before=obs.fingerprint,
 			url_before=obs.url,
 			state_before=self._evidence_key,
+			progress_before=self._progress_state_key,
 			target_signature=_intent_target(target),
 		)
 		run.actions.append(record)
@@ -2260,6 +2316,7 @@ class JevExecutor:
 		target = self._record_target
 		record.url_after = obs.url
 		record.state_after = self._evidence_key if not obs.state_error else None
+		record.progress_after = self._progress_state_key if not obs.state_error else None
 		if record.operation in ('SCROLL_UP', 'SCROLL_DOWN'):
 			effect = state.scroll_effect(previous, obs, target)
 			record.scroll_effect = effect

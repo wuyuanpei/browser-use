@@ -142,17 +142,25 @@ def risky_effect(role: str, name: str, extra_labels: list[str] | None = None) ->
 	return None
 
 
+def is_multiline_document_editor(field: Candidate) -> bool:
+	return (field.rich_text or field.tag == 'textarea') and (
+		field.tag in {'body', 'html'} or (field.rect is not None and field.rect['h'] >= _MULTILINE_EDITOR_MIN_HEIGHT)
+	)
+
+
 def enter_effect(field: Candidate, click_candidates: list[Candidate]) -> tuple[str, Candidate] | None:
 	"""Find the control whose effect Enter in this form or editor can trigger."""
+	if is_multiline_document_editor(field):
+		return None
 	if field.form_key is not None:
-		controls = [c for c in click_candidates if c.form_key == field.form_key and c.risky_effect]
+		if field.rich_text or field.tag == 'textarea':
+			# Compact <form><textarea> / chat boxes can trigger a Send button on Enter, but not Publish/Submit.
+			controls = [c for c in click_candidates if c.form_key == field.form_key and c.risky_effect == 'send']
+		else:
+			controls = [c for c in click_candidates if c.form_key == field.form_key and c.risky_effect]
 		controls.sort(key=lambda c: not c.is_submit)
 	else:
-		if field.rich_text and (
-			field.tag in {'body', 'html'} or (field.rect is not None and field.rect['h'] >= _MULTILINE_EDITOR_MIN_HEIGHT)
-		):
-			return None
-		allowed = {'send'} if field.rich_text else SEND_EFFECTS
+		allowed = {'send'} if (field.rich_text or field.tag == 'textarea') else SEND_EFFECTS
 		controls = [c for c in click_candidates if c.dialog_key == field.dialog_key and c.risky_effect in allowed]
 	for control in controls:
 		if control.risky_effect:

@@ -604,17 +604,20 @@ def _rgb_color_name(r: int, g: int, b: int) -> str:
 
 
 async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNode) -> str | None:
-	"""Read a concise, bounded summary of inline formatting runs and lists inside a rich-text editor."""
+	"""Read a concise, bounded summary of inline formatting runs, links, and lists inside a rich-text editor."""
 	raw = await _read_node_value(
 		browser,
 		node,
 		"""function() {
 			if (!this.isConnected) return null;
 			const root = this;
-			const rootStyle = getComputedStyle(root);
+			const doc = root.ownerDocument || document;
+			const win = doc.defaultView || window;
+			const rootStyle = win.getComputedStyle(root);
 			const rootColor = rootStyle.color || '';
 			const rootSize = rootStyle.fontSize || '';
-			const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+			const rootFont = (rootStyle.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim();
+			const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
 			const runs = [];
 			let visited = 0;
 			let totalChars = 0;
@@ -627,17 +630,21 @@ async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNo
 				const el = tn.parentElement;
 				if (!el) continue;
 				if (el.closest('li')) continue;
-				const cs = getComputedStyle(el);
+				const cs = win.getComputedStyle(el);
 				const fw = parseInt(cs.fontWeight, 10);
 				const bold = (!isNaN(fw) && fw >= 600) || cs.fontWeight === 'bold' || Boolean(el.closest('b, strong'));
 				const italic = cs.fontStyle === 'italic' || cs.fontStyle === 'oblique' || Boolean(el.closest('i, em'));
 				const color = cs.color && cs.color !== rootColor ? cs.color : '';
 				const size = cs.fontSize && cs.fontSize !== rootSize ? cs.fontSize : '';
+				const ff = (cs.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim();
+				const font = ff && ff !== rootFont ? ff : '';
+				const anchor = el.closest('a[href]');
+				const link = anchor ? (anchor.getAttribute('href') || '').trim().slice(0, 80) : '';
 				const last = runs[runs.length - 1];
-				if (last && last.b === bold && last.i === italic && last.c === color && last.s === size) {
+				if (last && last.b === bold && last.i === italic && last.c === color && last.s === size && last.f === font && last.l === link) {
 					last.t += txt;
 				} else {
-					runs.push({b: bold, i: italic, c: color, s: size, t: txt});
+					runs.push({b: bold, i: italic, c: color, s: size, f: font, l: link, t: txt});
 				}
 				totalChars += txt.length;
 			}
@@ -655,7 +662,7 @@ async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNo
 	runs = data.get('runs') or []
 	ul = data.get('ul') or []
 	ol = data.get('ol') or []
-	has_styled = any(r.get('b') or r.get('i') or r.get('c') or r.get('s') for r in runs)
+	has_styled = any(r.get('b') or r.get('i') or r.get('c') or r.get('s') or r.get('f') or r.get('l') for r in runs)
 	if not has_styled and not ul and not ol:
 		return None
 	parts: list[str] = []
@@ -670,6 +677,10 @@ async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNo
 			tags.append(f'color={_rgb_color_name(*rgb)}' if rgb else f'color={run["c"]}')
 		if run.get('s'):
 			tags.append(f'size={run["s"]}')
+		if run.get('f'):
+			tags.append(f'font={_short(str(run["f"]), 24)}')
+		if run.get('l'):
+			tags.append(f'link={_short(str(run["l"]), 40)}')
 		label = '+'.join(tags) if tags else 'plain'
 		text = _short(str(run.get('t') or ''), 60)
 		if text:
@@ -1844,13 +1855,18 @@ def _option_text(node: EnhancedDOMTreeNode) -> str:
 
 
 async def selected_option(
-	browser_session: BrowserSession, node: EnhancedDOMTreeNode, *, live: bool = False
-) -> tuple[int, str] | None:
+	browser_session: BrowserSession,
+	node: EnhancedDOMTreeNode,
+	*,
+	live: bool = False,
+	include_value: bool = False,
+) -> tuple[int, str] | tuple[int, str, str] | None:
 	"""Read the one-based selection, allowing change handlers to settle for verification."""
 	if not live:
 		for ordinal, option in enumerate(_options(node), 1):
 			if _states(option).get('selected'):
-				return ordinal, _option_text(option)
+				text = _option_text(option)
+				return (ordinal, text, option.attributes.get('value') or text) if include_value else (ordinal, text)
 	# Collapsed native selects can omit option AX nodes. Read the DOM property rather
 	# than the selected HTML attribute, which describes the initial selection.
 	try:
@@ -1871,7 +1887,8 @@ async def selected_option(
 							if (waitForChange) await new Promise(resolve => setTimeout(resolve, 100));
 							if (!this.isConnected || this.selectedIndex < 0) return null;
 							const index = this.selectedIndex;
-							return [index + 1, this.options[index].text];
+							const opt = this.options[index];
+							return [index + 1, opt.text, opt.value];
 						}
 					""",
 					'arguments': [{'value': live}],
@@ -1881,8 +1898,13 @@ async def selected_option(
 				session_id=cdp.session_id,
 			)
 			value = result['result'].get('value')
-			if isinstance(value, list) and len(value) == 2:
-				return int(value[0]), ' '.join(str(value[1]).split())
+			if isinstance(value, list) and len(value) >= 2:
+				ordinal = int(value[0])
+				text = ' '.join(str(value[1]).split())
+				if include_value:
+					opt_val = str(value[2]) if len(value) >= 3 and value[2] is not None else text
+					return ordinal, text, opt_val
+				return ordinal, text
 		finally:
 			await cdp.cdp_client.send.Runtime.releaseObject(params={'objectId': object_id}, session_id=cdp.session_id)
 	except Exception as exc:
@@ -2044,6 +2066,32 @@ def _viewport_rect(node: EnhancedDOMTreeNode, width: int, height: int) -> dict[s
 	return {'x': left, 'y': top, 'w': right - left, 'h': bottom - top}
 
 
+def _rich_text_value(node: EnhancedDOMTreeNode, limit: int = 120) -> str:
+	"""Extract bounded visible text inside a contenteditable node, skipping aria-hidden/placeholder nodes."""
+	parts: list[str] = []
+	chars = 0
+	visited = 0
+	stack = list(reversed(node.children))
+	while stack and visited < 200 and chars < limit + 16:
+		cur = stack.pop()
+		visited += 1
+		if cur.tag_name == '#text':
+			cleaned = re.sub(r'[\u200b-\u200d\ufeff]', '', cur.node_value or '')
+			if cleaned.strip():
+				parts.append(cleaned)
+				chars += len(cleaned)
+			continue
+		attrs = cur.attributes
+		if attrs.get('aria-hidden') == 'true' or 'hidden' in attrs:
+			continue
+		classes = attrs.get('class', '').lower()
+		if 'placeholder' in classes:
+			continue
+		if cur.children:
+			stack.extend(reversed(cur.children))
+	return ' '.join(' '.join(parts).split())[:limit]
+
+
 def _element(
 	index: int,
 	node: EnhancedDOMTreeNode,
@@ -2070,9 +2118,10 @@ def _element(
 			or kind in _TEXT_INPUTS
 			or states.get('editable')
 			or content_editable
-			or (tag != 'select' and role in {'textbox', 'searchbox', 'combobox'})
+			or (tag != 'select' and role in {'textbox', 'searchbox'})
 		)
 	)
+	rich_text = editable and tag not in {'input', 'textarea'} and bool(content_editable or states.get('editable'))
 	try:
 		href = urljoin(url, attrs['href']) if attrs.get('href') else None
 	except ValueError:
@@ -2087,6 +2136,11 @@ def _element(
 			name = f'{title} (iframe body)' if title else 'iframe body'
 	if editable and (hint := _field_hint(node, name, placeholder)):
 		context['field_hint'] = hint
+	field_value: str | None = None
+	if tag in {'textarea', 'input'}:
+		field_value = '***' if kind == 'password' else attrs.get('value', '')[:120]
+	elif rich_text:
+		field_value = _rich_text_value(node)
 	return Candidate(
 		key=str(index),
 		kind='element',
@@ -2095,7 +2149,7 @@ def _element(
 		name=name,
 		tag=tag,
 		input_type=kind,
-		value=('***' if kind == 'password' else attrs.get('value', '')[:120]) if tag in {'textarea', 'input'} else None,
+		value=field_value,
 		states=states,
 		placeholder=placeholder,
 		aria_label=attrs.get('aria-label'),
@@ -2104,7 +2158,7 @@ def _element(
 		rect=_viewport_rect(node, width, height),
 		click_path=(id(node), *(id(parent) for parent in _control_ancestors(node))),
 		editable=editable,
-		rich_text=editable and tag not in {'input', 'textarea'} and bool(content_editable or states.get('editable')),
+		rich_text=rich_text,
 		is_submit=rules.is_ordinary_submit(tag, kind, attrs.get('type'), bool(form_key or 'form' in attrs)),
 		risky_effect=rules.risky_effect(role, name, settings.risky_action_labels)
 		if settings.checks.mode('risky_action') != 'off'

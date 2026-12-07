@@ -1886,9 +1886,22 @@ class DefaultActionWatchdog(BaseWatchdog):
 							// Keep the existing caret here so the editor's active typing format survives.
 							if (!tail.toString()) return true;
 						}
-						// Collapse onto the deepest trailing text leaf (or empty block <br>) so virtual-DOM
-						// editors (DraftJS/Slate/Lexical/ProseMirror) resolve the caret to the true end
-						// instead of snapping an outer-container offset back to 0.
+						// Collapse onto the deepest trailing text leaf (or empty block <br> or empty inline formatting tag)
+						// so virtual-DOM editors (DraftJS/Slate/Lexical/ProseMirror) resolve the caret to the true end
+						// and preserve active formatting tags without entering void/widget nodes.
+						const isVoidOrWidget = (el) => (
+							!el || el.nodeType !== Node.ELEMENT_NODE || !el.isContentEditable
+							|| el.getAttribute('contenteditable') === 'false'
+							|| el.hasAttribute('data-slate-void')
+							|| el.classList.contains('ProseMirror-widget')
+							|| el.classList.contains('ql-ui')
+						);
+						const isEditableFormattingLeaf = (el) => {
+							if (isVoidOrWidget(el) || el === this) return false;
+							const tag = el.tagName;
+							if (['B', 'STRONG', 'I', 'EM', 'U', 'S', 'DEL', 'MARK', 'FONT', 'SUB', 'SUP', 'CODE'].includes(tag)) return true;
+							return tag === 'SPAN' && Boolean(el.getAttribute('style'));
+						};
 						let leaf = this;
 						while (leaf.lastChild) {
 							let child = leaf.lastChild;
@@ -1896,12 +1909,15 @@ class DefaultActionWatchdog(BaseWatchdog):
 								child = child.previousSibling;
 							}
 							if (!child || (child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim())) break;
+							if (child.nodeType === Node.ELEMENT_NODE && isVoidOrWidget(child)) break;
 							leaf = child;
 						}
 						if (leaf.nodeType === Node.TEXT_NODE) {
 							selection.collapse(leaf, leaf.nodeValue.length);
 						} else if (leaf.tagName === 'BR' && leaf.parentNode && this.contains(leaf.parentNode)) {
 							selection.collapse(leaf.parentNode, Array.prototype.indexOf.call(leaf.parentNode.childNodes, leaf));
+						} else if (isEditableFormattingLeaf(leaf)) {
+							selection.collapse(leaf, leaf.childNodes.length);
 						} else {
 							selection.collapse(this, this.childNodes.length);
 						}
@@ -2147,6 +2163,19 @@ class DefaultActionWatchdog(BaseWatchdog):
 						if (restore && selection) {
 							if (!host.contains(doc.activeElement)) host.focus({preventScroll: true});
 							if (!this.contains(selection.anchorNode) || !this.contains(selection.focusNode)) {
+								const isVoidOrWidget = (el) => (
+									!el || el.nodeType !== Node.ELEMENT_NODE || !el.isContentEditable
+									|| el.getAttribute('contenteditable') === 'false'
+									|| el.hasAttribute('data-slate-void')
+									|| el.classList.contains('ProseMirror-widget')
+									|| el.classList.contains('ql-ui')
+								);
+								const isEditableFormattingLeaf = (el) => {
+									if (isVoidOrWidget(el) || el === this) return false;
+									const tag = el.tagName;
+									if (['B', 'STRONG', 'I', 'EM', 'U', 'S', 'DEL', 'MARK', 'FONT', 'SUB', 'SUP', 'CODE'].includes(tag)) return true;
+									return tag === 'SPAN' && Boolean(el.getAttribute('style'));
+								};
 								let leaf = this;
 								while (leaf.lastChild) {
 									let child = leaf.lastChild;
@@ -2154,12 +2183,15 @@ class DefaultActionWatchdog(BaseWatchdog):
 										child = child.previousSibling;
 									}
 									if (!child || (child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim())) break;
+									if (child.nodeType === Node.ELEMENT_NODE && isVoidOrWidget(child)) break;
 									leaf = child;
 								}
 								if (leaf.nodeType === Node.TEXT_NODE) {
 									selection.collapse(leaf, leaf.nodeValue.length);
 								} else if (leaf.tagName === 'BR' && leaf.parentNode && this.contains(leaf.parentNode)) {
 									selection.collapse(leaf.parentNode, Array.prototype.indexOf.call(leaf.parentNode.childNodes, leaf));
+								} else if (isEditableFormattingLeaf(leaf)) {
+									selection.collapse(leaf, leaf.childNodes.length);
 								} else {
 									selection.collapse(this, this.childNodes.length);
 								}
@@ -2204,7 +2236,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 		selected = await send.Runtime.callFunctionOn(
 			params={
 				'objectId': object_id,
-				'functionDeclaration': """async function() {
+				'functionDeclaration': r"""async function() {
 					const doc = this.ownerDocument;
 					await new Promise(resolve => doc.defaultView.requestAnimationFrame(resolve));
 					const selection = doc.getSelection();
@@ -2212,8 +2244,11 @@ class DefaultActionWatchdog(BaseWatchdog):
 						|| selection.isCollapsed || !this.contains(selection.anchorNode) || !this.contains(selection.focusNode)) {
 						return null;
 					}
+					const norm = s => (s || '').replace(/[\u200b-\u200d\ufeff\xa0]/g, ' ').replace(/\s+/g, ' ').trim();
 					const selectedText = selection.getRangeAt(0).toString();
-					return selectedText === this.textContent ? selectedText.length : null;
+					return (selectedText === this.textContent || norm(selectedText) === norm(this.innerText || this.textContent))
+						? selectedText.length
+						: null;
 				}""",
 				'awaitPromise': True,
 				'returnByValue': True,
@@ -2241,9 +2276,17 @@ class DefaultActionWatchdog(BaseWatchdog):
 			session_id=session_id,
 		)
 		values = after.get('result', {}).get('value', [])
-		# Chromium may encode typed spaces as nonbreaking spaces in editable DOM text.
+		# Chromium may encode typed spaces as nonbreaking spaces or insert block newlines in multi-paragraph editors.
+		def _norm_ws(value: str) -> str:
+			return ' '.join(re.sub(r'[\u200b-\u200d\ufeff]', '', value.replace('\xa0', ' ')).split())
+
 		expected = text.replace('\r\n', '\n').replace('\xa0', ' ')
-		if not any(isinstance(value, str) and value.replace('\xa0', ' ') == expected for value in values):
+		expected_norm = _norm_ws(expected)
+		if not any(
+			isinstance(value, str)
+			and (value.replace('\xa0', ' ') == expected or _norm_ws(value) == expected_norm)
+			for value in values
+		):
 			raise BrowserError('The editable target did not keep the complete replacement text.')
 		return selection_length
 

@@ -674,7 +674,7 @@ async def test_collect_completes_required_action_only_after_capture(jev_browser,
 		first = fake.requests[0]
 		assert first['state']['current_subgoal']['pending_apply'] is True
 		assert ('STEP_DONE' in first['questions']['operation']['criteria']) == (mode == 'record')
-		assert run.applied is save and run.handback.reason == 'step_done'
+		assert run.applied is save and run.handback is not None and run.handback.reason == 'step_done'
 		checks = [e['outcome'] for e in _events(tmp_path / 'trace.jsonl') if e['event'] == 'check' and e['name'] == 'completion']
 		assert checks == ([] if save else ['would_block'])
 		if save:
@@ -706,6 +706,7 @@ async def test_collect_saved_between_prediction_and_dispatch_is_noop(jev_browser
 		await executor.collect(jev_browser)
 		agent.state.last_model_output = prediction.model_output
 		await agent._execute_actions()
+		assert agent.state.last_result and agent.state.last_result[-1].long_term_memory is not None
 		assert 'already saved' in agent.state.last_result[-1].long_term_memory
 		await agent._post_process()
 		await agent._finalize(summary)

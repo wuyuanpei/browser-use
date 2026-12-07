@@ -1,4 +1,5 @@
 import json
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -34,9 +35,11 @@ def native_summary():
 
 @pytest.mark.parametrize('mode', ['enforce', 'record'])
 async def test_center_size_growth_preserves_capture_and_deferred_screenshot(monkeypatch, mode):
-	views = [dict(viewport(), centerBackendNodeId=42, centerScroll=[0, below]) for below in (3000, 4800, 5200, 6100)]
-	changed = dict(views[1], text='New line')
-	comparison = state._alignment_attempt(1, views[0], changed, changed['url'])
+	views: list[dict[str, Any]] = [
+		dict(viewport(), centerBackendNodeId=42, centerScroll=[0, below]) for below in (3000, 4800, 5200, 6100)
+	]
+	changed: dict[str, Any] = dict(views[1], text='New line')
+	comparison = state._alignment_attempt(1, views[0], changed, str(changed['url']))
 	assert comparison['components'] == ['text']
 	assert comparison['ignored_components'] == ['centerScroll.size']
 	assert comparison['center_scroll'] == {'before': [0, 3000], 'after': [0, 4800]}
@@ -56,7 +59,7 @@ async def test_center_size_growth_preserves_capture_and_deferred_screenshot(monk
 @pytest.mark.parametrize('mode', ['enforce', 'record'])
 @pytest.mark.parametrize('change', ['minor', 'large', 'nan', 'container', 'presence', 'title'])
 async def test_center_position_and_document_drift(monkeypatch, mode, change):
-	views = [dict(viewport(), centerBackendNodeId=42, centerScroll=[0, 3000]) for _ in range(3)]
+	views: list[dict[str, Any]] = [dict(viewport(), centerBackendNodeId=42, centerScroll=[0, 3000]) for _ in range(3)]
 	for n, view in enumerate(views):
 		if change in ('minor', 'large'):
 			top = n * (40 if change == 'minor' else 150)
@@ -68,7 +71,7 @@ async def test_center_position_and_document_drift(monkeypatch, mode, change):
 		elif change == 'presence' and n != 1:
 			view['centerScroll'] = None
 		elif change == 'title':
-			view['title'] += str(n)
+			view['title'] = f'{view["title"]}{n}'
 	read = AsyncMock(side_effect=views)
 	monkeypatch.setattr(state, 'read_visible_text', read)
 	browser = Mock()
@@ -76,7 +79,8 @@ async def test_center_position_and_document_drift(monkeypatch, mode, change):
 	result = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode=mode)
 	if change == 'minor' and mode == 'record':
 		assert result.jev_viewport == views[1] and read.await_count == 2
-		attempts = [result.jev_alignment_drift]
+		assert result.jev_alignment_drift is not None
+		attempts: list[dict[str, Any]] = [result.jev_alignment_drift]
 	else:
 		assert isinstance(result, state.UnalignedState) and read.await_count == 3
 		attempts = result.alignment_attempts
@@ -99,8 +103,9 @@ async def test_links_only_drift_without_center_scroll(monkeypatch, fields):
 	browser = Mock()
 	browser.get_browser_state_summary = AsyncMock(return_value=native_summary())
 	result = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode='record')
-	assert result.jev_viewport == after and result.jev_alignment_drift['components'] == ['links']
-	assert 'center_scroll' not in result.jev_alignment_drift
+	drift = result.jev_alignment_drift
+	assert result.jev_viewport == after and drift is not None and drift['components'] == ['links']
+	assert 'center_scroll' not in drift
 
 
 def test_region_size_remains_in_no_effect_fingerprint_but_diagnostics_do_not_change_alignment():

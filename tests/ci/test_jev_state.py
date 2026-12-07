@@ -44,6 +44,7 @@ async def test_center_scroll_subpixel_threshold_matches_offered_actions(jev_brow
 
 	await jev_browser.navigate_to(serve_page(httpserver, '/small-scroll', '<p>Stationary document</p>'))
 	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	assert summary.jev_viewport is not None
 	for above, below, expected in [
 		(47.5362, 0.4638, (48, 0)),
 		(0, 1.5, (None, None)),

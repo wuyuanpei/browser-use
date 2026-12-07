@@ -868,6 +868,7 @@ async def test_indeterminate_embedded_scroll_uses_visible_evidence(scenario, jev
 		run = executor.runs[-1]
 		assert (await routed(agent)).model_output is not None
 		first = executor.last_observation
+		assert first is not None and first.scroll_observation is not None
 		assert first.scroll_observation.center_embedded
 		assert (first.scroll_observation.center_y is not None) == with_container
 		assert run.actions[-1].target_key == 'page'
@@ -878,18 +879,23 @@ async def test_indeterminate_embedded_scroll_uses_visible_evidence(scenario, jev
 		assert effect.center_delta_y == (0 if with_container else None)
 		if scenario != 'stalled':
 			assert await browser_eval(jev_browser, "document.querySelector('iframe').contentWindow.scrollY") > 0
+		last = executor.last_observation
+		assert last is not None
 		if readable:
-			assert service.state.progress_lines(first.visible_text) != service.state.progress_lines(
-				executor.last_observation.visible_text
-			)
+			assert service.state.progress_lines(first.visible_text) != service.state.progress_lines(last.visible_text)
 		elif not with_container:
-			assert first.visible_text == executor.last_observation.visible_text
+			assert first.visible_text == last.visible_text
 		assert action.page_changed is (False if scenario == 'stalled' else None)
 		assert run.no_effect_streak == int(scenario == 'stalled')
 		if scenario == 'stalled':
 			assert fake.requests[1]['state']['segment_actions'][-1]['page_changed'] is False
 			result = await routed(agent)
-			assert result.model_output is None and run.handback.reason == 'no_effect' and run.no_effect_streak == 2
+			assert (
+				result.model_output is None
+				and run.handback is not None
+				and run.handback.reason == 'no_effect'
+				and run.no_effect_streak == 2
+			)
 			assert all(record.page_changed is False for record in run.executed_actions)
 			handback = result.context_messages[-1].content
 			assert 'page unchanged' in handback and 'scroll effect unknown' not in handback
@@ -912,8 +918,9 @@ async def test_rebuilt_scroll_region_with_increment_name_uses_content_check(jev_
 		assert (await routed(agent)).model_output is None
 		run = executor.runs[-1]
 		action = run.executed_actions[0]
+		assert action.target_key is not None and action.target_label is not None
 		assert action.target_key.startswith('region:') and '更多历史消息' in action.target_label
-		assert action.status == 'executed_ok' and action.scroll_effect.target_delta_y is None
+		assert action.status == 'executed_ok' and action.scroll_effect is not None and action.scroll_effect.target_delta_y is None
 		assert not action.scroll_effect.measurable and action.page_changed is False and run.no_effect_streak == 1
 	finally:
 		await close_driver(agent)

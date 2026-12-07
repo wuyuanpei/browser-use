@@ -162,7 +162,7 @@ async def test_select_fallback_precedence(browser_session, http_server):
 	await browser_session.navigate_to(http_server.url_for('/fallback'))
 	state = await browser_session.get_browser_state_summary(include_screenshot=False)
 	select = next(node for node in state.dom_state.selector_map.values() if node.attributes.get('id') == 'fallback')
-	first, second = [node for node in select.children if node.tag_name == 'option']
+	first, second = (node for node in select.children if node.tag_name == 'option')
 	serializer = DOMTreeSerializer(select)
 	first.snapshot_node = None
 	first.ax_node = None
@@ -170,11 +170,14 @@ async def test_select_fallback_precedence(browser_session, http_server):
 	second.attributes['selected'] = 'false'  # HTML boolean attributes are true by presence.
 	second.ax_node = replace(select.ax_node, properties=[EnhancedAXProperty(name='selected', value=True)])
 	assert second.snapshot_node.option_selected is False
-	assert serializer._extract_select_options(select)['selected'] is None
+	options = serializer._extract_select_options(select)
+	assert options is not None and options['selected'] is None
 	second.snapshot_node = None
 	for signal, expected in [('false', None), ('true', 'B')]:
 		second.ax_node.properties = [EnhancedAXProperty(name='selected', value=signal)]
-		assert serializer._extract_select_options(select)['selected'] == expected
+		options = serializer._extract_select_options(select)
+		assert options is not None and options['selected'] == expected
 	second.ax_node = None
 	first.attributes['selected'] = ''
-	assert serializer._extract_select_options(select)['selected'] == 'B'
+	options = serializer._extract_select_options(select)
+	assert options is not None and options['selected'] == 'B'

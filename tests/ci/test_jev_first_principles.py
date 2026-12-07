@@ -177,8 +177,11 @@ async def test_dispatch_names_frame_editor_from_live_host(jev_browser, httpserve
 		FakeJev(httpserver, [{'operation': 'CLICK', 'target': expected}] * 2)
 		try:
 			out = await routed(agent, execute=False)
-			assert out.model_output and executor._record_target.tag == 'body' and executor._record_target.name == expected
-			node = executor._routed_observation.dom_state.selector_map[executor._record_target.index]
+			target = executor._record_target
+			routed_obs = executor._routed_observation
+			assert out.model_output and target is not None and target.tag == 'body' and target.name == expected
+			assert routed_obs is not None and target.index is not None
+			node = routed_obs.dom_state.selector_map[target.index]
 			edited = await browser_eval(
 				jev_browser,
 				"""new Promise(resolve => {
@@ -198,7 +201,8 @@ async def test_dispatch_names_frame_editor_from_live_host(jev_browser, httpserve
 			await agent._execute_actions()
 			assert await browser_eval(jev_browser, 'document.querySelector("output").textContent') == 'clicked'
 			assert (await routed(agent, execute=False)).model_output
-			assert executor._record_target.tag == 'body' and executor._record_target.name == expected
+			target = executor._record_target
+			assert target is not None and target.tag == 'body' and target.name == expected
 			await browser_eval(jev_browser, "document.querySelector('iframe').title='广告弹窗'")
 			blocked = await executor.on_dispatch(agent)
 			assert blocked and blocked.error == 'The click target text changed before dispatch. Observe the page again.'
@@ -221,8 +225,10 @@ async def test_dispatch_image_link_uses_alt_and_visible_badge(jev_browser, https
 	try:
 		assert (await routed(agent, execute=False)).model_output
 		target = executor._record_target
-		assert target.tag == 'a' and caption in target.name and badge in target.name
-		node = executor._routed_observation.dom_state.selector_map[target.index]
+		routed_obs = executor._routed_observation
+		assert target is not None and target.tag == 'a' and caption in target.name and badge in target.name
+		assert routed_obs is not None and target.index is not None
+		node = routed_obs.dom_state.selector_map[target.index]
 		assert await state.live_click_name(jev_browser, node) == f'{caption} {badge}'
 		if rename:
 			await browser_eval(jev_browser, "document.querySelector('img').alt='今日美食推荐教程'")

@@ -368,6 +368,7 @@ class ActionRecord(JevModel):
 	page_changed: bool | None = None
 	field_value_changed: bool | None = Field(default=None, exclude=True)
 	stalled_click: bool = Field(default=False, exclude=True)
+	capture_saved: bool = Field(default=False, exclude=True)
 	scroll_effect: ScrollEffect | None = None
 	url_after: str | None = None
 	applied: bool = False  # counts as an actual change (D15), set when status becomes executed_ok
@@ -401,6 +402,7 @@ class SubgoalRun(JevModel):
 	start_site: str | None  # registrable_domain(start_url), None for non-http pages
 	actions: list[ActionRecord] = Field(default_factory=list)
 	start_lines: list[str] | None = Field(default=None, exclude=True)
+	start_editor_format: str | None = Field(default=None, exclude=True)
 	new_text: list[str] = Field(default_factory=list)
 	applied: bool = False  # any applied action in this run
 	no_effect_streak: int = 0
@@ -409,7 +411,7 @@ class SubgoalRun(JevModel):
 	vision_decisions: int = 0
 	vision: bool = False
 	vision_at_start: bool = Field(default_factory=lambda data: data['vision'])
-	vision_source: Literal['policy', 'planner'] | None = None
+	vision_source: Literal['policy', 'planner', 'carryover', 'auto'] | None = None
 	vision_reason: str | None = None
 	review_delegation: bool = False
 	screenshot_declared: bool | None = None
@@ -517,6 +519,7 @@ class Observation(JevModel):
 	is_pdf: bool
 	state_error: str | None
 	unselectable_options: int = 0  # options left out because no unique select_dropdown text exists (D30)
+	editor_format: str | None = Field(default=None, exclude=True)
 	fingerprint: str  # 5.9
 
 

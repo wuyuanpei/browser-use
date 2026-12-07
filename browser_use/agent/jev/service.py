@@ -614,11 +614,27 @@ class JevExecutor:
 		smart = params if policy == 'smart' and isinstance(params, DelegateSubgoalParamsSmart) else None
 		declared = smart.screenshot_required if smart else None
 		reason = smart.screenshot_reason if smart else None
-		source: Literal['policy', 'planner'] | None = None
+		source: Literal['policy', 'planner', 'carryover', 'auto'] | None = None
 		if policy == 'always':
 			source = 'policy'
 		elif declared is True:
 			source = 'planner'
+		elif (
+			policy == 'smart'
+			and declared is None
+			and self._vision_disabled is None
+			and previous is not None
+			and previous.vision
+			and params.start_url is None
+			and params.start_tab is None
+			and self.last_observation is not None
+			and any(c.rich_text for c in self.last_observation.candidates.get('TYPE_TEXT', ()))
+			and (
+				self._last_rich_text_field is not None
+				or sum(1 for c in self.last_observation.candidates.get('CLICK', ()) if c.context.get('unlabeled') == 'icon') >= 3
+			)
+		):
+			source = 'carryover'
 		if (
 			previous
 			and previous.handback
@@ -687,6 +703,8 @@ class JevExecutor:
 			if error:
 				return ActionResult(error=error)
 		url = await browser_session.get_current_page_url()
+		if source == 'carryover' and previous is not None and rules.document_key(previous.start_url) != rules.document_key(url):
+			source = None
 		run = SubgoalRun(
 			id=run_id,
 			params=params,
@@ -695,6 +713,7 @@ class JevExecutor:
 			started_step=self.step,
 			start_url=url,
 			start_site=rules.site_of(url),
+			start_editor_format=self.last_observation.editor_format if self.last_observation else self._last_rich_text_format,
 			vision=source is not None,
 			vision_at_start=source is not None,
 			vision_source=source,
@@ -705,8 +724,9 @@ class JevExecutor:
 		)
 		self.runs.append(run)
 		self._last_candidate_limit_omitted = 0
-		self._last_rich_text_format = None
-		self._last_rich_text_field = None
+		if previous is None or rules.document_key(previous.start_url) != rules.document_key(url):
+			self._last_rich_text_format = None
+			self._last_rich_text_field = None
 		previous_reason = previous.handback.reason if previous and previous.handback else None
 		if policy == 'smart':
 			if run.review_delegation and declared is None:
@@ -749,7 +769,22 @@ class JevExecutor:
 		self._summary_tasks = [task for task in self._summary_tasks if not task.done()]
 
 	async def _refresh_rich_text_format(self) -> None:
+		obs = self.last_observation
+		if obs is not None and obs.step == self.step and obs.editor_format:
+			self._last_rich_text_format = obs.editor_format
+			return
 		rt_field = self._last_rich_text_field
+		if rt_field is None and obs is not None and self._routed_observation is not None:
+			rt_candidates = [c for c in obs.candidates.get('TYPE_TEXT', ()) if c.rich_text and c.index is not None]
+			if rt_candidates:
+				primary_rt = max(
+					rt_candidates,
+					key=lambda c: (bool(c.states.get('focused')), (c.rect['w'] * c.rect['h']) if c.rect else 0),
+				)
+				rt_node = self._routed_observation.dom_state.selector_map.get(primary_rt.index) if primary_rt.index is not None else None
+				doc = state.captured_document(self._routed_observation)
+				if rt_node is not None and doc is not None:
+					rt_field = _TypedField(doc, rt_node)
 		if rt_field is None:
 			return
 		captured = state.captured_document(self._routed_observation) if self._routed_observation is not None else None
@@ -803,6 +838,8 @@ class JevExecutor:
 		if run is not None:
 			run.new_evidence = True
 		payload = record.model_dump(include={'url', 'title', 'text', 'links'})
+		if media_stub := self._detect_media_stub(self._routed_observation, page['text']):
+			payload['media_stub'] = media_stub
 
 		async def _summarize() -> None:
 			try:
@@ -831,7 +868,49 @@ class JevExecutor:
 			self._summary_tasks.append(asyncio.create_task(_summarize()))
 		else:
 			await _summarize()
-		return ActionResult(long_term_memory=f'Saved capture {record.id}: {record.url} | {record.title}')
+		return ActionResult(
+			long_term_memory=f'Saved capture {record.id}: {record.url} | {record.title}',
+			metadata={'capture_id': record.id, 'saved_new': True},
+		)
+
+	@staticmethod
+	def _detect_media_stub(summary: BrowserStateSummary | None, visible_text: str) -> dict[str, Any] | None:
+		"""Zero-cost DOM inspection detecting video or multi-slide image carousels for SummaryHelper only."""
+		if summary is None or summary.dom_state is None:
+			return None
+		root = getattr(summary.dom_state, '_root', None)
+		has_video = False
+		large_images = 0
+		if root is not None:
+			stack = [root]
+			visited = 0
+			while stack and visited < 1500:
+				node = stack.pop()
+				visited += 1
+				tag = getattr(node, 'tag_name', None)
+				if tag == 'video':
+					rect = getattr(node, 'absolute_position', None)
+					if rect is None or (rect.width >= 160 and rect.height >= 120):
+						has_video = True
+				elif tag == 'img':
+					rect = getattr(node, 'absolute_position', None)
+					if rect is not None and rect.width >= 200 and rect.height >= 200:
+						large_images += 1
+				children = getattr(node, 'children', None)
+				if children:
+					stack.extend(children)
+		carousel_match = re.search(r'(?<!\d)(?:1|2)\s*/\s*([3-9]|[1-9]\d)(?!\d)', visible_text)
+		has_carousel = carousel_match is not None
+		if not has_video and not has_carousel and large_images < 3:
+			return None
+		stub: dict[str, Any] = {}
+		if has_video:
+			stub['has_video'] = True
+		if has_carousel:
+			stub['carousel_indicator'] = carousel_match.group(0).strip()
+		if large_images >= 2:
+			stub['large_images'] = large_images
+		return stub
 
 	async def capture_browser_state(
 		self, *, include_recent_events: bool, include_screenshot: bool | None = None
@@ -846,6 +925,8 @@ class JevExecutor:
 			include_regions=self.settings.effective_candidate_pipeline != 'pr5',
 			include_screenshot=include_screenshot,
 			alignment_mode=mode,
+			screenshot_format='jpeg',
+			screenshot_quality=self.settings.vision_jpeg_quality,
 		)
 		if isinstance(summary, state.UnalignedState):
 			self.trace.write(
@@ -985,6 +1066,7 @@ class JevExecutor:
 			progress = (
 				url not in self._progress_urls
 				or len(new_lines) >= 2
+				or (obs.editor_format is not None and obs.editor_format != run.start_editor_format)
 				or any(
 					a.status == 'executed_ok' and (a.operation == 'COLLECT' or a.field_value_changed is True)
 					for a in run.executed_actions
@@ -1369,7 +1451,11 @@ class JevExecutor:
 							cdp = await browser.get_or_create_cdp_session(target_id, focus=False)
 							await cdp.cdp_client.send.Target.activateTarget(params={'targetId': target_id})
 						summary.screenshot = await state.capture_deferred_screenshot(
-							browser, summary, include_regions=self.settings.effective_candidate_pipeline != 'pr5'
+							browser,
+							summary,
+							include_regions=self.settings.effective_candidate_pipeline != 'pr5',
+							image_format='jpeg',
+							quality=self.settings.vision_jpeg_quality,
 						)
 					break
 				except TimeoutError:
@@ -2334,6 +2420,8 @@ class JevExecutor:
 			error = result.extracted_content or 'Dropdown selection failed'
 		record.status = 'executed_failed' if error else 'executed_ok'
 		record.error = error
+		if not error and record.operation == 'COLLECT' and isinstance(result.metadata, dict) and result.metadata.get('saved_new') is True:
+			record.capture_saved = True
 		if error and record.operation == 'TYPE_TEXT':
 			record.verified = False
 		if not error and record.operation == 'TYPE_TEXT' and isinstance(index, int):
@@ -2488,8 +2576,10 @@ class JevExecutor:
 					else 'typed text not found in the target'
 				)
 				self._typed_field = None
-		changes = record.operation in ('TYPE_TEXT', 'SELECT', 'PRESS_ENTER') or (
-			record.operation == 'CLICK' and target and target.kind == 'element' and not target.editable
+		changes = (
+			record.operation in ('TYPE_TEXT', 'SELECT', 'PRESS_ENTER')
+			or (record.operation == 'COLLECT' and record.capture_saved)
+			or (record.operation == 'CLICK' and target and target.kind == 'element' and not target.editable)
 		)
 		record.applied = record.status == 'executed_ok' and bool(changes)
 		run.applied = run.applied or record.applied

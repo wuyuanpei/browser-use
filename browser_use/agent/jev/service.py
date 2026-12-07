@@ -106,6 +106,9 @@ def _can_check_scroll_content(effect: ScrollEffect, before: Observation, after: 
 	deltas = (effect.root_delta_y, effect.center_delta_y, effect.target_delta_y)
 	if not all(delta is None or abs(delta) < 5 for delta in deltas):
 		return False
+	# Cross-origin/opaque frames and shadow roots hide inner scroll content from top-level text reads.
+	if any(view.scroll_observation and view.scroll_observation.center_embedded_opaque for view in (before, after)):
+		return False
 	# With no measured outer container, scrolling inside an embedded reader can be invisible to the parent.
 	return effect.center_delta_y is not None or not any(
 		view.scroll_observation and view.scroll_observation.center_embedded for view in (before, after)

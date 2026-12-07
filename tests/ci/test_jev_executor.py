@@ -842,24 +842,54 @@ async def test_cancelled_region_wheels_still_trigger_no_effect(jev_browser, http
 		await close_driver(agent)
 
 
-@pytest.mark.parametrize('scenario', ['stalled', 'bare-reader', 'advancing-reader'])
+@pytest.mark.parametrize(
+	'scenario', ['stalled', 'bare-reader', 'advancing-reader', 'cross-origin-reader', 'opaque-reader', 'shadow-reader']
+)
 async def test_indeterminate_embedded_scroll_uses_visible_evidence(scenario, jev_browser, httpserver, tmp_path):
 	with_container = scenario != 'bare-reader'
 	readable = scenario == 'advancing-reader'
+	cross_origin = scenario == 'cross-origin-reader'
+	opaque_sandbox = scenario == 'opaque-reader'
+	shadow_reader = scenario == 'shadow-reader'
+	opaque_embedded = cross_origin or opaque_sandbox or shadow_reader
 	frame_body = '<p>Opening paragraph</p>'
-	if readable:
+	if readable or cross_origin or opaque_sandbox:
 		frame_body += '<div style="height:65vh"></div><p>Notes from the meeting</p><div style="height:70vh"></div>'
+		if cross_origin or opaque_sandbox:
+			frame_body += '<script>addEventListener("scroll", () => parent.postMessage({frameScrollY: scrollY}, "*"));</script>'
 	elif not with_container:
 		frame_body = '<p style="position:fixed">Opening paragraph</p><div style="height:250vh"></div>'
-	frame_url = serve_page(httpserver, '/embedded-letter', frame_body)
+	if shadow_reader:
+		embedded_tag = '<div id="shadow-host" style="width:100%;height:70vh"></div>'
+	elif opaque_sandbox:
+		embedded_tag = f'<iframe sandbox="allow-scripts" srcdoc="{frame_body.replace(chr(34), "&quot;")}"></iframe>'
+	else:
+		frame_url = serve_page(httpserver, '/embedded-letter', frame_body)
+		if cross_origin:
+			frame_url = frame_url.replace('localhost', '127.0.0.1')
+		embedded_tag = f'<iframe src="{frame_url}"></iframe>'
+	shadow_script = """
+		const shadow = document.getElementById('shadow-host').attachShadow({mode: 'open'});
+		shadow.innerHTML = '<div id="sr" style="height:70vh;overflow-y:auto">'
+			+ '<p>Shadow opening</p><div style="height:200vh"></div><p>Shadow end</p></div>';
+		const sr = shadow.getElementById('sr');
+		sr.addEventListener('scroll', () => { window.__frameScrollY = sr.scrollTop; });
+	"""
 	body = f"""
 	<style>
 		html {{overflow:hidden}} body {{height:210vh;margin:0}}
 		#outer {{position:fixed;inset:15% 15% auto;height:70vh;overflow-y:{'auto' if with_container else 'visible'}}}
 		iframe {{display:block;border:0;width:100%;height:70vh}}
 	</style>
-	<div id="outer"><div style="height:8px"></div><iframe src="{frame_url}"></iframe></div>
-	<script>outer.scrollTop = outer.scrollHeight</script>
+	<div id="outer"><div style="height:8px"></div>{embedded_tag}</div>
+	<script>
+		outer.scrollTop = outer.scrollHeight;
+		window.__frameScrollY = 0;
+		addEventListener('message', e => {{
+			if (e.data && typeof e.data.frameScrollY === 'number') window.__frameScrollY = e.data.frameScrollY;
+		}});
+		{shadow_script if shadow_reader else ''}
+	</script>
 	"""
 	choices = [{'operation': 'SCROLL_DOWN', 'target': 'the whole page'}] * 2
 	fake = FakeJev(httpserver, [*choices, {'operation': 'STEP_DONE'}])
@@ -870,6 +900,7 @@ async def test_indeterminate_embedded_scroll_uses_visible_evidence(scenario, jev
 		first = executor.last_observation
 		assert first is not None and first.scroll_observation is not None
 		assert first.scroll_observation.center_embedded
+		assert first.scroll_observation.center_embedded_opaque is opaque_embedded
 		assert (first.scroll_observation.center_y is not None) == with_container
 		assert run.actions[-1].target_key == 'page'
 		assert (await routed(agent)).model_output is not None
@@ -877,13 +908,15 @@ async def test_indeterminate_embedded_scroll_uses_visible_evidence(scenario, jev
 		effect = action.scroll_effect
 		assert effect and not effect.measurable and effect.root_delta_y == 0
 		assert effect.center_delta_y == (0 if with_container else None)
-		if scenario != 'stalled':
+		if opaque_embedded:
+			assert await browser_eval(jev_browser, 'window.__frameScrollY') > 0
+		elif scenario != 'stalled':
 			assert await browser_eval(jev_browser, "document.querySelector('iframe').contentWindow.scrollY") > 0
 		last = executor.last_observation
 		assert last is not None
 		if readable:
 			assert service.state.progress_lines(first.visible_text) != service.state.progress_lines(last.visible_text)
-		elif not with_container:
+		elif not with_container or opaque_embedded:
 			assert first.visible_text == last.visible_text
 		assert action.page_changed is (False if scenario == 'stalled' else None)
 		assert run.no_effect_streak == int(scenario == 'stalled')
@@ -899,6 +932,9 @@ async def test_indeterminate_embedded_scroll_uses_visible_evidence(scenario, jev
 			assert all(record.page_changed is False for record in run.executed_actions)
 			handback = result.context_messages[-1].content
 			assert 'page unchanged' in handback and 'scroll effect unknown' not in handback
+		elif opaque_embedded:
+			assert (await routed(agent)).model_output is None
+			assert run.handback is not None and run.handback.reason == 'step_done' and run.no_effect_streak == 0
 	finally:
 		await close_driver(agent)
 

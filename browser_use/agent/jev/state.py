@@ -146,7 +146,8 @@ _VIEWPORT_BODY = (
 	const scrollAtCenter = centerElement ? [Math.max(0, centerElement.scrollTop),
 		Math.max(0, centerElement.scrollHeight - centerElement.clientHeight - centerElement.scrollTop)] : null;
 	// Browser Use's native scroll gesture uses the center of the layout viewport, excluding scrollbars.
-	const gestureHit = document.elementFromPoint((html.clientWidth || vw) / 2, (html.clientHeight || vh) / 2);
+	const gestureX = (html.clientWidth || vw) / 2, gestureY = (html.clientHeight || vh) / 2;
+	const gestureHit = document.elementFromPoint(gestureX, gestureY);
 	const gestureCenter = gestureHit === centerHit ? centerElement : nearestVerticalScroller(gestureHit);
 	const rootStyle = getComputedStyle(html);
 	const overflowFromBody = document.body && rootStyle.overflowX === 'visible' && rootStyle.overflowY === 'visible';
@@ -157,10 +158,35 @@ _VIEWPORT_BODY = (
 		for (let sibling = el.previousElementSibling; sibling; sibling = sibling.previousElementSibling) index++;
 		centerPath.push(el.localName + ':' + index);
 	}
+	let centerEmbedded = false, centerEmbeddedOpaque = false;
+	let hit = gestureHit, hitDoc = document, hitX = gestureX, hitY = gestureY;
+	while (hit) {
+		if (hit.shadowRoot) {
+			centerEmbedded = centerEmbeddedOpaque = true;
+			break;
+		}
+		if (!hit.matches('iframe,frame')) break;
+		centerEmbedded = true;
+		let childDoc = null;
+		try {
+			childDoc = hit.contentDocument;
+		} catch (error) {
+			if (error.name !== 'SecurityError') throw error;
+		}
+		if (!childDoc?.defaultView) {
+			centerEmbeddedOpaque = true;
+			break;
+		}
+		const rect = hit.getBoundingClientRect();
+		hitX -= rect.left + hit.clientLeft;
+		hitY -= rect.top + hit.clientTop;
+		hitDoc = childDoc;
+		hit = hitDoc.elementFromPoint(hitX, hitY);
+	}
 	const scrollDiagnostics = {rootOverflowY, centerY: gestureCenter?.scrollTop ?? null,
 		centerMatchesCandidate: gestureCenter === centerElement,
 		centerPath: gestureCenter ? centerPath.reverse().join('/') : null,
-		centerEmbedded: Boolean(gestureHit?.matches('iframe,frame') || gestureHit?.shadowRoot)};
+		centerEmbedded, centerEmbeddedOpaque};
 	const viewport = {centerScroll: scrollAtCenter, url: location.href, title: document.title, document: performance.timeOrigin,
 		scroll: [scrollX, scrollY], text: lines.join('\n').slice(0, LIMIT), links, viewport: {width: vw, height: vh},
 		scrollDiagnostics};
@@ -2126,6 +2152,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 	diagnostics = rendered.get('scrollDiagnostics') or {}
 	root_overflow_y = diagnostics.get('rootOverflowY')
 	center_embedded = diagnostics.get('centerEmbedded', False)
+	center_embedded_opaque = diagnostics.get('centerEmbeddedOpaque', False)
 	center_y = diagnostics.get('centerY')
 	suppress_page = (
 		root_overflow_y in ('hidden', 'clip')
@@ -2144,6 +2171,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 			center_path=diagnostics.get('centerPath'),
 			center_y=center_y,
 			center_embedded=center_embedded,
+			center_embedded_opaque=center_embedded_opaque,
 			page_suppressed=suppress_page and (above > 0 or below > 0),
 		)
 	if not suppress_page:

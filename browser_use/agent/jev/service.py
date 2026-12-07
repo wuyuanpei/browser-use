@@ -390,6 +390,7 @@ class JevExecutor:
 		self._no_progress_runs = 0
 		self._planner_page_action = False
 		self._vision_disabled: dict[str, Any] | None = None
+		self._vision_succeeded_once: bool = False
 		self.current_vision_trigger: str | None = None
 		self._closed = False
 		self.finish_only = False
@@ -1498,6 +1499,8 @@ class JevExecutor:
 		finally:
 			self.current_vision_trigger = None
 
+		if request.image is not None:
+			self._vision_succeeded_once = True
 		stats.update(
 			returned_model=reply.model,
 			input_tokens=reply.input_tokens,
@@ -1570,8 +1573,11 @@ class JevExecutor:
 			raise
 
 	def _disable_vision(self, run: SubgoalRun, status: int) -> None:
-		# 413 rejects only this upload; the next image may be smaller. Other image rejections disable images for the task.
-		scope = 'request' if status in REQUEST_SCOPED_IMAGE_REJECTIONS else 'task'
+		# 413 (or 400/422 after vision already succeeded once) rejects only this upload; other rejections disable vision for the task.
+		request_scoped = status in REQUEST_SCOPED_IMAGE_REJECTIONS or (
+			status in {400, 422} and getattr(self, '_vision_succeeded_once', False)
+		)
+		scope = 'request' if request_scoped else 'task'
 		self.trace.write('vision_rejected', self.step, run_id=run.id, status=status, scope=scope)
 		self.usage.record_vision_rejection(status, self.step, disable=scope == 'task')
 		if scope == 'task' and self._vision_disabled is None:

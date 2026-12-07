@@ -65,8 +65,9 @@ class ScreenshotWatchdog(BaseWatchdog):
 			# Prepare screenshot parameters
 			image_format = getattr(event, 'image_format', 'png') or 'png'
 			params_dict: dict[str, Any] = {'format': image_format, 'captureBeyondViewport': event.full_page}
-			if image_format == 'jpeg' and getattr(event, 'quality', None) is not None:
-				params_dict['quality'] = int(event.quality)
+			quality = getattr(event, 'quality', None)
+			if image_format == 'jpeg' and quality is not None:
+				params_dict['quality'] = int(quality)
 			if event.clip:
 				params_dict['clip'] = {
 					'x': event.clip['x'],

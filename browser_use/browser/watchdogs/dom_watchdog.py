@@ -261,11 +261,16 @@ class DOMWatchdog(BaseWatchdog):
 			# Start clean screenshot task if requested (without JS highlights)
 			if event.include_screenshot:
 				self.logger.debug('🔍 DOMWatchdog.on_BrowserStateRequestEvent: 📸 Starting clean screenshot task...')
-				screenshot_task = create_task_with_error_handling(
+				screenshot_coro = (
 					self._capture_clean_screenshot(
 						image_format=event.screenshot_format,
 						quality=event.screenshot_quality,
-					),
+					)
+					if event.screenshot_format != 'png' or event.screenshot_quality is not None
+					else self._capture_clean_screenshot()
+				)
+				screenshot_task = create_task_with_error_handling(
+					screenshot_coro,
 					name='capture_screenshot',
 					logger_instance=self.logger,
 					suppress_exceptions=True,

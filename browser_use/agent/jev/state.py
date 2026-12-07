@@ -722,9 +722,9 @@ async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNo
 			try {
 				const sel = doc.getSelection();
 				if (sel && sel.rangeCount > 0 && sel.anchorNode && root.contains(sel.anchorNode)) {
-					const anc = sel.anchorNode.nodeType === Node.ELEMENT_NODE ? sel.anchorNode : sel.anchorNode.parentElement;
-					if (anc) {
-						const cs = win.getComputedStyle(anc);
+					const ancestor = sel.anchorNode.nodeType === Node.ELEMENT_NODE ? sel.anchorNode : sel.anchorNode.parentElement;
+					if (ancestor) {
+						const cs = win.getComputedStyle(ancestor);
 						const qState = (cmd) => { try { return Boolean(doc.queryCommandState(cmd)); } catch { return false; } };
 						const qVal = (cmd) => { try { return String(doc.queryCommandValue(cmd) || '').trim(); } catch { return ''; } };
 						const fw = parseInt(cs.fontWeight, 10);
@@ -2125,7 +2125,7 @@ def _drop_click_wrappers(
 				nodes[k.index].has_js_click_listener
 				or nodes[k.index].tag_name in {'button', 'input', 'select', 'textarea', 'a'}
 				or nodes[k.index].attributes.get('role') in {'button', 'link', 'menuitem', 'option', 'tab', 'checkbox', 'radio'}
-				or (not container_clickable and bool(nodes[k.index].snapshot_node and nodes[k.index].snapshot_node.is_clickable))
+				or (not container_clickable and (snap := nodes[k.index].snapshot_node) is not None and bool(snap.is_clickable))
 			)
 		}
 		has_own_text = bool(_scope_text(node, exclude=None, skip_controls=True, skip_nodes=control_kid_ids))

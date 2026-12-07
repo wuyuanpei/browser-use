@@ -1,5 +1,6 @@
 """Regression tests for first-principles Jev harness fixes (#12, #26, #31, #33, #52, #68, #90)."""
 
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -15,6 +16,8 @@ from browser_use.agent.jev.views import (
 	Observation,
 	SubgoalRun,
 )
+from browser_use.agent.views import ActionResult
+from browser_use.llm.base import BaseChatModel
 from tests.ci.conftest import create_mock_llm
 from tests.ci.jev_support import FakeJev, browser_eval, serve_page
 from tests.ci.jev_support import jev_browser as _jev_browser_fixture  # noqa: F401
@@ -1092,16 +1095,13 @@ async def test_dispatch_allows_editable_and_checkbox_clicks_while_still_blocking
 		assert (await routed(agent, execute=False)).model_output is not None
 		assert await executor.on_dispatch(agent) is None
 		assert executor.pending_record is not None and executor.pending_record.status == 'dispatched'
-		await executor.on_executed(
-			agent,
-			[state.Observation is not None and __import__('browser_use.agent.views', fromlist=['ActionResult']).ActionResult()],
-		)
+		await executor.on_executed(agent, [ActionResult()])
 		# 2. Editable rich-text div whose innerText changes before dispatch must NOT be discarded.
 		assert (await routed(agent, execute=False)).model_output is not None
 		await browser_eval(jev_browser, "document.getElementById('ed').textContent = '完全不同的草稿内容'")
 		assert await executor.on_dispatch(agent) is None
 		assert executor.pending_record is not None and executor.pending_record.status == 'dispatched'
-		await executor.on_executed(agent, [__import__('browser_use.agent.views', fromlist=['ActionResult']).ActionResult()])
+		await executor.on_executed(agent, [ActionResult()])
 		# 3. Negative safety: a button whose label genuinely mutates ("保存" -> "删除") MUST still be discarded.
 		assert (await routed(agent, execute=False)).model_output is not None
 		await browser_eval(jev_browser, "document.getElementById('btn').textContent = '删除'")
@@ -1798,9 +1798,9 @@ async def test_wave_a4_usage_ledger_concurrent_invocations_do_not_misattribute_t
 	summary_llm = FakeLLM('summary-m', 100, wait=True)
 	text_llm = FakeLLM('text-m', 50, wait=False)
 
-	t_summary = asyncio.create_task(ledger.invoke(1, 'summary', summary_llm, []))
+	t_summary = asyncio.create_task(ledger.invoke(1, 'summary', cast(BaseChatModel, summary_llm), []))
 	await summary_started.wait()
-	await ledger.invoke(2, 'text', text_llm, [])
+	await ledger.invoke(2, 'text', cast(BaseChatModel, text_llm), [])
 	release_summary.set()
 	await t_summary
 	await ledger.sync_other(3)
@@ -1987,6 +1987,7 @@ async def test_wave_b_rich_text_value_format_and_non_editable_combobox(jev_brows
 	assert '引用段落' in ed_cand.value and '请输入正文' not in ed_cand.value
 
 	# read_rich_text_format reports fontFamily + a[href] link
+	assert ed_cand.index is not None
 	ed_node = summary.dom_state.selector_map[ed_cand.index]
 	fmt = await state.read_rich_text_format(jev_browser, ed_node)
 	assert fmt is not None and 'font=Georgia' in fmt and 'link=https://example.org/ref' in fmt

@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import io
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -27,7 +28,9 @@ from browser_use.agent.jev.views import (
 )
 from browser_use.agent.jev.vision import prepare_screenshot
 from browser_use.agent.service import Agent
+from browser_use.browser.views import BrowserStateSummary
 from browser_use.dom.views import DOMRect, EnhancedDOMTreeNode, EnhancedSnapshotNode, NodeType
+from browser_use.llm.base import BaseChatModel
 from browser_use.llm.deepseek.chat import ChatDeepSeek
 from browser_use.llm.exceptions import ModelOutputFormatError, ModelProviderError
 from browser_use.llm.views import ChatInvokeCompletion
@@ -172,7 +175,7 @@ async def test_text_helper_append_whitespace_guardrails(raw, req_mode, rich_text
 	async def fake_invoke(role, llm, messages, **kwargs):
 		return ChatInvokeCompletion(completion=jev_helpers.TextReply(text=raw), usage=None)
 
-	helper = jev_helpers.ModelHelpers(settings, fake_llm, fake_invoke, 5.0)
+	helper = jev_helpers.ModelHelpers(settings, cast(BaseChatModel, fake_llm), fake_invoke, 5.0)
 	run = SubgoalRun(
 		id='sg1',
 		params=DelegateSubgoalParams(objective='Append date', completion='Date visible', reason='ok', text_mode=req_mode),
@@ -255,7 +258,7 @@ async def test_answer_helper_retries_on_model_output_format_error():
 			raise ModelOutputFormatError('Expected tool_calls in response but got text content', model='deepseek')
 		return ChatInvokeCompletion(completion=jev_helpers.AnswerReply(text='Recovered answer'), usage=None)
 
-	helper = jev_helpers.ModelHelpers(settings, SimpleNamespace(model='mock'), fake_invoke, 5.0)
+	helper = jev_helpers.ModelHelpers(settings, cast(BaseChatModel, SimpleNamespace(model='mock')), fake_invoke, 5.0)
 	assert await helper.answer({'task': 'test'}) == 'Recovered answer'
 	assert calls == 2
 
@@ -358,14 +361,15 @@ def test_prepare_screenshot_accepts_jpeg_directly_without_reencode():
 def test_detect_media_stub_flags_video_and_carousel_without_touching_visible_text():
 	vid = _make_node('video', node_id=501, rect=(0, 0, 400, 300))
 	root = _make_node('div', node_id=500, rect=(0, 0, 800, 600), children=[vid])
-	summary = SimpleNamespace(dom_state=SimpleNamespace(_root=root))
+	summary = cast(BrowserStateSummary, SimpleNamespace(dom_state=SimpleNamespace(_root=root)))
 	stub = JevExecutor._detect_media_stub(summary, '笔记标题 1/10 #好物')
 	assert stub is not None
 	assert stub['has_video'] is True
 	assert stub['carousel_indicator'] == '1/10'
 	assert (
 		JevExecutor._detect_media_stub(
-			SimpleNamespace(dom_state=SimpleNamespace(_root=_make_node('div', node_id=502))), '普通正文'
+			cast(BrowserStateSummary, SimpleNamespace(dom_state=SimpleNamespace(_root=_make_node('div', node_id=502)))),
+			'普通正文',
 		)
 		is None
 	)

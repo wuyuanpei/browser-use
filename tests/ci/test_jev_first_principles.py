@@ -980,11 +980,7 @@ async def test_unlabeled_multi_child_delegated_container_dropped_while_single_ch
 	await jev_browser.navigate_to(url)
 	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
 	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
-	ids = {
-		summary.dom_state.selector_map[c.index].attributes.get('id')
-		for c in obs.candidates['CLICK']
-		if c.index is not None
-	}
+	ids = {summary.dom_state.selector_map[c.index].attributes.get('id') for c in obs.candidates['CLICK'] if c.index is not None}
 	assert 'delegated-panel' not in ids
 	assert {'opt-a', 'opt-b', 'solo-icon', 'clickable-card', 'card-like', 'card-save'} <= ids
 
@@ -1005,9 +1001,7 @@ async def test_pua_iconfont_glyph_stripped_so_title_and_aria_label_fallbacks_fir
 	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
 	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
 	by_id = {
-		summary.dom_state.selector_map[c.index].attributes.get('id'): c
-		for c in obs.candidates['CLICK']
-		if c.index is not None
+		summary.dom_state.selector_map[c.index].attributes.get('id'): c for c in obs.candidates['CLICK'] if c.index is not None
 	}
 	assert by_id['btn-bold'].name == '加粗'
 	assert by_id['btn-italic'].name == '斜体'
@@ -1044,18 +1038,12 @@ async def test_multiline_wrapped_link_pruned_when_all_rects_occluded_and_kept_wh
 	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
 	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
 	raw_ids = {
-		summary.dom_state.selector_map[c.index].attributes.get('id')
-		for c in obs.candidates['CLICK']
-		if c.index is not None
+		summary.dom_state.selector_map[c.index].attributes.get('id') for c in obs.candidates['CLICK'] if c.index is not None
 	}
 	assert {'covered-wrap', 'partial-wrap', 'modal-close'} <= raw_ids
 	audit = {}
 	filtered, stats = await pruning.prune_click_targets(jev_browser, summary, obs, maximum=200, audit=audit)
-	kept_ids = {
-		summary.dom_state.selector_map[c.index].attributes.get('id')
-		for c in filtered
-		if c.index is not None
-	}
+	kept_ids = {summary.dom_state.selector_map[c.index].attributes.get('id') for c in filtered if c.index is not None}
 	assert 'modal-close' in kept_ids
 	assert 'covered-wrap' not in kept_ids
 	assert 'partial-wrap' in kept_ids
@@ -1063,7 +1051,9 @@ async def test_multiline_wrapped_link_pruned_when_all_rects_occluded_and_kept_wh
 
 
 def test_candidate_element_surfaces_color_or_icon_hint_only_when_unnamed():
-	swatch = Candidate(key='1610', kind='element', role='div', name='', context={'color': 'orange (#ff8800)', 'icon_hint': 'orange'})
+	swatch = Candidate(
+		key='1610', kind='element', role='div', name='', context={'color': 'orange (#ff8800)', 'icon_hint': 'orange'}
+	)
 	icon = Candidate(key='1520', kind='element', role='div', name='', context={'icon_hint': 'dropdown'})
 	named = Candidate(key='10', kind='element', role='button', name='保存', context={'icon_hint': 'save'})
 	assert swatch.element() == '[1610] div "" color="orange (#ff8800)"'
@@ -1076,7 +1066,9 @@ def test_candidate_element_surfaces_color_or_icon_hint_only_when_unnamed():
 # ---------------------------------------------------------------------------
 
 
-async def test_dispatch_allows_editable_and_checkbox_clicks_while_still_blocking_recycled_buttons(jev_browser, httpserver, tmp_path):
+async def test_dispatch_allows_editable_and_checkbox_clicks_while_still_blocking_recycled_buttons(
+	jev_browser, httpserver, tmp_path
+):
 	agent, executor, _ = await start_stage(
 		jev_browser,
 		httpserver,
@@ -1100,7 +1092,10 @@ async def test_dispatch_allows_editable_and_checkbox_clicks_while_still_blocking
 		assert (await routed(agent, execute=False)).model_output is not None
 		assert await executor.on_dispatch(agent) is None
 		assert executor.pending_record is not None and executor.pending_record.status == 'dispatched'
-		await executor.on_executed(agent, [state.Observation is not None and __import__('browser_use.agent.views', fromlist=['ActionResult']).ActionResult()])
+		await executor.on_executed(
+			agent,
+			[state.Observation is not None and __import__('browser_use.agent.views', fromlist=['ActionResult']).ActionResult()],
+		)
 		# 2. Editable rich-text div whose innerText changes before dispatch must NOT be discarded.
 		assert (await routed(agent, execute=False)).model_output is not None
 		await browser_eval(jev_browser, "document.getElementById('ed').textContent = '完全不同的草稿内容'")
@@ -1165,15 +1160,43 @@ def test_meaningful_fingerprint_distinguishes_unlabeled_matrix_checkbox_and_radi
 	radio_a = make_obs(
 		'Matrix',
 		[
-			Candidate(key='1', kind='element', role='radio', name='', states={'checked': True}, context={'table_row': 'Q1', 'table_column': '满意'}),
-			Candidate(key='2', kind='element', role='radio', name='', states={'checked': False}, context={'table_row': 'Q1', 'table_column': '不满意'}),
+			Candidate(
+				key='1',
+				kind='element',
+				role='radio',
+				name='',
+				states={'checked': True},
+				context={'table_row': 'Q1', 'table_column': '满意'},
+			),
+			Candidate(
+				key='2',
+				kind='element',
+				role='radio',
+				name='',
+				states={'checked': False},
+				context={'table_row': 'Q1', 'table_column': '不满意'},
+			),
 		],
 	)
 	radio_b = make_obs(
 		'Matrix',
 		[
-			Candidate(key='1', kind='element', role='radio', name='', states={'checked': False}, context={'table_row': 'Q1', 'table_column': '满意'}),
-			Candidate(key='2', kind='element', role='radio', name='', states={'checked': True}, context={'table_row': 'Q1', 'table_column': '不满意'}),
+			Candidate(
+				key='1',
+				kind='element',
+				role='radio',
+				name='',
+				states={'checked': False},
+				context={'table_row': 'Q1', 'table_column': '满意'},
+			),
+			Candidate(
+				key='2',
+				kind='element',
+				role='radio',
+				name='',
+				states={'checked': True},
+				context={'table_row': 'Q1', 'table_column': '不满意'},
+			),
 		],
 	)
 	assert state.meaningful_fingerprint(radio_a) != state.meaningful_fingerprint(radio_b)
@@ -1202,13 +1225,34 @@ def test_risky_effect_excludes_settings_suffixes_while_guarding_real_submissions
 def test_enter_effect_allows_multiline_document_editors_while_guarding_compact_chat():
 	send_btn = Candidate(key='99', kind='element', role='button', name='发送', risky_effect='send')
 	iframe_body = Candidate(
-		key='1', kind='element', role='textbox', name='iframe body', tag='body', editable=True, rich_text=True, rect={'x': 0, 'y': 0, 'w': 600, 'h': 100}
+		key='1',
+		kind='element',
+		role='textbox',
+		name='iframe body',
+		tag='body',
+		editable=True,
+		rich_text=True,
+		rect={'x': 0, 'y': 0, 'w': 600, 'h': 100},
 	)
 	tall_email_div = Candidate(
-		key='2', kind='element', role='textbox', name='正文', tag='div', editable=True, rich_text=True, rect={'x': 0, 'y': 0, 'w': 600, 'h': 260}
+		key='2',
+		kind='element',
+		role='textbox',
+		name='正文',
+		tag='div',
+		editable=True,
+		rich_text=True,
+		rect={'x': 0, 'y': 0, 'w': 600, 'h': 260},
 	)
 	compact_chat = Candidate(
-		key='3', kind='element', role='textbox', name='输入消息', tag='div', editable=True, rich_text=True, rect={'x': 0, 'y': 0, 'w': 400, 'h': 48}
+		key='3',
+		kind='element',
+		role='textbox',
+		name='输入消息',
+		tag='div',
+		editable=True,
+		rich_text=True,
+		rect={'x': 0, 'y': 0, 'w': 400, 'h': 48},
 	)
 	assert rules.enter_effect(iframe_body, [send_btn]) is None
 	assert rules.enter_effect(tall_email_div, [send_btn]) is None
@@ -1823,9 +1867,7 @@ def test_wave_a4_research_state_preview_fallback_while_summary_pending(tmp_path)
 def test_wave_b_form_multiline_editor_exempts_enter_while_compact_chat_guards_send():
 	from browser_use.agent.jev.service import JevExecutor
 
-	send_btn = Candidate(
-		key='90', kind='element', role='button', name='发送', risky_effect='send', is_submit=True, form_key='f1'
-	)
+	send_btn = Candidate(key='90', kind='element', role='button', name='发送', risky_effect='send', is_submit=True, form_key='f1')
 	pub_btn = Candidate(
 		key='91', kind='element', role='button', name='发布', risky_effect='publish', is_submit=True, form_key='f1'
 	)
@@ -1867,7 +1909,13 @@ def test_wave_b_form_multiline_editor_exempts_enter_while_compact_chat_guards_se
 		scroll={'y': 0, 'viewport_height': 800, 'page_height': 800, 'pixels_above': 0, 'pixels_below': 0},
 		visible_text='Compose',
 		links=[],
-		candidates={'CLICK': [send_btn, pub_btn], 'TYPE_TEXT': [tall_ta, tall_rt, short_chat_ta], 'SELECT': [], 'SCROLL_UP': [], 'SCROLL_DOWN': []},
+		candidates={
+			'CLICK': [send_btn, pub_btn],
+			'TYPE_TEXT': [tall_ta, tall_rt, short_chat_ta],
+			'SELECT': [],
+			'SCROLL_UP': [],
+			'SCROLL_DOWN': [],
+		},
 		tabs=[],
 		can_go_back=False,
 		is_pdf=False,
@@ -1944,7 +1992,11 @@ async def test_wave_b_rich_text_value_format_and_non_editable_combobox(jev_brows
 	assert fmt is not None and 'font=Georgia' in fmt and 'link=https://example.org/ref' in fmt
 
 	# Non-editable <div role="combobox"> is CLICK-only; <input role="combobox"> stays editable!
-	type_ids = {summary.dom_state.selector_map[c.index].attributes.get('id') for c in obs.candidates['TYPE_TEXT'] if c.index is not None}
-	click_ids = {summary.dom_state.selector_map[c.index].attributes.get('id') for c in obs.candidates['CLICK'] if c.index is not None}
+	type_ids = {
+		summary.dom_state.selector_map[c.index].attributes.get('id') for c in obs.candidates['TYPE_TEXT'] if c.index is not None
+	}
+	click_ids = {
+		summary.dom_state.selector_map[c.index].attributes.get('id') for c in obs.candidates['CLICK'] if c.index is not None
+	}
 	assert 'custom-combo' not in type_ids and 'custom-combo' in click_ids
 	assert 'input-combo' in type_ids

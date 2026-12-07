@@ -136,7 +136,13 @@ class UsageLedger:
 		pending = entries[self.cursor :]
 		claimed = False
 		for entry in reversed(pending):
-			if not claimed and id(entry) not in self._claimed_ids and usage is not None and entry.model == model and entry.usage == usage:
+			if (
+				not claimed
+				and id(entry) not in self._claimed_ids
+				and usage is not None
+				and entry.model == model
+				and entry.usage == usage
+			):
 				self._claimed_ids.add(id(entry))
 				claimed = True
 				break

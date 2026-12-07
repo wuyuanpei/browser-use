@@ -573,9 +573,7 @@ class DOMWatchdog(BaseWatchdog):
 
 	@time_execution_async('capture_clean_screenshot')
 	@observe_debug(ignore_input=True, ignore_output=True, name='capture_clean_screenshot')
-	async def _capture_clean_screenshot(
-		self, *, image_format: Literal['png', 'jpeg'] = 'png', quality: int | None = None
-	) -> str:
+	async def _capture_clean_screenshot(self, *, image_format: Literal['png', 'jpeg'] = 'png', quality: int | None = None) -> str:
 		"""Capture a clean screenshot without JavaScript highlights."""
 		try:
 			self.logger.debug('🔍 DOMWatchdog._capture_clean_screenshot: Capturing clean screenshot...')

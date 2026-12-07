@@ -637,10 +637,7 @@ _FIELD_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
 
 
 def _exact_or_substring_match(key: str, labels: set[str]) -> bool:
-	return any(
-		key == label or (min(len(key), len(label)) >= 2 and (key in label or label in key))
-		for label in labels
-	)
+	return any(key == label or (min(len(key), len(label)) >= 2 and (key in label or label in key)) for label in labels)
 
 
 def _synonym_match(key: str, labels: set[str]) -> bool:

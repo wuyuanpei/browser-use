@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import base64
 import io
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -20,7 +19,6 @@ from browser_use.agent.jev import prompts as jev_prompts
 from browser_use.agent.jev import state as jev_state
 from browser_use.agent.jev.service import JevExecutor
 from browser_use.agent.jev.views import (
-	ActionRecord,
 	Candidate,
 	DelegateSubgoalParams,
 	JevSettings,
@@ -32,7 +30,7 @@ from browser_use.agent.service import Agent
 from browser_use.dom.views import DOMRect, EnhancedDOMTreeNode, EnhancedSnapshotNode, NodeType
 from browser_use.llm.deepseek.chat import ChatDeepSeek
 from browser_use.llm.exceptions import ModelOutputFormatError, ModelProviderError
-from browser_use.llm.views import ChatInvokeCompletion, ChatInvokeUsage
+from browser_use.llm.views import ChatInvokeCompletion
 
 
 def _make_node(
@@ -274,9 +272,7 @@ def test_toolbar_v2_swatches_v2_and_table_grid_cells():
 		clickable=True,
 		children=[bar_span],
 	)
-	color_drop = _make_node(
-		'div', node_id=103, attrs={'class': 'ui-split-btn-right'}, rect=(74, 10, 12, 24), clickable=True
-	)
+	color_drop = _make_node('div', node_id=103, attrs={'class': 'ui-split-btn-right'}, rect=(74, 10, 12, 24), clickable=True)
 	split_wrap = _make_node(
 		'div',
 		node_id=104,
@@ -367,7 +363,12 @@ def test_detect_media_stub_flags_video_and_carousel_without_touching_visible_tex
 	assert stub is not None
 	assert stub['has_video'] is True
 	assert stub['carousel_indicator'] == '1/10'
-	assert JevExecutor._detect_media_stub(SimpleNamespace(dom_state=SimpleNamespace(_root=_make_node('div', node_id=502))), '普通正文') is None
+	assert (
+		JevExecutor._detect_media_stub(
+			SimpleNamespace(dom_state=SimpleNamespace(_root=_make_node('div', node_id=502))), '普通正文'
+		)
+		is None
+	)
 
 
 # 8. Prompt grounding checks & exact count wording

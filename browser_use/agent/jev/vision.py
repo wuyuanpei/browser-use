@@ -42,9 +42,7 @@ def prepare_screenshot(
 			width = max(1, round(viewport_w * rect_scale))
 			height = max(1, round(viewport_h * rect_scale))
 			if source.format == 'JPEG' and source.size == (width, height):
-				return PreparedImage(
-					png_b64, width, height, scale, len(raw_bytes), (width / viewport_w, height / viewport_h)
-				)
+				return PreparedImage(png_b64, width, height, scale, len(raw_bytes), (width / viewport_w, height / viewport_h))
 			image = source.convert('RGB')
 			if image.size != (width, height):
 				image = image.resize((width, height), Image.Resampling.LANCZOS)

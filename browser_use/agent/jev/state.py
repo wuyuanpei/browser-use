@@ -436,7 +436,12 @@ async def capture_aligned_state(
 		if safe_counter or safe_ambient or minor:
 			summary.jev_viewport = after
 			summary.jev_alignment_drift = comparison
-			if not safe_counter and not safe_ambient and alignment_mode != 'enforce' and set(comparison['components']) - {'links'}:
+			if (
+				not safe_counter
+				and not safe_ambient
+				and alignment_mode != 'enforce'
+				and set(comparison['components']) - {'links'}
+			):
 				summary.screenshot = None
 				summary.jev_screenshot_deferred = True
 			return summary
@@ -754,7 +759,16 @@ async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNo
 	imgs = int(data.get('imgs') or 0)
 	caret = data.get('caret')
 	has_styled = any(
-		r.get('b') or r.get('i') or r.get('u') or r.get('st') or r.get('c') or r.get('bg') or r.get('s') or r.get('f') or r.get('l') or r.get('h')
+		r.get('b')
+		or r.get('i')
+		or r.get('u')
+		or r.get('st')
+		or r.get('c')
+		or r.get('bg')
+		or r.get('s')
+		or r.get('f')
+		or r.get('l')
+		or r.get('h')
 		for r in runs
 	)
 	if not has_styled and not ul and not ol and not tables and not imgs and not caret:
@@ -1072,9 +1086,7 @@ _PROXY_SKIP_ROLES = frozenset({'menuitem', 'option', 'treeitem', 'listitem', 'ro
 
 def _hidden_for_targets(selector_map: dict[int, EnhancedDOMTreeNode]) -> dict[int, EnhancedDOMTreeNode]:
 	"""Map visible <label for="X"> nodes in selector_map to their hidden native radio/checkbox <input id="X">."""
-	labels = [
-		node for node in selector_map.values() if node.tag_name == 'label' and node.attributes.get('for')
-	]
+	labels = [node for node in selector_map.values() if node.tag_name == 'label' and node.attributes.get('for')]
 	if not labels:
 		return {}
 	by_root: dict[int, dict[str, EnhancedDOMTreeNode]] = {}
@@ -1159,9 +1171,7 @@ def _field_hint(node: EnhancedDOMTreeNode, name: str, placeholder: str | None) -
 	return hint
 
 
-def describe_name(
-	node: EnhancedDOMTreeNode, for_targets: dict[int, EnhancedDOMTreeNode] | None = None
-) -> tuple[str, str]:
+def describe_name(node: EnhancedDOMTreeNode, for_targets: dict[int, EnhancedDOMTreeNode] | None = None) -> tuple[str, str]:
 	attrs = node.attributes
 	for source, value in (
 		('ax_name', node.ax_node.name if node.ax_node else None),
@@ -1407,9 +1417,7 @@ def _extract_semantic_icon_hint(node: EnhancedDOMTreeNode, descendants: list[Enh
 			href = child.attributes.get('href') or child.attributes.get('xlink:href') or ''
 			if symbol := href.lstrip('#').removeprefix('icon-').strip():
 				return _short(symbol, 40)
-	cls_blob = ' '.join(
-		part for elem in (node, *descendants[:4]) if (part := elem.attributes.get('class', ''))
-	).lower()
+	cls_blob = ' '.join(part for elem in (node, *descendants[:4]) if (part := elem.attributes.get('class', ''))).lower()
 	if any(token in cls_blob for token in ('split-btn-right', 'dropdown-trigger', 'down-icon', 'arrow-down', 'caret')):
 		return 'dropdown'
 	for elem in (node, *descendants[:4]):
@@ -1861,7 +1869,9 @@ def same_click_surface(first: EnhancedDOMTreeNode, second: EnhancedDOMTreeNode) 
 	return False
 
 
-_GENERIC_CONTAINER_TAGS = frozenset({'div', 'span', 'section', 'main', 'article', 'form', 'header', 'footer', 'nav', 'aside', 'ul', 'ol'})
+_GENERIC_CONTAINER_TAGS = frozenset(
+	{'div', 'span', 'section', 'main', 'article', 'form', 'header', 'footer', 'nav', 'aside', 'ul', 'ol'}
+)
 _GENERIC_CONTAINER_ROLES = frozenset({'div', 'span', 'generic', 'none', 'presentation', 'group', 'region', 'toolbar', 'list'})
 
 
@@ -1959,7 +1969,10 @@ def _drop_click_wrappers(
 	for candidate in clicks:
 		if candidate.key in removed or candidate.index is None:
 			continue
-		if candidate.role in {'checkbox', 'radio'} and (proxy := _hidden_control_target(nodes[candidate.index], for_targets)) is not None:
+		if (
+			candidate.role in {'checkbox', 'radio'}
+			and (proxy := _hidden_control_target(nodes[candidate.index], for_targets)) is not None
+		):
 			proxy_groups[id(proxy)].append(candidate)
 	for group in proxy_groups.values():
 		if len(group) < 2:
@@ -2133,10 +2146,7 @@ def _drop_click_wrappers(
 			covered_area = sum(_clipped_area(container.rect, k.rect) for k in kids if k.rect is not None)
 			tight_partition = center_covered and covered_area >= 0.85 * c_area
 		unlabeled_delegated = (
-			not has_explicit_label
-			and not container.states
-			and (not container.name or not has_own_text)
-			and tight_partition
+			not has_explicit_label and not container.states and (not container.name or not has_own_text) and tight_partition
 		)
 		if oversized or unlabeled_delegated:
 			removed.add(container.key)

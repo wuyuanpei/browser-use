@@ -847,14 +847,23 @@ class DOMTreeSerializer:
 				and (for_id := orig.attributes.get('for'))
 				and orig.snapshot_node
 				and orig.is_visible
-				and (orig.target_id, orig.frame_id, next_shadow, for_id) in hidden_inputs
+				and (target_inp := hidden_inputs.get((orig.target_id, orig.frame_id, next_shadow, for_id))) is not None
 			):
-				snode.is_interactive = True
-				snode.selector_index = self._allocate_selector_index(orig.backend_node_id)
-				self._selector_map[snode.selector_index] = orig
-				self._interactive_counter += 1
-				if self._previous_cached_selector_map is not None:
-					snode.is_new = (str(orig.session_id), orig.backend_node_id) not in self._previous_node_ids
+				# Skip labels that explicitly wrap their own target input (handled by wrapped-label rules).
+				cur = target_inp.parent
+				wraps_target = False
+				while cur is not None:
+					if cur is orig:
+						wraps_target = True
+						break
+					cur = cur.parent
+				if not wraps_target:
+					snode.is_interactive = True
+					snode.selector_index = self._allocate_selector_index(orig.backend_node_id)
+					self._selector_map[snode.selector_index] = orig
+					self._interactive_counter += 1
+					if self._previous_cached_selector_map is not None:
+						snode.is_new = (str(orig.session_id), orig.backend_node_id) not in self._previous_node_ids
 			for child in snode.children:
 				_index_labels(child, next_shadow)
 

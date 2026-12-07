@@ -226,9 +226,7 @@ def _action_cycle(actions: list[ActionRecord]) -> int | None:
 		# For genuine multi-step cycles (period >= 2 with >= 2 distinct intents), ignore ticking counters/timers
 		# while preserving exact values/URLs. Degenerate single-button repeats stay on raw evidence_key so
 		# pagination / increment buttons (Next, Next, Next, Next) are never falsely flagged.
-		period = _cycle_period(
-			_state_chain(actions, progress=True), intents, min_period=2, require_distinct_intents=True
-		)
+		period = _cycle_period(_state_chain(actions, progress=True), intents, min_period=2, require_distinct_intents=True)
 	if period is None:
 		return None
 	pattern = actions[-period * (LOOP_CYCLE_REPEATS - 1) :]
@@ -243,9 +241,7 @@ def _intent_target(target: Candidate | None) -> str | None:
 	if target is None:
 		return None
 	base = f'{target.role}|{target.name}' if target.name else f'key:{target.key}'
-	ctx = '|'.join(
-		f'{k}={v}' for k in ('row', 'table_row', 'table_column', 'item_position') if (v := target.context.get(k))
-	)
+	ctx = '|'.join(f'{k}={v}' for k in ('row', 'table_row', 'table_column', 'item_position') if (v := target.context.get(k)))
 	return f'{base}|{ctx}' if ctx else base
 
 
@@ -754,7 +750,11 @@ class JevExecutor:
 					rt_candidates,
 					key=lambda c: (bool(c.states.get('focused')), (c.rect['w'] * c.rect['h']) if c.rect else 0),
 				)
-				rt_node = self._routed_observation.dom_state.selector_map.get(primary_rt.index) if primary_rt.index is not None else None
+				rt_node = (
+					self._routed_observation.dom_state.selector_map.get(primary_rt.index)
+					if primary_rt.index is not None
+					else None
+				)
 				doc = state.captured_document(self._routed_observation)
 				if rt_node is not None and doc is not None:
 					rt_field = _TypedField(doc, rt_node)
@@ -2037,9 +2037,7 @@ class JevExecutor:
 			if request.stats['request_chars'] <= limit:
 				break
 			if include_operation_href and any(
-				c.kind != 'tab' and c.href
-				for op in ('CLICK', 'TYPE_TEXT', 'SELECT')
-				for c in selected_targets.get(op, ())
+				c.kind != 'tab' and c.href for op in ('CLICK', 'TYPE_TEXT', 'SELECT') for c in selected_targets.get(op, ())
 			):
 				include_operation_href = False
 				request = self._system1_request(
@@ -2059,7 +2057,10 @@ class JevExecutor:
 					break
 			actual_max = min(
 				maximum,
-				max((len(decision._targets(candidate_obs, op, registered)) for op in offered if op in decision.TARGET_OPERATIONS), default=0),
+				max(
+					(len(decision._targets(candidate_obs, op, registered)) for op in offered if op in decision.TARGET_OPERATIONS),
+					default=0,
+				),
 			)
 			best: tuple[dict[str, list[Candidate]], _System1Request] | None = None
 			if actual_max > 1:
@@ -2338,7 +2339,12 @@ class JevExecutor:
 			error = result.extracted_content or 'Dropdown selection failed'
 		record.status = 'executed_failed' if error else 'executed_ok'
 		record.error = error
-		if not error and record.operation == 'COLLECT' and isinstance(result.metadata, dict) and result.metadata.get('saved_new') is True:
+		if (
+			not error
+			and record.operation == 'COLLECT'
+			and isinstance(result.metadata, dict)
+			and result.metadata.get('saved_new') is True
+		):
 			record.capture_saved = True
 		if error and record.operation == 'TYPE_TEXT':
 			record.verified = False

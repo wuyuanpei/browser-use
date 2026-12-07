@@ -65,9 +65,7 @@ _NO_DOWNLOAD_INPUT_TYPES = frozenset(
 		'color',
 	}
 )
-_NO_DOWNLOAD_ROLES = frozenset(
-	{'checkbox', 'radio', 'switch', 'textbox', 'searchbox', 'combobox', 'slider', 'spinbutton', 'tab'}
-)
+_NO_DOWNLOAD_ROLES = frozenset({'checkbox', 'radio', 'switch', 'textbox', 'searchbox', 'combobox', 'slider', 'spinbutton', 'tab'})
 _DOWNLOAD_HREF_EXT_RE = re.compile(
 	r'\.(?:pdf|csv|xlsx?|docx?|pptx?|zip|tar|gz|rar|7z|png|jpe?g|svg|mp4|mp3|json|xml|txt)(?:[?#]|$)',
 	re.IGNORECASE,
@@ -2278,6 +2276,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 			session_id=session_id,
 		)
 		values = after.get('result', {}).get('value', [])
+
 		# Chromium may encode typed spaces as nonbreaking spaces or insert block newlines in multi-paragraph editors.
 		def _norm_ws(value: str) -> str:
 			return ' '.join(re.sub(r'[\u200b-\u200d\ufeff]', '', value.replace('\xa0', ' ')).split())
@@ -2285,8 +2284,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 		expected = text.replace('\r\n', '\n').replace('\xa0', ' ')
 		expected_norm = _norm_ws(expected)
 		if not any(
-			isinstance(value, str)
-			and (value.replace('\xa0', ' ') == expected or _norm_ws(value) == expected_norm)
+			isinstance(value, str) and (value.replace('\xa0', ' ') == expected or _norm_ws(value) == expected_norm)
 			for value in values
 		):
 			raise BrowserError('The editable target did not keep the complete replacement text.')
@@ -2430,7 +2428,10 @@ class DefaultActionWatchdog(BaseWatchdog):
 				focused_successfully = True
 			else:
 				focused_successfully = await self._focus_element_simple(
-					backend_node_id=backend_node_id, object_id=object_id, cdp_session=cdp_session, input_coordinates=input_coordinates
+					backend_node_id=backend_node_id,
+					object_id=object_id,
+					cdp_session=cdp_session,
+					input_coordinates=input_coordinates,
 				)
 
 			# Step 2: Check if this element requires direct value assignment (date/time inputs)

@@ -2223,6 +2223,38 @@ def evidence_key(obs: Observation) -> str:
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def progress_state_key(obs: Observation) -> str:
+	"""Digit-normalized loop-progress key: masks ticking counters/timers while preserving exact URL, values, states, and scroll."""
+	controls = sorted(
+		json.dumps(
+			[
+				c.kind,
+				c.role,
+				re.sub(r'\d+', '#', c.name),
+				c.href,
+				c.value,
+				_result_states(c),
+				[c.context.get(k) for k in ('row', 'table_row', 'table_column', 'group')],
+				c.option_text,
+			],
+			sort_keys=True,
+		)
+		for items in obs.candidates.values()
+		for c in items
+	)
+	regions = [(r.key, r.scroll_top // 10) for r in obs.scroll_regions]
+	payload = [
+		obs.url,
+		re.sub(r'\d+', '#', obs.title),
+		obs.scroll.get('y', 0) // 10,
+		regions,
+		sorted(t['url'] for t in obs.tabs),
+		progress_lines(obs.visible_text),
+		controls,
+	]
+	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def scroll_effect(before: Observation | None, after: Observation, target: Candidate | None) -> ScrollEffect:
 	effect = ScrollEffect(target_key=target.key if target else None)
 	if before is None:

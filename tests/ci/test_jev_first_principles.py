@@ -1515,3 +1515,196 @@ async def test_wave_a2_loop_retry_refused_allows_single_vision_escalation(jev_br
 		assert res_refused.error is not None and 'loop twice' in res_refused.error
 	finally:
 		await close_driver(agent)
+
+
+# ---------------------------------------------------------------------------
+# Wave A3: Delete Safety, Digit-Normalized Multi-Step Cycles, Discard Cap & 2-Pass Literal Resolver
+# ---------------------------------------------------------------------------
+
+
+def test_wave_a3_risky_effect_never_exempts_delete_settings_or_rules():
+	for destructive in ('删除配置', '删除规则', '删除设置', 'Delete rules', 'delete config', 'delete settings'):
+		assert rules.risky_effect('button', destructive) == 'delete', destructive
+	# Non-destructive settings suffixes remain safe.
+	for safe_label in ('发布设置', '发送选项', 'publish settings', 'send options'):
+		assert rules.risky_effect('button', safe_label) is None, safe_label
+
+
+def test_wave_a3_progress_state_key_and_loop_detection_invariants():
+	from browser_use.agent.jev.service import _action_cycle, _intent_target, _repeated_intent
+	from browser_use.agent.jev.views import ActionRecord
+
+	def make_obs(text: str, *, val: str = '', url: str = 'https://example.org/p') -> Observation:
+		return Observation(
+			step=1,
+			url=url,
+			title='视频播放 00:01',
+			scroll={'y': 0, 'viewport_height': 800, 'page_height': 800, 'pixels_above': 0, 'pixels_below': 0},
+			visible_text=text,
+			links=[],
+			candidates={
+				'CLICK': [Candidate(key='1', kind='element', role='textbox', name='数量', value=val, editable=True)],
+				'TYPE_TEXT': [],
+				'SELECT': [],
+				'SCROLL_UP': [],
+				'SCROLL_DOWN': [],
+			},
+			tabs=[],
+			can_go_back=False,
+			is_pdf=False,
+			state_error=None,
+			fingerprint='fp',
+		)
+
+	# Ticking clock collapses in progress_state_key, while distinct input values stay distinct!
+	o1 = make_obs('播放中 00:01 / 05:00', val='1')
+	o2 = make_obs('播放中 00:02 / 05:00', val='1')
+	o3 = make_obs('播放中 00:02 / 05:00', val='2')
+	assert state.progress_state_key(o1) == state.progress_state_key(o2)
+	assert state.progress_state_key(o2) != state.progress_state_key(o3)
+
+	def rec(n: int, sig: str, sb: str, sa: str, pb: str, pa: str, *, key: str = '10') -> ActionRecord:
+		return ActionRecord(
+			n=n,
+			step=n,
+			run_id='sg1',
+			operation='CLICK',
+			target_key=key,
+			bu_action={'click': {'index': int(key)}},
+			fingerprint_before=f'fp-{n}',
+			url_before='https://example.org/p',
+			state_before=sb,
+			state_after=sa,
+			progress_before=pb,
+			progress_after=pa,
+			target_signature=sig,
+			status='executed_ok',
+		)
+
+	# Period-2 cycle (A -> B -> A -> B) under ticking timers MUST be caught!
+	cyc = [
+		rec(1, 'button|A', 's1', 's2', 'pA', 'pB', key='1'),
+		rec(2, 'button|B', 's2', 's3', 'pB', 'pA', key='2'),
+		rec(3, 'button|A', 's3', 's4', 'pA', 'pB', key='3'),
+		rec(4, 'button|B', 's4', 's5', 'pB', 'pA', key='4'),
+	]
+	assert _action_cycle(cyc) == 2
+
+	# Degenerate single-button pagination (Next x4 where raw state advances Page 1 -> 2 -> 3 -> 4 -> 5) MUST NOT trigger!
+	pag = [
+		rec(1, 'button|下一页', 'page1', 'page2', 'pSame', 'pSame', key='1'),
+		rec(2, 'button|下一页', 'page2', 'page3', 'pSame', 'pSame', key='2'),
+		rec(3, 'button|下一页', 'page3', 'page4', 'pSame', 'pSame', key='3'),
+		rec(4, 'button|下一页', 'page4', 'page5', 'pSame', 'pSame', key='4'),
+	]
+	assert _action_cycle(pag) is None
+
+	# _repeated_intent catches ticking-timer repeated clicks on non-increment buttons, but exempts increment controls (`>`, `撤销`, `+`)!
+	tick_clicks = [
+		rec(1, 'button|打开菜单', 's1', 's2', 'pA', 'pA', key='1'),
+		rec(2, 'button|打开菜单', 's2', 's3', 'pA', 'pA', key='2'),
+		rec(3, 'button|打开菜单', 's3', 's4', 'pA', 'pA', key='3'),
+	]
+	assert len(_repeated_intent(tick_clicks, 'CLICK', 'button|打开菜单', None, target_name='打开菜单')) == 3
+	assert _repeated_intent(tick_clicks, 'CLICK', 'button|打开菜单', None, target_name='撤销') == []
+	assert _repeated_intent(tick_clicks, 'CLICK', 'button|打开菜单', None, target_name='>') == []
+
+	# _intent_target preserves disambiguating row / item_position digits!
+	row1 = Candidate(key='10', kind='element', role='button', name='删除', context={'row': '第1行', 'item_position': '1 of 5'})
+	row2 = Candidate(key='11', kind='element', role='button', name='删除', context={'row': '第2行', 'item_position': '2 of 5'})
+	assert _intent_target(row1) != _intent_target(row2)
+
+
+def test_wave_a3_resolve_input_literal_fixes_case14_case79_and_unique_nearby():
+	# Live bug #14: field_hint="advanced-search-year-start" MUST NOT synonym-match "语言检索范围=中文" on multi-field form!
+	start_year = Candidate(
+		key='1',
+		kind='element',
+		role='textbox',
+		name='',
+		placeholder='开始年份',
+		editable=True,
+		context={'field_hint': 'advanced-search-year-start'},
+	)
+	end_year = Candidate(
+		key='2',
+		kind='element',
+		role='textbox',
+		name='',
+		placeholder='结束年份',
+		editable=True,
+		context={'field_hint': 'advanced-search-year-end'},
+	)
+	assert decision.resolve_input_literal('语言检索范围=中文', start_year, [start_year, end_year]) is None
+	assert (
+		decision.resolve_input_literal('语言检索范围=中文; 开始年份=2020; 结束年份=2025', start_year, [start_year, end_year])
+		== '2020'
+	)
+
+	# Live bug #79: empty value after splitting on ';' MUST return None (defer to text_helper), NEVER empty string ""!
+	recip = Candidate(key='3', kind='element', role='textbox', name='收件人', editable=True)
+	assert decision.resolve_input_literal('收件人追加字符=;', recip, [recip]) is None
+
+	# Unique nearby_text (>=2 alnum/CJK) matches; duplicate nearby_text or 1-char '-' row does NOT match!
+	f_unique = Candidate(key='4', kind='element', role='textbox', name='', editable=True, context={'nearby_text': '联系邮箱'})
+	f_other = Candidate(key='5', kind='element', role='textbox', name='', editable=True, context={'nearby_text': '联系电话'})
+	assert decision.resolve_input_literal('联系邮箱=a@b.com', f_unique, [f_unique, f_other]) == 'a@b.com'
+
+	f_dup1 = Candidate(key='6', kind='element', role='textbox', name='', editable=True, context={'nearby_text': '时间范围'})
+	f_dup2 = Candidate(key='7', kind='element', role='textbox', name='', editable=True, context={'nearby_text': '时间范围'})
+	assert decision.resolve_input_literal('时间范围=2025', f_dup1, [f_dup1, f_dup2]) is None
+
+	f_hyphen = Candidate(key='8', kind='element', role='textbox', name='', editable=True, context={'row': '-'})
+	assert decision.resolve_input_literal('start-date=2025-01-01', f_hyphen, [f_hyphen, f_other]) is None
+
+
+async def test_wave_a3_precheck_discard_cap_hands_back_after_three_discards(jev_browser, httpserver, tmp_path):
+	from browser_use.agent.jev.views import ActionRecord
+
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, body='<button>OK</button>')
+	try:
+		run = executor.runs[-1]
+		obs = Observation(
+			step=1,
+			url=run.start_url,
+			title='T',
+			scroll={'y': 0, 'viewport_height': 800, 'page_height': 800, 'pixels_above': 0, 'pixels_below': 0},
+			visible_text='OK',
+			links=[],
+			candidates={'CLICK': [], 'TYPE_TEXT': [], 'SELECT': [], 'SCROLL_UP': [], 'SCROLL_DOWN': []},
+			tabs=[],
+			can_go_back=False,
+			is_pdf=False,
+			state_error=None,
+			fingerprint='fp',
+		)
+		for i in range(1, 3):
+			run.actions.append(
+				ActionRecord(
+					n=i,
+					step=i,
+					run_id=run.id,
+					operation='CLICK',
+					bu_action={'click': {'index': 1}},
+					fingerprint_before='fp',
+					url_before=run.start_url,
+					status='discarded',
+				)
+			)
+		assert executor._precheck(run, obs) is None
+		run.actions.append(
+			ActionRecord(
+				n=3,
+				step=3,
+				run_id=run.id,
+				operation='CLICK',
+				bu_action={'click': {'index': 1}},
+				fingerprint_before='fp',
+				url_before=run.start_url,
+				status='discarded',
+			)
+		)
+		stop = executor._precheck(run, obs)
+		assert stop is not None and stop[0] == 'observation_changed'
+	finally:
+		await close_driver(agent)

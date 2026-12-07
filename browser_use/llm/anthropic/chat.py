@@ -22,7 +22,12 @@ from pydantic import BaseModel
 
 from browser_use.llm.anthropic.serializer import AnthropicMessageSerializer
 from browser_use.llm.base import BaseChatModel
-from browser_use.llm.exceptions import ModelOutputTruncatedError, ModelProviderError, ModelRateLimitError
+from browser_use.llm.exceptions import (
+	ModelOutputFormatError,
+	ModelOutputTruncatedError,
+	ModelProviderError,
+	ModelRateLimitError,
+)
 from browser_use.llm.messages import BaseMessage
 from browser_use.llm.schema import SchemaOptimizer
 from browser_use.llm.views import ChatInvokeCompletion, ChatInvokeUsage
@@ -500,13 +505,25 @@ class ChatAnthropic(BaseChatModel):
 									raise
 								return recovered
 
-				if self._requires_auto_tool_choice():
-					text_completion = self._completion_from_text_response(response, output_format, usage)
-					if text_completion is not None:
-						return text_completion
+				text_completion = self._completion_from_text_response(response, output_format, usage)
+				if text_completion is not None:
+					return text_completion
+
+				response_text, _, _ = self._extract_content_blocks(response)
+				if response_text.strip():
+					raise ModelOutputFormatError(
+						'Expected tool use in response but got text content',
+						model=self.name,
+						raw_text=response_text,
+						finish_reason=getattr(response, 'stop_reason', None),
+						usage=usage,
+					)
 
 				# If no tool use block found, raise an error
 				raise ValueError('Expected tool use in response but none found')
+
+		except ModelOutputFormatError:
+			raise
 
 		except APIConnectionError as e:
 			raise ModelProviderError(message=e.message, model=self.name) from e

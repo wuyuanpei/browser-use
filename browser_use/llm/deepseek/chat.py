@@ -112,6 +112,24 @@ class ChatDeepSeek(BaseChatModel):
 			}
 		return common
 
+	@staticmethod
+	def _salvage_json_output(content: str, output_format: type[T]) -> T | None:
+		decoder = json.JSONDecoder()
+		pos = 0
+		while (start := content.find('{', pos)) != -1:
+			try:
+				parsed, end = decoder.raw_decode(content, start)
+			except json.JSONDecodeError:
+				pos = start + 1
+				continue
+			if isinstance(parsed, dict):
+				try:
+					return output_format.model_validate(parsed)
+				except ValidationError:
+					pass
+			pos = max(start + 1, end)
+		return None
+
 	@overload
 	async def ainvoke(
 		self,
@@ -208,6 +226,18 @@ class ChatDeepSeek(BaseChatModel):
 				)
 				msg = resp.choices[0].message
 				if not msg.tool_calls:
+					content = msg.content if isinstance(msg.content, str) else ''
+					if output_format is not None and content.strip():
+						salvaged = self._salvage_json_output(content, output_format)
+						if salvaged is not None:
+							return ChatInvokeCompletion(completion=salvaged, usage=self._get_usage(resp))
+						raise ModelOutputFormatError(
+							'Expected tool_calls in response but got text content',
+							model=self.name,
+							raw_text=content,
+							finish_reason=getattr(resp.choices[0], 'finish_reason', None),
+							usage=self._get_usage(resp),
+						)
 					raise ValueError('Expected tool_calls in response but got none')
 				raw_args = msg.tool_calls[0].function.arguments
 				try:

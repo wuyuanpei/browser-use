@@ -35,11 +35,16 @@ def prepare_screenshot(
 	if not png_b64 or min(viewport_w, viewport_h, max_side) <= 0:
 		return None
 	try:
-		with Image.open(io.BytesIO(base64.b64decode(png_b64, validate=True)), formats=['PNG']) as source:
+		raw_bytes = base64.b64decode(png_b64, validate=True)
+		with Image.open(io.BytesIO(raw_bytes), formats=['PNG', 'JPEG']) as source:
 			scale = source.width / viewport_w
 			rect_scale = min(1.0, max_side / max(viewport_w, viewport_h))
 			width = max(1, round(viewport_w * rect_scale))
 			height = max(1, round(viewport_h * rect_scale))
+			if source.format == 'JPEG' and source.size == (width, height):
+				return PreparedImage(
+					png_b64, width, height, scale, len(raw_bytes), (width / viewport_w, height / viewport_h)
+				)
 			image = source.convert('RGB')
 			if image.size != (width, height):
 				image = image.resize((width, height), Image.Resampling.LANCZOS)

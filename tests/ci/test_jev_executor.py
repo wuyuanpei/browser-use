@@ -871,7 +871,7 @@ async def test_indeterminate_embedded_scroll_uses_visible_evidence(scenario, jev
 	shadow_script = """
 		const shadow = document.getElementById('shadow-host').attachShadow({mode: 'open'});
 		shadow.innerHTML = '<div id="sr" style="height:70vh;overflow-y:auto">'
-			+ '<p>Shadow opening</p><div style="height:200vh"></div><p>Shadow end</p></div>';
+			+ '<p style="position:sticky;top:0">Shadow opening</p><div style="height:200vh"></div><p>Shadow end</p></div>';
 		const sr = shadow.getElementById('sr');
 		sr.addEventListener('scroll', () => { window.__frameScrollY = sr.scrollTop; });
 	"""

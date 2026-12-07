@@ -1645,3 +1645,108 @@ async def test_wave_a3_precheck_discard_cap_hands_back_after_three_discards(jev_
 		assert stop is not None and stop[0] == 'observation_changed'
 	finally:
 		await close_driver(agent)
+
+
+# ---------------------------------------------------------------------------
+# Wave A4: Concurrency-Safe UsageLedger, Adaptive Download Timeout & Preview Fallback
+# ---------------------------------------------------------------------------
+
+
+async def test_wave_a4_usage_ledger_concurrent_invocations_do_not_misattribute_to_other(tmp_path):
+	import asyncio
+	from types import SimpleNamespace
+
+	from browser_use.agent.jev.trace import JevTrace
+	from browser_use.agent.jev.usage import UsageLedger
+	from browser_use.llm.views import ChatInvokeUsage
+	from browser_use.tokens.service import TokenCost
+
+	cost = TokenCost(include_cost=False)
+	trace = JevTrace(tmp_path / 'usage.jsonl', 'agent-wave-a4')
+	ledger = UsageLedger(cost, trace)
+	summary_started = asyncio.Event()
+	release_summary = asyncio.Event()
+
+	class FakeLLM:
+		def __init__(self, model: str, tokens: int, *, wait: bool = False):
+			self.model = model
+			self.tokens = tokens
+			self.wait = wait
+
+		async def ainvoke(self, messages, **kwargs):
+			usage = ChatInvokeUsage(
+				prompt_tokens=self.tokens,
+				prompt_cached_tokens=0,
+				prompt_cache_creation_tokens=0,
+				prompt_image_tokens=0,
+				completion_tokens=10,
+				total_tokens=self.tokens + 10,
+			)
+			if self.wait:
+				summary_started.set()
+				await release_summary.wait()
+			cost.add_usage(self.model, usage)
+			return SimpleNamespace(completion='ok', usage=usage)
+
+	summary_llm = FakeLLM('summary-m', 100, wait=True)
+	text_llm = FakeLLM('text-m', 50, wait=False)
+
+	t_summary = asyncio.create_task(ledger.invoke(1, 'summary', summary_llm, []))
+	await summary_started.wait()
+	await ledger.invoke(2, 'text', text_llm, [])
+	release_summary.set()
+	await t_summary
+	await ledger.sync_other(3)
+
+	assert ledger.roles['summary'].calls == 1 and ledger.roles['summary'].prompt_tokens == 100
+	assert ledger.roles['text'].calls == 1 and ledger.roles['text'].prompt_tokens == 50
+	assert ledger.roles['other'].calls == 0
+
+
+def test_wave_a4_click_download_timeout_deny_list_and_signals():
+	from browser_use.browser.watchdogs.default_action_watchdog import DefaultActionWatchdog
+
+	def fake_node(tag: str, attrs: dict[str, str], text: str = ''):
+		node = Mock()
+		node.tag_name = tag
+		node.attributes = attrs
+		node.get_all_children_text = Mock(return_value=text)
+		return node
+
+	timeout = DefaultActionWatchdog._click_download_timeout
+	assert timeout(fake_node('input', {'type': 'text'})) == 0.0
+	assert timeout(fake_node('input', {'type': 'checkbox'})) == 0.0
+	assert timeout(fake_node('textarea', {})) == 0.0
+	assert timeout(fake_node('div', {'role': 'tab'}, '详情')) == 0.0
+	assert timeout(fake_node('a', {'download': ''}, '保存')) == 0.5
+	assert timeout(fake_node('a', {'href': 'https://x.test/report.pdf'}, '查看')) == 0.5
+	assert timeout(fake_node('button', {}, '导出 CSV')) == 0.5
+	assert timeout(fake_node('div', {'onclick': 'blobDownload()'}, '生成报告')) == 0.15
+
+
+def test_wave_a4_research_state_preview_fallback_while_summary_pending(tmp_path):
+	from browser_use.agent.jev.research import CaptureStore
+
+	store = CaptureStore(tmp_path / 'captures', 'agent-a4')
+	obs = Observation(
+		step=1,
+		url='https://example.org/doc',
+		title='Doc',
+		scroll={'y': 0, 'viewport_height': 800, 'page_height': 800, 'pixels_above': 0, 'pixels_below': 0},
+		visible_text='First line of content\n' + 'x' * 300,
+		links=[],
+		candidates={},
+		tabs=[],
+		can_go_back=False,
+		is_pdf=False,
+		state_error=None,
+		fingerprint='fp-a4',
+	)
+	rec = store.add('sg1', 1, {'url': obs.url, 'title': obs.title, 'text': obs.visible_text, 'links': []})
+	rs = store.research_state(obs)
+	assert rs is not None
+	preview = rs['collected_pages'][0]['summary']
+	assert preview is not None and preview.startswith('First line of content') and len(preview) <= 200
+	rec.summary = 'Concise LLM summary'
+	rs2 = store.research_state(obs)
+	assert rs2 is not None and rs2['collected_pages'][0]['summary'] == 'Concise LLM summary'

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 from contextlib import suppress
 from typing import Literal
 
@@ -44,8 +45,66 @@ class _RichTextReplacementError(BrowserError):
 	"""A replacement that may have edited the field cannot use page typing as a fallback."""
 
 
+_NO_DOWNLOAD_INPUT_TYPES = frozenset(
+	{
+		'checkbox',
+		'radio',
+		'text',
+		'search',
+		'email',
+		'password',
+		'number',
+		'tel',
+		'url',
+		'date',
+		'time',
+		'datetime-local',
+		'month',
+		'week',
+		'range',
+		'color',
+	}
+)
+_NO_DOWNLOAD_ROLES = frozenset(
+	{'checkbox', 'radio', 'switch', 'textbox', 'searchbox', 'combobox', 'slider', 'spinbutton', 'tab'}
+)
+_DOWNLOAD_HREF_EXT_RE = re.compile(
+	r'\.(?:pdf|csv|xlsx?|docx?|pptx?|zip|tar|gz|rar|7z|png|jpe?g|svg|mp4|mp3|json|xml|txt)(?:[?#]|$)',
+	re.IGNORECASE,
+)
+_DOWNLOAD_SIGNAL_RE = re.compile(r'下载|导出|附件|download|export|attachment', re.IGNORECASE)
+
+
 class DefaultActionWatchdog(BaseWatchdog):
 	"""Handles default browser actions like click, type, and scroll using CDP."""
+
+	@staticmethod
+	def _click_download_timeout(element_node: EnhancedDOMTreeNode) -> float:
+		tag = (element_node.tag_name or '').lower()
+		attrs = element_node.attributes or {}
+		role = (attrs.get('role') or '').lower()
+		input_type = (attrs.get('type') or 'text').lower() if tag == 'input' else ''
+		if tag in {'textarea', 'option'} or (tag == 'input' and input_type in _NO_DOWNLOAD_INPUT_TYPES):
+			return 0.0
+		if role in _NO_DOWNLOAD_ROLES:
+			return 0.0
+		href = attrs.get('href') or ''
+		if 'download' in attrs or (href and _DOWNLOAD_HREF_EXT_RE.search(href)):
+			return 0.5
+		label_blob = ' '.join(
+			part
+			for part in (
+				attrs.get('aria-label', ''),
+				attrs.get('title', ''),
+				href,
+				element_node.get_all_children_text(max_depth=2) or '',
+			)
+			if part
+		)
+		if label_blob and _DOWNLOAD_SIGNAL_RE.search(label_blob):
+			return 0.5
+		# Keep a short 150ms grace window for generic buttons/SPA Blob triggers while avoiding 500ms tax per click.
+		return 0.15
 
 	async def _execute_click_with_download_detection(
 		self,
@@ -129,6 +188,10 @@ class DefaultActionWatchdog(BaseWatchdog):
 			# Check for validation errors - return them immediately without waiting for downloads
 			if isinstance(click_metadata, dict) and 'validation_error' in click_metadata:
 				return click_metadata
+
+			# Skip waiting when no downloads watchdog is attached or this control cannot trigger a download.
+			if not downloads_watchdog or download_start_timeout <= 0:
+				return click_metadata if isinstance(click_metadata, dict) else None
 
 			# Wait briefly to see if a download starts
 			try:
@@ -374,7 +437,10 @@ class DefaultActionWatchdog(BaseWatchdog):
 					self.logger.warning('⚠️ PDF generation failed, falling back to regular click')
 
 			# Execute click with automatic download detection
-			click_metadata = await self._execute_click_with_download_detection(self._click_element_node_impl(element_node))
+			click_metadata = await self._execute_click_with_download_detection(
+				self._click_element_node_impl(element_node),
+				download_start_timeout=self._click_download_timeout(element_node),
+			)
 
 			# Check for validation errors
 			if isinstance(click_metadata, dict) and 'validation_error' in click_metadata:
@@ -934,19 +1000,39 @@ class DefaultActionWatchdog(BaseWatchdog):
 			viewport_height = viewport['clientHeight']
 
 			scrolled_into_view = False
-			# Scroll element into view FIRST before getting coordinates
-			try:
-				await cdp_session.cdp_client.send.DOM.scrollIntoViewIfNeeded(
-					params={'backendNodeId': backend_node_id}, session_id=session_id
-				)
-				scrolled_into_view = True
-				await asyncio.sleep(0.05)  # Wait for scroll to complete
-				self.logger.debug('Scrolled element into view before getting coordinates')
-			except Exception as e:
-				self.logger.debug(f'Failed to scroll element into view: {e}')
-
-			# Get element coordinates using the unified method AFTER scrolling
 			element_rect = await self.browser_session.get_element_coordinates(backend_node_id, cdp_session)
+			pre_geometry = None
+			already_in_viewport = bool(
+				element_rect
+				and element_rect.width > 0
+				and element_rect.height > 0
+				and element_rect.x >= 4
+				and element_rect.y >= 4
+				and element_rect.x + element_rect.width <= viewport_width - 4
+				and element_rect.y + element_rect.height <= viewport_height - 4
+			)
+			if already_in_viewport and element_rect is not None:
+				pre_cx = element_rect.x + element_rect.width / 2
+				pre_cy = element_rect.y + element_rect.height / 2
+				pre_geometry = await self._main_frame_click_geometry(cdp_session, backend_node_id, pre_cx, pre_cy)
+				if pre_geometry is not None and pre_geometry.get('modal') is not None:
+					label = pre_geometry['modal'] or 'unnamed overlay'
+					raise BrowserError(f'Element is blocked by an active modal/overlay ("{label}"); handle the overlay first.')
+			if pre_geometry is None or pre_geometry.get('point') is None:
+				# Scroll element into view when not cleanly clickable inside the current viewport.
+				try:
+					await cdp_session.cdp_client.send.DOM.scrollIntoViewIfNeeded(
+						params={'backendNodeId': backend_node_id}, session_id=session_id
+					)
+					scrolled_into_view = True
+					await asyncio.sleep(0.05)  # Wait for scroll to complete
+					self.logger.debug('Scrolled element into view before getting coordinates')
+				except Exception as e:
+					self.logger.debug(f'Failed to scroll element into view: {e}')
+
+				# Get element coordinates using the unified method AFTER scrolling
+				element_rect = await self.browser_session.get_element_coordinates(backend_node_id, cdp_session)
+				pre_geometry = None
 
 			# Convert rect to quads format if we got coordinates
 			quads = []
@@ -1048,8 +1134,12 @@ class DefaultActionWatchdog(BaseWatchdog):
 			center_x = max(0, min(viewport_width - 1, center_x))
 			center_y = max(0, min(viewport_height - 1, center_y))
 
-			# Check for occlusion before attempting CDP click
-			geometry = await self._main_frame_click_geometry(cdp_session, backend_node_id, center_x, center_y)
+			# Check for occlusion before attempting CDP click (reuse verified in-viewport geometry when available)
+			geometry = (
+				pre_geometry
+				if pre_geometry is not None
+				else await self._main_frame_click_geometry(cdp_session, backend_node_id, center_x, center_y)
+			)
 			if geometry is None:
 				is_occluded = await self._check_element_occlusion(backend_node_id, center_x, center_y, cdp_session)
 			else:

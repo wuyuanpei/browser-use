@@ -78,10 +78,18 @@ class CaptureStore:
 		available = self.available(obs)
 		if not available and not self.records:
 			return None
+		pages = []
+		for r in self.records:
+			item = r.model_dump(include={'id', 'url', 'title', 'summary'})
+			if item['summary'] is None:
+				preview = ' '.join(content_lines(r.text))[:200]
+				if preview:
+					item['summary'] = preview
+			pages.append(item)
 		return {
 			'collect_available': available,
 			'current_page_saved': self.is_saved(obs.url, obs.visible_text),
-			'collected_pages': [r.model_dump(include={'id', 'url', 'title', 'summary'}) for r in self.records],
+			'collected_pages': pages,
 		}
 
 	def planner_state(self, mode: str, backend: str, run: SubgoalRun | None, page: tuple[str, str] | None) -> str:

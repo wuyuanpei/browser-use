@@ -1750,3 +1750,138 @@ def test_wave_a4_research_state_preview_fallback_while_summary_pending(tmp_path)
 	rec.summary = 'Concise LLM summary'
 	rs2 = store.research_state(obs)
 	assert rs2 is not None and rs2['collected_pages'][0]['summary'] == 'Concise LLM summary'
+
+
+# ---------------------------------------------------------------------------
+# Wave B: Multiline <form> Enter, Rich-Text Caret/Replace/Value/Format & Combobox
+# ---------------------------------------------------------------------------
+
+
+def test_wave_b_form_multiline_editor_exempts_enter_while_compact_chat_guards_send():
+	from browser_use.agent.jev.service import JevExecutor
+
+	send_btn = Candidate(
+		key='90', kind='element', role='button', name='发送', risky_effect='send', is_submit=True, form_key='f1'
+	)
+	pub_btn = Candidate(
+		key='91', kind='element', role='button', name='发布', risky_effect='publish', is_submit=True, form_key='f1'
+	)
+	tall_ta = Candidate(
+		key='1',
+		kind='element',
+		role='textbox',
+		name='正文',
+		tag='textarea',
+		editable=True,
+		form_key='f1',
+		rect={'x': 0, 'y': 0, 'w': 600, 'h': 180},
+	)
+	tall_rt = Candidate(
+		key='2',
+		kind='element',
+		role='textbox',
+		name='文章正文',
+		tag='div',
+		editable=True,
+		rich_text=True,
+		form_key='f1',
+		rect={'x': 0, 'y': 0, 'w': 600, 'h': 180},
+	)
+	short_chat_ta = Candidate(
+		key='3',
+		kind='element',
+		role='textbox',
+		name='聊天输入',
+		tag='textarea',
+		editable=True,
+		form_key='f1',
+		rect={'x': 0, 'y': 0, 'w': 400, 'h': 44},
+	)
+	obs = Observation(
+		step=1,
+		url='https://example.org/compose',
+		title='Compose',
+		scroll={'y': 0, 'viewport_height': 800, 'page_height': 800, 'pixels_above': 0, 'pixels_below': 0},
+		visible_text='Compose',
+		links=[],
+		candidates={'CLICK': [send_btn, pub_btn], 'TYPE_TEXT': [tall_ta, tall_rt, short_chat_ta], 'SELECT': [], 'SCROLL_UP': [], 'SCROLL_DOWN': []},
+		tabs=[],
+		can_go_back=False,
+		is_pdf=False,
+		state_error=None,
+		fingerprint='fp-form',
+	)
+	assert rules.enter_effect(tall_ta, [send_btn, pub_btn]) is None
+	assert rules.enter_effect(tall_rt, [send_btn, pub_btn]) is None
+	assert JevExecutor._enter_is_submit(obs, tall_ta) is False
+	assert JevExecutor._enter_is_submit(obs, tall_rt) is False
+	# Short <form><textarea> still guards 'send', but not 'publish'
+	assert rules.enter_effect(short_chat_ta, [send_btn]) == ('send', send_btn)
+	assert rules.enter_effect(short_chat_ta, [pub_btn]) is None
+
+
+async def test_wave_b_rich_text_caret_formatting_tag_void_safety_and_multiparagraph_replace(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/wave-b-rt',
+		"""
+		<div id="ed-fmt" role="textbox" aria-label="格式正文" contenteditable="true" style="width:400px;height:120px;border:1px solid #ccc"><p>前文</p><p><strong id="b"><br></strong></p></div>
+		<div id="ed-zwsp" role="textbox" aria-label="零宽格式" contenteditable="true" style="width:400px;height:120px;border:1px solid #ccc"><p>前文<span id="red" style="color:rgb(255,0,0)">&#8203;</span></p></div>
+		<div id="ed-void" role="textbox" aria-label="组件正文" contenteditable="true" style="width:400px;height:120px;border:1px solid #ccc"><p>起点<span id="void-pill" contenteditable="false" data-slate-void="true">[附件]</span></p></div>
+		<div id="ed-multi" role="textbox" aria-label="多段正文" contenteditable="true" style="width:400px;height:140px;border:1px solid #ccc"><p>旧第一段</p><p>旧第二段</p></div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	by_id = {node.attributes.get('id'): node for node in summary.dom_state.selector_map.values()}
+
+	from browser_use.browser.events import TypeTextEvent
+
+	# 1. Typing with clear=False collapses inside empty trailing <strong> and styled <span>
+	await jev_browser.event_bus.dispatch(TypeTextEvent(node=by_id['ed-fmt'], text='加粗字', clear=False))
+	assert await browser_eval(jev_browser, "document.getElementById('b').textContent") == '加粗字'
+	await jev_browser.event_bus.dispatch(TypeTextEvent(node=by_id['ed-zwsp'], text='红字', clear=False))
+	assert '红字' in await browser_eval(jev_browser, "document.getElementById('red').textContent")
+
+	# 2. Void non-editable pill is NEVER entered or mutated when typing with clear=False
+	await jev_browser.event_bus.dispatch(TypeTextEvent(node=by_id['ed-void'], text='后缀', clear=False))
+	assert await browser_eval(jev_browser, "document.getElementById('void-pill').textContent") == '[附件]'
+	assert '后缀' in await browser_eval(jev_browser, "document.getElementById('ed-void').innerText")
+
+	# 3. Replacing a multi-paragraph editor succeeds cleanly (no textContent vs selection newline mismatch!)
+	await jev_browser.event_bus.dispatch(TypeTextEvent(node=by_id['ed-multi'], text='全新替换内容', clear=True))
+	assert await browser_eval(jev_browser, "document.getElementById('ed-multi').innerText.trim()") == '全新替换内容'
+
+
+async def test_wave_b_rich_text_value_format_and_non_editable_combobox(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/wave-b-obs',
+		"""
+		<div id="ed" role="textbox" aria-label="邮件正文" contenteditable="true" style="width:400px;height:160px;font-family:sans-serif">
+			<span class="ql-placeholder" aria-hidden="true">请输入正文</span>
+			<p><span style="font-family:Georgia">引用段落</span> <a href="https://example.org/ref">参考链接</a></p>
+		</div>
+		<div id="custom-combo" role="combobox" tabindex="0" onclick="window.opened=true" style="width:160px;height:32px;border:1px solid #999">选择分类</div>
+		<input id="input-combo" role="combobox" type="text" aria-label="搜索城市" style="width:160px;height:32px">
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+
+	# Rich-text Candidate.value skips placeholder/aria-hidden and includes real content
+	ed_cand = next(c for c in obs.candidates['TYPE_TEXT'] if c.name == '邮件正文')
+	assert ed_cand.value is not None
+	assert '引用段落' in ed_cand.value and '请输入正文' not in ed_cand.value
+
+	# read_rich_text_format reports fontFamily + a[href] link
+	ed_node = summary.dom_state.selector_map[ed_cand.index]
+	fmt = await state.read_rich_text_format(jev_browser, ed_node)
+	assert fmt is not None and 'font=Georgia' in fmt and 'link=https://example.org/ref' in fmt
+
+	# Non-editable <div role="combobox"> is CLICK-only; <input role="combobox"> stays editable!
+	type_ids = {summary.dom_state.selector_map[c.index].attributes.get('id') for c in obs.candidates['TYPE_TEXT'] if c.index is not None}
+	click_ids = {summary.dom_state.selector_map[c.index].attributes.get('id') for c in obs.candidates['CLICK'] if c.index is not None}
+	assert 'custom-combo' not in type_ids and 'custom-combo' in click_ids
+	assert 'input-combo' in type_ids

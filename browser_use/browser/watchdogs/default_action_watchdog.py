@@ -1898,6 +1898,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 						);
 						const isEditableFormattingLeaf = (el) => {
 							if (isVoidOrWidget(el) || el === this) return false;
+							if (el.classList.contains('ql-cursor')) return true;
 							const tag = el.tagName;
 							if (['B', 'STRONG', 'I', 'EM', 'U', 'S', 'DEL', 'MARK', 'FONT', 'SUB', 'SUP', 'CODE'].includes(tag)) return true;
 							return tag === 'SPAN' && Boolean(el.getAttribute('style'));
@@ -1905,10 +1906,11 @@ class DefaultActionWatchdog(BaseWatchdog):
 						let leaf = this;
 						while (leaf.lastChild) {
 							let child = leaf.lastChild;
-							while (child && child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim() && child.previousSibling) {
+							// Keep zero-width format anchors (\ufeff / \u200b) such as Quill .ql-cursor intact.
+							while (child && child.nodeType === Node.TEXT_NODE && !/[^\\t\\n\\r ]/.test(child.nodeValue) && child.previousSibling) {
 								child = child.previousSibling;
 							}
-							if (!child || (child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim())) break;
+							if (!child || (child.nodeType === Node.TEXT_NODE && !/[^\\t\\n\\r ]/.test(child.nodeValue))) break;
 							if (child.nodeType === Node.ELEMENT_NODE && isVoidOrWidget(child)) break;
 							leaf = child;
 						}
@@ -2396,10 +2398,40 @@ class DefaultActionWatchdog(BaseWatchdog):
 			if not object_id:
 				raise ValueError('Could not get object_id for element')
 
-			# Step 1: Focus the element using simple strategy
-			focused_successfully = await self._focus_element_simple(
-				backend_node_id=backend_node_id, object_id=object_id, cdp_session=cdp_session, input_coordinates=input_coordinates
-			)
+			# Step 1: Focus the element using simple strategy.
+			# When appending into an already-focused contenteditable whose collapsed caret is already
+			# at the end, skip DOM.focus() + selection.collapse() so pending editor marks
+			# (Blink EditingStyle, ProseMirror storedMarks, Slate editor.marks, Quill ql-cursor) survive.
+			preserve_rich_caret = False
+			if not clear and element_node.tag_name not in ('input', 'textarea'):
+				try:
+					caret_check = await cdp_session.cdp_client.send.Runtime.callFunctionOn(
+						params={
+							'objectId': object_id,
+							'functionDeclaration': """function() {
+								if (!this.isConnected || !this.isContentEditable) return false;
+								const doc = this.ownerDocument;
+								if (!this.contains(doc.activeElement)) return false;
+								const sel = doc.getSelection();
+								if (!sel || !sel.isCollapsed || sel.rangeCount === 0 || !this.contains(sel.anchorNode)) return false;
+								const tail = sel.getRangeAt(0).cloneRange();
+								tail.setEnd(this, this.childNodes.length);
+								return !tail.toString();
+							}""",
+							'returnByValue': True,
+						},
+						session_id=cdp_session.session_id,
+					)
+					preserve_rich_caret = caret_check.get('result', {}).get('value') is True
+				except Exception:
+					preserve_rich_caret = False
+
+			if preserve_rich_caret:
+				focused_successfully = True
+			else:
+				focused_successfully = await self._focus_element_simple(
+					backend_node_id=backend_node_id, object_id=object_id, cdp_session=cdp_session, input_coordinates=input_coordinates
+				)
 
 			# Step 2: Check if this element requires direct value assignment (date/time inputs)
 			requires_direct_assignment = self._requires_direct_value_assignment(element_node)
@@ -2453,7 +2485,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 						raise BrowserError('Could not clear the editable target.')
 					self.logger.warning('⚠️ Text field clearing failed, typing may append to existing text')
 
-			elif not await self._move_caret_to_end(object_id, cdp_session) and not is_rich_editable:
+			elif not preserve_rich_caret and not await self._move_caret_to_end(object_id, cdp_session) and not is_rich_editable:
 				raise RuntimeError('Could not place the caret at the end of the editable field')
 
 			if is_rich_editable and await self._insert_rich_text(object_id, cdp_session, text):
@@ -2861,17 +2893,40 @@ class DefaultActionWatchdog(BaseWatchdog):
 				params={
 					'expression': f"""(() => {{
 						const root = document.scrollingElement || document.documentElement;
-							const hit = document.elementFromPoint({x}, {y});
-							const frame = hit instanceof HTMLIFrameElement;
-							const frameRoot = frame ? hit.contentDocument?.scrollingElement : null;
-							let inner = hit;
+						const hit = document.elementFromPoint({x}, {y});
+						const frame = hit instanceof HTMLIFrameElement;
+						let frameDoc = null;
+						try {{ frameDoc = frame ? hit.contentDocument : null; }} catch {{ frameDoc = null; }}
+						const frameRoot = frameDoc ? (frameDoc.scrollingElement || frameDoc.documentElement) : null;
+						let frameCanScroll = false;
+						if (frameDoc && frameRoot) {{
+							const fWin = frameDoc.defaultView || window;
+							const canElScroll = (el) => Boolean(
+								el && el.scrollHeight > el.clientHeight + 2 &&
+								!/^(hidden|clip)$/.test(fWin.getComputedStyle(el).overflowY)
+							);
+							frameCanScroll = canElScroll(frameRoot);
+							if (!frameCanScroll) {{
+								const fRect = hit.getBoundingClientRect();
+								let fHit = frameDoc.elementFromPoint({x} - fRect.left, {y} - fRect.top);
+								while (fHit && fHit !== frameRoot) {{
+									if (fHit.scrollHeight > fHit.clientHeight + 2 &&
+										/^(auto|scroll|overlay)$/.test(fWin.getComputedStyle(fHit).overflowY)) {{
+										frameCanScroll = true;
+										break;
+									}}
+									fHit = fHit.parentElement;
+								}}
+							}}
+						}}
+						let inner = hit;
 						while (inner && inner !== root && !(
 							inner.scrollHeight > inner.clientHeight + 2 &&
 							/^(auto|scroll|overlay)$/.test(getComputedStyle(inner).overflowY)
 						)) inner = inner.parentElement || inner.getRootNode().host;
 						if (inner === root) inner = null;
-							return {{root, inner, frame, frameRoot, rootY: root.scrollTop,
-								innerY: inner?.scrollTop ?? 0, frameY: frameRoot?.scrollTop ?? 0}};
+						return {{root, inner, frame, frameRoot, frameCanScroll, rootY: root.scrollTop,
+							innerY: inner?.scrollTop ?? 0, frameY: frameRoot?.scrollTop ?? 0}};
 					}})()"""
 				},
 				session_id=session_id,
@@ -2898,8 +2953,11 @@ class DefaultActionWatchdog(BaseWatchdog):
 						'functionDeclaration': """function(dy, acknowledged) {
 							const moved = (el, initial) => el?.isConnected && Math.abs(el.scrollTop - initial) >= 5;
 							if (moved(this.root, this.rootY) || moved(this.inner, this.innerY)) return true;
-							// A center hit inside a frame may scroll its own document. Never replay it on the outer page.
-							if (this.frame) return moved(this.frameRoot, this.frameY) || acknowledged;
+							// A center hit inside a cross-origin or scrollable frame may scroll its own document.
+							// Only fall through to an outer scrollable container when the same-origin frame cannot scroll.
+							if (this.frame && (this.frameRoot === null || this.frameCanScroll)) {
+								return moved(this.frameRoot, this.frameY) || acknowledged;
+							}
 							if (!this.root.isConnected || (this.inner && !this.inner.isConnected)) return false;
 							if (this.inner) {
 								this.inner.scrollBy({top: dy, behavior: 'instant'});

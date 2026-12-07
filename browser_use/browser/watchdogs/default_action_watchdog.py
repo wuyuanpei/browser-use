@@ -101,7 +101,9 @@ class DefaultActionWatchdog(BaseWatchdog):
 		)
 		if label_blob and _DOWNLOAD_SIGNAL_RE.search(label_blob):
 			return 0.5
-		# Keep a short 150ms grace window for generic buttons/SPA Blob triggers while avoiding 500ms tax per click.
+		if tag == 'button':
+			return 0.5
+		# Keep a short 150ms grace window for generic div/span triggers while avoiding 500ms tax per click.
 		return 0.15
 
 	async def _execute_click_with_download_detection(

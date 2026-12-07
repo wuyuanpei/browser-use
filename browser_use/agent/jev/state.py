@@ -1470,25 +1470,6 @@ def _drop_click_wrappers(
 	indexed = {id(nodes[candidate.index]): candidate for candidate in clicks if candidate.index is not None}
 	wrappers: dict[int, Candidate] = {}
 	removed: set[str] = set()
-	hinted_owners = {nid: c for nid, c in indexed.items() if c.context.get('action_hint')}
-	# The same click can be offered on the icon, its count, and the listener that owns them.
-	# Stop at the nearest independent control so neighboring/nested actions keep their own effect.
-	for child in clicks if hinted_owners else ():
-		if child.index is None:
-			continue
-		node = nodes[child.index]
-		icon = not child.name and node.tag_name in {'svg', 'path', 'i', 'img'}
-		if not (icon or (node.tag_name == 'span' and child.name)) or _owns_click(node):
-			continue
-		parent = next((p for p in _control_ancestors(node) if _owns_click(p)), None)
-		owner = hinted_owners.get(id(parent))
-		if not parent or not owner or not _covers_click(parent, node):
-			continue
-		if icon:
-			removed.add(child.key)
-		elif child.name == owner.name:
-			child.context['action_hint'] = owner.context['action_hint']
-			child.risky_effect = owner.risky_effect
 	for candidate in clicks:
 		if candidate.index is None or not candidate.name:
 			continue
@@ -1511,13 +1492,16 @@ def _drop_click_wrappers(
 			and _covers_click(node, parent)
 		):
 			removed.add(candidate.key)
+		hint_only_risk = bool(candidate.risky_effect and candidate.risky_effect == candidate.context.get('action_hint'))
 		if (
 			candidate.role in {'div', 'span'}
 			and node.tag_name == candidate.role
 			and not node.has_js_click_listener
 			and not (node.snapshot_node and node.snapshot_node.is_clickable)
 			and not {'role', 'tabindex', 'aria-label', 'aria-labelledby'} & node.attributes.keys()
-			and not (candidate.editable or candidate.states or candidate.risky_effect or candidate.is_submit)
+			and not (
+				candidate.editable or candidate.states or (candidate.risky_effect and not hint_only_risk) or candidate.is_submit
+			)
 		):
 			wrappers[id(node)] = candidate
 	for candidate in wrappers.values():
@@ -1536,12 +1520,36 @@ def _drop_click_wrappers(
 		while parent is not None and parent.tag_name in {'div', 'span'}:
 			if parent.has_js_click_listener or (parent.snapshot_node and parent.snapshot_node.is_clickable):
 				owner = indexed.get(id(parent))
-				if owner and owner.name == candidate.name and _covers_click(parent, node):
+				if (
+					owner
+					and owner.name == candidate.name
+					and (not candidate.risky_effect or owner.risky_effect == candidate.risky_effect)
+					and _covers_click(parent, node)
+				):
 					removed.add(candidate.key)
 				break
 			if not _has_only_layout_attributes(parent):
 				break
 			parent = parent.parent
+	hinted_owners = {nid: c for nid, c in indexed.items() if c.context.get('action_hint')}
+	# The same click can be offered on the icon, any retained count, and the listener that owns them.
+	# Stop at the nearest independent control so neighboring/nested actions keep their own effect.
+	for child in clicks if hinted_owners else ():
+		if child.index is None or child.key in removed:
+			continue
+		node = nodes[child.index]
+		icon = not child.name and node.tag_name in {'svg', 'path', 'i', 'img'}
+		if not (icon or (node.tag_name == 'span' and child.name)) or _owns_click(node):
+			continue
+		parent = next((p for p in _control_ancestors(node) if _owns_click(p)), None)
+		owner = hinted_owners.get(id(parent))
+		if not parent or not owner or not _covers_click(parent, node):
+			continue
+		if icon:
+			removed.add(child.key)
+		elif child.name == owner.name:
+			child.context['action_hint'] = owner.context['action_hint']
+			child.risky_effect = owner.risky_effect
 	# Collapse duplicate visible proxies bound to the same hidden native checkbox/radio input.
 	proxy_groups: dict[int, list[Candidate]] = defaultdict(list)
 	for candidate in clicks:

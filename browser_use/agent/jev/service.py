@@ -372,6 +372,7 @@ class JevExecutor:
 		self._last_rich_text_field: _TypedField | None = None
 		self._diagnostic_omissions: list[DiagnosticOmission] = []
 		self._candidate_probe: asyncio.Task[None] | None = None
+		self._summary_tasks: list[asyncio.Task[None]] = []
 		self.pending_record: ActionRecord | None = None
 		self._record_target: Candidate | None = None
 		self._typed_field: _TypedField | None = None
@@ -467,6 +468,10 @@ class JevExecutor:
 		self._progress_urls.clear()
 		self._stalled_pages.clear()
 		self._no_progress_runs = 0
+		for task in self._summary_tasks:
+			if not task.done():
+				task.cancel()
+		self._summary_tasks.clear()
 		if not self._closed:
 			return
 		if self.active_run:
@@ -497,11 +502,13 @@ class JevExecutor:
 	def usage_by_role(self) -> dict[str, dict]:
 		return self.usage.summary()
 
-	async def invoke_llm(self, role: Role, llm: BaseChatModel, messages: list[BaseMessage], **kwargs: Any):
+	async def invoke_llm(
+		self, role: Role, llm: BaseChatModel, messages: list[BaseMessage], *, step: int | None = None, **kwargs: Any
+	):
 		if role == 'planner':
 			self._planner_attempt += 1
 			kwargs.setdefault('attempt', self._planner_attempt)
-		return await self.usage.invoke(self.step, role, llm, messages, **kwargs)
+		return await self.usage.invoke(self.step if step is None else step, role, llm, messages, **kwargs)
 
 	async def _invoke_system1(self, llm, messages, **kwargs):
 		return await self.invoke_llm('system1', llm, messages, **kwargs)
@@ -718,6 +725,44 @@ class JevExecutor:
 		)
 		return ActionResult(long_term_memory=f'Delegated {run.id} to System1: {params.objective}')
 
+	async def _drain_summary_tasks(self, *, timeout: float | None = 15.0, cancel_remaining: bool = False) -> None:
+		pending = [task for task in self._summary_tasks if not task.done()]
+		if pending:
+			remaining = self._time_remaining()
+			effective = min(timeout, remaining) if (timeout is not None and remaining is not None) else timeout
+			if effective is None or effective > 0:
+				_, still_pending = await asyncio.wait(pending, timeout=effective)
+			else:
+				still_pending = set(pending)
+			if cancel_remaining and still_pending:
+				for task in still_pending:
+					task.cancel()
+				with suppress(asyncio.CancelledError):
+					await asyncio.gather(*still_pending, return_exceptions=True)
+		self._summary_tasks = [task for task in self._summary_tasks if not task.done()]
+
+	async def _handback_after_drain(
+		self,
+		run: SubgoalRun,
+		stop: Stop,
+		obs: Observation | None,
+		choice: decision.Decision | None = None,
+		*,
+		navigation: list[dict[str, Any]] | None = None,
+		alignment_attempts: list[dict[str, Any]] | None = None,
+		reverted_inputs: list[str] | None = None,
+	) -> RouteResult:
+		await self._drain_summary_tasks()
+		return self._handback(
+			run,
+			stop,
+			obs,
+			choice,
+			navigation=navigation,
+			alignment_attempts=alignment_attempts,
+			reverted_inputs=reverted_inputs,
+		)
+
 	async def collect(self, session: BrowserSession) -> ActionResult:
 		action = self.pending_record
 		obs = self.last_observation
@@ -730,35 +775,48 @@ class JevExecutor:
 		if self.captures.is_saved(page['url'], page['text']):
 			return ActionResult(long_term_memory='The visible text is already saved; nothing new to collect.')
 		run = self.active_run
+		capture_step = self.step
 		media_stub: dict[str, Any] | None = None
 		try:
 			media_stub = self._detect_media_stub(self._routed_observation, page['text'])
 		except Exception as exc:
 			logger.debug('Could not inspect media stub during collect: %s', exc)
-		record = self.captures.add(run.id if run else None, self.step, page)
-		if action is not None and action.operation == 'COLLECT' and action.status == 'dispatched' and action.step == self.step:
+		record = self.captures.add(run.id if run else None, capture_step, page)
+		if action is not None and action.operation == 'COLLECT' and action.status == 'dispatched' and action.step == capture_step:
 			action.capture_saved = True
 		if run is not None:
 			run.new_evidence = True
 		payload = record.model_dump(include={'url', 'title', 'text', 'links'})
 		if media_stub:
 			payload['media_stub'] = media_stub
-		try:
-			record.summary = await self.helpers.summary(payload, original_goal=self.agent.task)
-			record.summary_status = 'ok'
-		except Exception as exc:
-			record.summary_status = 'failed'
-			record.summary_error = type(exc).__name__
-		self.captures.write(record)
-		self.trace.write(
-			'capture',
-			self.step,
-			capture_id=record.id,
-			url=record.url,
-			chars=len(record.text),
-			file=str(self.captures.path(record)),
-			summary_status=record.summary_status,
-		)
+
+		async def _summarize() -> None:
+			try:
+				record.summary = await self.helpers.summary(payload, original_goal=self.agent.task, step=capture_step)
+				record.summary_status = 'ok'
+			except asyncio.CancelledError:
+				record.summary_status = 'failed'
+				record.summary_error = 'CancelledError'
+				raise
+			except Exception as exc:
+				record.summary_status = 'failed'
+				record.summary_error = type(exc).__name__
+			finally:
+				self.captures.write(record)
+				self.trace.write(
+					'capture',
+					capture_step,
+					capture_id=record.id,
+					url=record.url,
+					chars=len(record.text),
+					file=str(self.captures.path(record)),
+					summary_status=record.summary_status,
+				)
+
+		if run is not None:
+			self._summary_tasks.append(asyncio.create_task(_summarize()))
+		else:
+			await _summarize()
 		return ActionResult(
 			long_term_memory=f'Saved capture {record.id}: {record.url} | {record.title}',
 			metadata={'capture_id': record.id, 'saved_new': True},
@@ -816,6 +874,8 @@ class JevExecutor:
 			include_regions=self.settings.effective_candidate_pipeline != 'pr5',
 			include_screenshot=include_screenshot,
 			alignment_mode=mode,
+			screenshot_format='jpeg',
+			screenshot_quality=self.settings.vision_jpeg_quality,
 		)
 		if isinstance(summary, state.UnalignedState):
 			self.trace.write(
@@ -1298,7 +1358,11 @@ class JevExecutor:
 							cdp = await browser.get_or_create_cdp_session(target_id, focus=False)
 							await cdp.cdp_client.send.Target.activateTarget(params={'targetId': target_id})
 						summary.screenshot = await state.capture_deferred_screenshot(
-							browser, summary, include_regions=self.settings.effective_candidate_pipeline != 'pr5'
+							browser,
+							summary,
+							include_regions=self.settings.effective_candidate_pipeline != 'pr5',
+							screenshot_format='jpeg',
+							screenshot_quality=self.settings.vision_jpeg_quality,
 						)
 					break
 				except TimeoutError:
@@ -1847,6 +1911,7 @@ class JevExecutor:
 		await self.usage.sync_other(self.step)
 		run = self.active_run
 		if not run:
+			await self._drain_summary_tasks()
 			viewport = browser_state_summary.jev_viewport
 			return self._planner((viewport['url'], viewport['text']) if viewport else None)
 		if self.pending_record and self.pending_record.status == 'predicted':
@@ -1859,7 +1924,9 @@ class JevExecutor:
 			obs = await state.observe(agent.browser_session, browser_state_summary, self.settings, self.step)
 		except Exception as exc:
 			self._emit_result()
-			return self._handback(run, ('unsupported_page', f'Could not observe the current page: {type(exc).__name__}'), None)
+			return await self._handback_after_drain(
+				run, ('unsupported_page', f'Could not observe the current page: {type(exc).__name__}'), None
+			)
 		previous = self.last_observation
 		self.last_observation = obs
 		self.observations = [*self.observations[-11:], obs]
@@ -1876,7 +1943,7 @@ class JevExecutor:
 		if reverted_inputs:
 			run.applied = any(action.applied for action in run.executed_actions)
 			detail = 'The page reverted the entered date in: ' + ', '.join(reverted_inputs)
-			return self._handback(run, ('action_error', detail), obs, reverted_inputs=reverted_inputs)
+			return await self._handback_after_drain(run, ('action_error', detail), obs, reverted_inputs=reverted_inputs)
 		if (scroll := obs.scroll_observation) and scroll.page_suppressed:
 			self.trace.write(
 				'scroll_page_suppressed',
@@ -1895,7 +1962,7 @@ class JevExecutor:
 				if stop[0] == 'unsupported_page' and isinstance(browser_state_summary, state.UnalignedState)
 				else None
 			)
-			return self._handback(run, stop, obs, alignment_attempts=attempts)
+			return await self._handback_after_drain(run, stop, obs, alignment_attempts=attempts)
 		verification_stalled = self._verification_stalled(run, key)
 
 		registered = set(agent.tools.registry.registry.actions)
@@ -2010,7 +2077,7 @@ class JevExecutor:
 				include_operation_href = True
 				maximum = self.settings.max_candidates
 				continue
-			return self._handback(run, size_error, obs)
+			return await self._handback_after_drain(run, size_error, obs)
 
 		self._audit_candidates(obs, candidate_obs, offered, selected_targets, registered, browser_state_summary, run)
 		self.usage.roles['system1'].decisions += 1
@@ -2038,7 +2105,7 @@ class JevExecutor:
 			request.stats['fallback_from'] = 'vision_rejected'
 			request.stats['decision_attempt'] += 1
 			if request.stats['request_chars'] > MAX_REQUEST_CHARS:
-				return self._handback(run, size_error, obs)
+				return await self._handback_after_drain(run, size_error, obs)
 			initial_stats = request.stats.copy()
 			reply = await self._ask_once(request)
 
@@ -2052,7 +2119,7 @@ class JevExecutor:
 					else f' Screenshots were disabled after Jev rejected an image (HTTP {rejected}).'
 				)
 			self._record_decision(request, None)
-			return self._handback(run, ('system1_error', detail), obs)
+			return await self._handback_after_drain(run, ('system1_error', detail), obs)
 		choice, text, stop = await self._assess_reply(run, obs, request, reply, enter_field)
 		if (
 			stop is not None
@@ -2084,7 +2151,7 @@ class JevExecutor:
 				and reply.has_probabilities
 				else None
 			)
-			return self._handback(run, stop, obs, choice, navigation=navigation)
+			return await self._handback_after_drain(run, stop, obs, choice, navigation=navigation)
 		assert choice is not None
 		target = choice.target
 		append = decision.resolve_text_mode(run.params.text_mode, target) == 'append'
@@ -2542,6 +2609,7 @@ class JevExecutor:
 			trigger = 'done_rewrite'
 		else:
 			return
+		await self._drain_summary_tasks(timeout=self._answer_time_left())
 		last_page = {'url': item.state.url, 'title': item.state.title, 'text': ''}
 		try:
 			async with asyncio.timeout(self._answer_time_left()):
@@ -2649,6 +2717,7 @@ class JevExecutor:
 			return
 		self._closed = True
 		try:
+			await self._drain_summary_tasks(timeout=10.0, cancel_remaining=True)
 			if self._candidate_probe is not None:
 				with suppress(asyncio.CancelledError, OSError):
 					await self._candidate_probe

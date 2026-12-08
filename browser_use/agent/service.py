@@ -1221,19 +1221,25 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		await self._maybe_compact_messages(step_info)
 
-		self._message_manager.create_state_messages(
-			browser_state_summary=browser_state_summary,
-			model_output=self.state.last_model_output,
-			result=self.state.last_result,
-			step_info=step_info,
-			use_vision=self.settings.use_vision,
-			page_filtered_actions=page_filtered_actions if page_filtered_actions else None,
-			sensitive_data=self.sensitive_data,
-			available_file_paths=self.available_file_paths,  # Always pass current available_file_paths
-			unavailable_skills_info=unavailable_skills_info,
-			plan_description=plan_description,
-			skip_state_update=True,
-		)
+		state_message_kwargs: dict[str, Any] = {
+			'browser_state_summary': browser_state_summary,
+			'model_output': self.state.last_model_output,
+			'result': self.state.last_result,
+			'step_info': step_info,
+			'use_vision': self.settings.use_vision,
+			'page_filtered_actions': page_filtered_actions if page_filtered_actions else None,
+			'sensitive_data': self.sensitive_data,
+			'available_file_paths': self.available_file_paths,  # Always pass current available_file_paths
+			'unavailable_skills_info': unavailable_skills_info,
+			'plan_description': plan_description,
+			'skip_state_update': True,
+		}
+		if self._jev is not None:
+			# Defer expensive DOM llm_representation() serialization until the step actually invokes Planner.
+			self._pending_state_message_kwargs = state_message_kwargs
+		else:
+			self._pending_state_message_kwargs = None
+			self._message_manager.create_state_messages(**state_message_kwargs)
 
 		await self._inject_budget_warning(step_info)
 		self._inject_replan_nudge()
@@ -1270,6 +1276,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				return
 			for message in routed.context_messages:
 				self._message_manager._add_context_message(message)
+		if pending_state_kwargs := getattr(self, '_pending_state_message_kwargs', None):
+			self._pending_state_message_kwargs = None
+			self._message_manager.create_state_messages(**pending_state_kwargs)
 		input_messages = self._message_manager.get_messages()
 		self.logger.debug(
 			f'🤖 Step {self.state.n_steps}: Calling LLM with {len(input_messages)} messages (model: {self.llm.model})...'
@@ -1822,6 +1831,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		if isinstance(cause, ValidationError):
 			issues = cause.errors(include_input=False, include_context=False, include_url=False)
 			return '; '.join(f'{".".join(map(str, issue["loc"]))}: {issue["type"]}' for issue in issues[:5])[:500]
+		if isinstance(error, ModelOutputFormatError):
+			return (str(error) or 'Model returned text instead of calling the required tool')[:500]
 		return None
 
 	async def _get_model_output_with_retry(self, input_messages: list[BaseMessage]) -> AgentOutput:

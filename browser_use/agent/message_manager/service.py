@@ -206,6 +206,7 @@ class MessageManager:
 	) -> None:
 		"""Prepare state for the next LLM call without building the final state message."""
 		self.state.history.context_messages.clear()
+		self.last_state_message_text = None
 		self._update_agent_history_description(model_output, result, step_info)
 
 		effective_sensitive_data = sensitive_data if sensitive_data is not None else self.sensitive_data

@@ -127,6 +127,8 @@ def build_snapshot_lookup(
 						input_value_by_index[idx] = strings[string_index]
 		input_checked_set: set[int] = set(nodes['inputChecked']['index']) if 'inputChecked' in nodes else set()
 		has_checked_data = 'inputChecked' in nodes
+		option_selected = nodes.get('optionSelected')
+		selected_indices = set(option_selected.get('index', [])) if option_selected is not None else set()
 
 		# Build snapshot lookup for each backend node id
 		for backend_node_id, snapshot_index in backend_node_to_snapshot_index.items():
@@ -212,6 +214,7 @@ def build_snapshot_lookup(
 				stacking_contexts=stacking_contexts,
 				input_value=input_value_by_index.get(snapshot_index),
 				input_checked=(snapshot_index in input_checked_set) if has_checked_data else None,
+				option_selected=(snapshot_index in selected_indices) if option_selected is not None else None,
 			)
 
 	# Count how many have bounds (are actually visible/laid out)

@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import io
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -37,6 +38,70 @@ from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F40
 async def observe_page(jev_browser: BrowserSession, settings: JevSettings | None = None):
 	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
 	return await observe(jev_browser, summary, settings or JevSettings(), 1)
+
+
+async def test_shadow_mail_visible_in_viewport_and_persisted_collect(jev_browser, httpserver, tmp_path):
+	from browser_use.agent.jev import state
+	from tests.ci.jev_support import FakeJev
+	from tests.ci.test_jev_executor import close_driver, routed, start_stage
+
+	body = """
+	<p>Translate</p><div id="mail"></div><p>Quick reply to</p>
+	<script>
+	document.getElementById('mail').attachShadow({mode: 'open'}).innerHTML =
+		'顶层裸正文<p>奥创：这是一封会议邮件</p><p>https://www.deepseek.com/</p>';
+	</script>"""
+	expected = ['Translate', '顶层裸正文', '奥创：这是一封会议邮件', 'https://www.deepseek.com/', 'Quick reply to']
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, body=body, goal='Collect the mail body')
+	FakeJev(httpserver, [{'operation': 'COLLECT'}])
+	try:
+		for include_regions in (False, True):
+			viewport = await state.read_visible_text(jev_browser, include_regions=include_regions)
+			assert viewport['text'].splitlines() == expected
+		assert (await routed(agent)).model_output
+		(record,) = executor.captures.records
+		assert record.text.splitlines() == expected
+		assert json.loads(executor.captures.path(record).read_text(encoding='utf-8'))['text'] == record.text
+	finally:
+		await close_driver(agent)
+
+
+async def test_shadow_slots_visibility_and_frame_reading_order(jev_browser, httpserver):
+	from browser_use.agent.jev import state
+
+	body = """
+	<div id="host"><span slot="from">发件人：张三</span><span slot="subject">主题：会议通知</span>
+		<span>Unassigned</span></div><p>After host</p>
+	<script>
+	const outer = document.getElementById('host').attachShadow({mode:'open'});
+	outer.innerHTML = `<div><slot name="header"><slot name="from"></slot></slot></div>
+		<div><slot name="subject"></slot></div>
+		<div id="nested">Hidden slotted text<span slot="visible" style="visibility:visible">Visible override</span></div>
+		<slot name="empty">Fallback</slot><div hidden>Display hidden</div>
+		<p style="visibility:hidden">Visibility hidden</p><style>/* Style text */</style>
+		<p style="position:absolute;top:5000px">Offscreen</p><div id="closed"></div><iframe></iframe>`;
+	outer.querySelector('#nested').attachShadow({mode:'open'}).innerHTML =
+		'<p>Nested root</p><div style="visibility:hidden"><slot></slot><slot name="visible"></slot></div>';
+	outer.querySelector('#closed').attachShadow({mode:'closed'}).textContent = 'Closed root';
+	const inner = outer.querySelector('iframe').contentDocument;
+	inner.body.innerHTML = '<div id="host"><span>Frame slot</span></div>';
+	inner.getElementById('host').attachShadow({mode:'open'}).innerHTML = '<div><slot></slot></div>';
+	</script>"""
+	await jev_browser.navigate_to(serve_page(httpserver, '/shadow-slots', body))
+	lines = ['发件人：张三', '主题：会议通知', 'Nested root', 'Visible override', 'Fallback', 'After host']
+	assert (await state.read_visible_text(jev_browser))['text'].splitlines() == [*lines, '[iframe] Frame slot']
+	no_frames = state._VIEWPORT_TEXT_BODY + r"return lines.join('\n').slice(0, LIMIT); })(null, 50000, false)"
+	assert (await browser_eval(jev_browser, no_frames)).splitlines() == lines
+
+
+async def test_shadow_visible_text_limit(jev_browser, httpserver):
+	from browser_use.agent.jev import state
+
+	await jev_browser.navigate_to(serve_page(httpserver, '/shadow-limit', '<div id="host"></div>'))
+	await browser_eval(
+		jev_browser, "void (document.querySelector('#host').attachShadow({mode:'open'}).textContent = 'X'.repeat(60000))"
+	)
+	assert (await state.read_visible_text(jev_browser))['text'] == 'X' * 50000
 
 
 @pytest.mark.parametrize('mode', ['unsupported_parameter', 'ignored_parameter', 'connection_error'])

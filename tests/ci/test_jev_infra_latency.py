@@ -113,9 +113,13 @@ def test_research_state_preview_fallback_while_summary_pending(tmp_path):
 	assert rs is not None
 	preview = rs['collected_pages'][0]['summary']
 	assert preview is not None and preview.startswith('First line of content') and len(preview) <= 200
+	ps = store.planner_state('isolated', 'jev', None, (obs.url, obs.visible_text))
+	assert f'[preview] {preview}' in ps and 'x' * 250 not in ps
 	rec.summary = 'Concise LLM summary'
 	rs2 = store.research_state(obs)
 	assert rs2 is not None and rs2['collected_pages'][0]['summary'] == 'Concise LLM summary'
+	ps2 = store.planner_state('isolated', 'jev', None, (obs.url, obs.visible_text))
+	assert 'Concise LLM summary' in ps2 and '[preview]' not in ps2
 
 
 class _SampleOut(BaseModel):
@@ -168,11 +172,43 @@ async def test_answer_helper_retries_on_model_output_format_error():
 	assert calls == 2
 
 
-def test_prepare_screenshot_accepts_jpeg_directly_without_reencode():
+def test_prepare_screenshot_accepts_jpeg_directly_without_reencode(tmp_path):
+	from browser_use.agent.prompts import AgentMessagePrompt
+	from browser_use.browser.views import BrowserStateSummary
+	from browser_use.dom.views import SerializedDOMState
+	from browser_use.filesystem.file_system import FileSystem
+	from browser_use.llm.anthropic.serializer import AnthropicMessageSerializer
+	from browser_use.llm.messages import ContentPartImageParam
+
 	buf = io.BytesIO()
 	Image.new('RGB', (800, 600), color=(255, 153, 0)).save(buf, format='JPEG', quality=72)
-	raw_b64 = base64.b64encode(buf.getvalue()).decode('ascii')
+	raw_bytes = buf.getvalue()
+	assert raw_bytes.startswith(b'\xff\xd8\xff')
+	raw_b64 = base64.b64encode(raw_bytes).decode('ascii')
 	prepared = prepare_screenshot(raw_b64, 800, 600, max_side=1600, quality=72)
 	assert prepared is not None
 	assert prepared.jpeg_b64 == raw_b64
 	assert (prepared.width, prepared.height) == (800, 600)
+
+	# Cross-consumer media-type contract: JPEG screenshots passed into Planner messages must declare image/jpeg (not image/png).
+	summary = BrowserStateSummary(
+		url='https://example.org/',
+		title='Demo',
+		tabs=[],
+		dom_state=SerializedDOMState(None, {}),
+		screenshot=raw_b64,
+	)
+	msg = AgentMessagePrompt(
+		browser_state_summary=summary,
+		file_system=FileSystem(tmp_path),
+		screenshots=[raw_b64],
+	).get_user_message(use_vision=True)
+	assert isinstance(msg.content, list)
+	img_parts = [p for p in msg.content if isinstance(p, ContentPartImageParam)]
+	assert len(img_parts) == 1
+	assert img_parts[0].image_url.media_type == 'image/jpeg'
+	assert img_parts[0].image_url.url.startswith('data:image/jpeg;base64,/9j/')
+	serialized = AnthropicMessageSerializer._serialize_content_part_image(img_parts[0])
+	source = serialized['source']
+	assert source['type'] == 'base64'
+	assert source['media_type'] == 'image/jpeg'

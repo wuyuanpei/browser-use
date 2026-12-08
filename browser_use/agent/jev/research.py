@@ -74,6 +74,11 @@ class CaptureStore:
 		self._saved_text.setdefault(document_key(record.url), []).append(' '.join(content_lines(record.text)))
 		return record
 
+	@staticmethod
+	def _preview_summary(record: Capture) -> str | None:
+		preview = ' '.join(content_lines(record.text))[:200]
+		return preview or None
+
 	def research_state(self, obs: Observation) -> dict | None:
 		available = self.available(obs)
 		if not available and not self.records:
@@ -82,7 +87,7 @@ class CaptureStore:
 		for r in self.records:
 			item = r.model_dump(include={'id', 'url', 'title', 'summary'})
 			if item['summary'] is None:
-				preview = ' '.join(content_lines(r.text))[:200]
+				preview = self._preview_summary(r)
 				if preview:
 					item['summary'] = preview
 			pages.append(item)
@@ -116,7 +121,11 @@ class CaptureStore:
 				'For a truncated body, expand that item and save the newly revealed text.'
 			)
 		for record in self.records:
-			lines.append(f'- {record.id} | {record.url} | {record.title} | {record.summary or "(summary unavailable)"}')
+			summary_text = record.summary
+			if summary_text is None:
+				preview = self._preview_summary(record)
+				summary_text = f'[preview] {preview}' if preview else '(summary unavailable)'
+			lines.append(f'- {record.id} | {record.url} | {record.title} | {summary_text}')
 			if record.links:
 				lines.append('  links: ' + '; '.join(f'{link["text"]} -> {link["url"]}' for link in record.links[:10]))
 		return '\n'.join([*lines, '</jev_state>'])

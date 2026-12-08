@@ -1134,22 +1134,36 @@ def _context(node: EnhancedDOMTreeNode) -> tuple[dict[str, str], str | None, str
 	)
 
 
-def _scope_text(scope: EnhancedDOMTreeNode, *, exclude: EnhancedDOMTreeNode, skip_controls: bool = False) -> str:
+def _scope_text(
+	scope: EnhancedDOMTreeNode,
+	*,
+	exclude: EnhancedDOMTreeNode,
+	skip_controls: bool = False,
+	viewport: tuple[int, int] | None = None,
+) -> str:
 	parts = []
 	length = 0
 	pending = [scope]
+	width, height = viewport or (0, 0)
+	clip = width > 0 and height > 0
 	for _ in range(80):
 		if not pending or length >= 120:
 			break
 		node = pending.pop()
+		rect = node.absolute_position
+		# BU also marks boxless wrappers (e.g. display: contents) as invisible.
+		boxless_wrapper = clip and rect is None and bool(node.children)
 		if (
 			node is exclude
-			or node.is_visible is False
+			or (node.is_visible is False and not boxless_wrapper)
 			or 'hidden' in node.attributes
 			or node.attributes.get('aria-hidden') == 'true'
 			or node.attributes.get('role') == 'tooltip'
 		):
 			continue
+		if clip and node is not scope and rect and rect.width > 0 and rect.height > 0:
+			if rect.x >= width or rect.y >= height or rect.x + rect.width <= 0 or rect.y + rect.height <= 0:
+				continue
 		if (
 			skip_controls
 			and node is not scope
@@ -1168,9 +1182,9 @@ def _scope_text(scope: EnhancedDOMTreeNode, *, exclude: EnhancedDOMTreeNode, ski
 	return ' '.join(parts)[:120]
 
 
-def _control_ancestors(node: EnhancedDOMTreeNode) -> Iterator[EnhancedDOMTreeNode]:
+def _control_ancestors(node: EnhancedDOMTreeNode, *, limit: int = 12) -> Iterator[EnhancedDOMTreeNode]:
 	parent = node.parent
-	for _ in range(12):
+	for _ in range(limit):
 		if parent is None or parent.tag_name in {'body', 'html', '#document'}:
 			return
 		yield parent
@@ -1375,7 +1389,9 @@ def _item_shape(node: EnhancedDOMTreeNode) -> tuple[str, str | None, tuple[str, 
 	return (*identity, tuple(child.tag_name for child in node.children if child.tag_name != '#text'))
 
 
-def _describe_repeated_controls(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
+def _describe_repeated_controls(
+	clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode], *, viewport: tuple[int, int] | None = None
+) -> None:
 	"""Use exclusive item branches to tell equal-label controls apart, without merging their identities."""
 	groups: dict[tuple[str, str], list[tuple[Candidate, EnhancedDOMTreeNode]]] = defaultdict(list)
 	name_counts = Counter(field.name for field in clicks if field.name and field.index is not None)
@@ -1415,11 +1431,12 @@ def _describe_repeated_controls(clicks: list[Candidate], nodes: dict[int, Enhanc
 			for scope in path:
 				if counts[id(scope)] != 1:
 					break  # A shared container can leak a neighboring item's content.
-				text = _scope_text(scope, exclude=node)
-				if not text or text == field.name:
-					continue
+				text = _scope_text(scope, exclude=node, viewport=viewport)
+				if text == field.name:
+					text = ''
 				shape = _item_shape(scope)
-				fallback = text if shape[2] is None else fallback or text
+				if text:
+					fallback = text if shape[2] is None else fallback or text
 				parent = scope.parent
 				if parent is None or counts[id(parent)] < 2:
 					continue
@@ -1439,8 +1456,12 @@ def _describe_repeated_controls(clicks: list[Candidate], nodes: dict[int, Enhanc
 					)
 				peers_by_id = positions[position_key]
 				if id(scope) in peers_by_id:
+					# Preserve an item's ordinal when its text scrolls away. Purely visual
+					# items have no text evidence at any scroll position.
+					if not text and _scope_text(scope, exclude=node) in ('', field.name):
+						continue
 					field.context['item_position'] = f'{peers_by_id[id(scope)]} of {len(peers_by_id)}'
-					fallback = text
+					fallback = text or fallback
 					break
 			if fallback:
 				field.context['nearby_text'] = fallback
@@ -1476,6 +1497,73 @@ def same_click_surface(first: EnhancedDOMTreeNode, second: EnhancedDOMTreeNode) 
 
 _GENERIC_CONTAINER_TAGS = frozenset({'div', 'span', 'section', 'main', 'article', 'form', 'header', 'footer', 'nav', 'aside'})
 _GENERIC_CONTAINER_ROLES = frozenset({'div', 'span', 'generic', 'none', 'presentation', 'group', 'region', 'toolbar'})
+
+_ACTION_WORDS = {
+	'like': {'like', 'liked', 'praise', 'upvote'},
+	'bookmark': {'collect', 'collected', 'favorite', 'favourites', 'bookmark', 'bookmarked'},
+	'comment': {'comment', 'comments', 'reply', 'chat'},
+	'share': {'share', 'forward', 'repost'},
+}
+_ACTION_BAR_WORDS = {'engage', 'interact', 'action', 'toolbar', 'footer', 'ops'}
+_COUNT_LABEL = re.compile(r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[万千wkm]?\+?', re.IGNORECASE)
+_IDENTIFIER_WORDS = re.compile(r'[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+')
+
+
+def _identifier_words(value: str) -> list[str]:
+	return [word.lower() for word in _IDENTIFIER_WORDS.findall(value)]
+
+
+def _has_click_handler(node: EnhancedDOMTreeNode) -> bool:
+	# BU includes cursor:pointer guesses in has_js_click_listener. DOMSnapshot's isClickable
+	# corroborates a listener; pointer styling alone also occurs on passive number displays.
+	return 'onclick' in node.attributes or bool(
+		node.has_js_click_listener and node.snapshot_node and node.snapshot_node.is_clickable
+	)
+
+
+def _owns_click(node: EnhancedDOMTreeNode) -> bool:
+	return (
+		_has_click_handler(node)
+		or node.tag_name in {'button', 'a', 'input', 'select', 'textarea'}
+		or node.attributes.get('role') in {'button', 'link', 'tab', 'menuitem'}
+	)
+
+
+def _count_action_hint(node: EnhancedDOMTreeNode, name: str) -> str | None:
+	"""Resolve an icon/count to one action without borrowing labels from nested controls."""
+	clean_name = ''.join(rules.strip_icon_glyphs(name).split())
+	if clean_name and not _COUNT_LABEL.fullmatch(clean_name):
+		return None
+	if not (_has_click_handler(node) or node.tag_name == 'button' or _role(node) == 'button') and not any(
+		_ACTION_BAR_WORDS.intersection(_identifier_words(p.attributes.get('class', ''))) for p in _control_ancestors(node)
+	):
+		return None
+	hints: set[str] = set()
+	pending = [(node, 0)]
+	while pending:
+		current, depth = pending.pop()
+		keys = ['class', 'data-testid', 'data-e2e']
+		if current.tag_name == 'use':
+			keys.extend(('href', 'xlink:href'))
+		for key in keys:
+			if not (value := current.attributes.get(key)):
+				continue
+			words = _identifier_words(value.rsplit('#', 1)[-1] if key in {'href', 'xlink:href'} else value)
+			hints.update(hint for hint, synonyms in _ACTION_WORDS.items() if synonyms.intersection(words))
+			if any(a in {'thumb', 'thumbs'} and b == 'up' for a, b in zip(words, words[1:])):
+				hints.add('like')
+		if len(hints) > 1:
+			return None
+		if depth < 3:
+			pending.extend((child, depth + 1) for child in current.children if not _owns_click(child))
+	return next(iter(hints), None)
+
+
+def _in_navigation(node: EnhancedDOMTreeNode) -> bool:
+	return any(
+		p.tag_name == 'nav' or p.attributes.get('role') in {'navigation', 'tablist', 'menubar'}
+		for p in _control_ancestors(node, limit=32)
+	)
 
 
 def _clipped_area(outer: dict[str, int], inner: dict[str, int]) -> int:
@@ -1518,13 +1606,16 @@ def _drop_click_wrappers(
 			and _covers_click(node, parent)
 		):
 			removed.add(candidate.key)
+		hint_only_risk = bool(candidate.risky_effect and candidate.risky_effect == candidate.context.get('action_hint'))
 		if (
 			candidate.role in {'div', 'span'}
 			and node.tag_name == candidate.role
 			and not node.has_js_click_listener
 			and not (node.snapshot_node and node.snapshot_node.is_clickable)
 			and not {'role', 'tabindex', 'aria-label', 'aria-labelledby'} & node.attributes.keys()
-			and not (candidate.editable or candidate.states or candidate.risky_effect or candidate.is_submit)
+			and not (
+				candidate.editable or candidate.states or (candidate.risky_effect and not hint_only_risk) or candidate.is_submit
+			)
 		):
 			wrappers[id(node)] = candidate
 	for candidate in wrappers.values():
@@ -1543,12 +1634,36 @@ def _drop_click_wrappers(
 		while parent is not None and parent.tag_name in {'div', 'span'}:
 			if parent.has_js_click_listener or (parent.snapshot_node and parent.snapshot_node.is_clickable):
 				owner = indexed.get(id(parent))
-				if owner and owner.name == candidate.name and _covers_click(parent, node):
+				if (
+					owner
+					and owner.name == candidate.name
+					and (not candidate.risky_effect or owner.risky_effect == candidate.risky_effect)
+					and _covers_click(parent, node)
+				):
 					removed.add(candidate.key)
 				break
 			if not _has_only_layout_attributes(parent):
 				break
 			parent = parent.parent
+	hinted_owners = {nid: c for nid, c in indexed.items() if c.context.get('action_hint')}
+	# The same click can be offered on the icon, any retained count, and the listener that owns them.
+	# Stop at the nearest independent control so neighboring/nested actions keep their own effect.
+	for child in clicks if hinted_owners else ():
+		if child.index is None or child.key in removed:
+			continue
+		node = nodes[child.index]
+		icon = not child.name and node.tag_name in {'svg', 'path', 'i', 'img'}
+		if not (icon or (node.tag_name == 'span' and child.name)) or _owns_click(node):
+			continue
+		parent = next((p for p in _control_ancestors(node) if _owns_click(p)), None)
+		owner = hinted_owners.get(id(parent))
+		if not parent or not owner or not _covers_click(parent, node):
+			continue
+		if icon:
+			removed.add(child.key)
+		elif child.name == owner.name:
+			child.context['action_hint'] = owner.context['action_hint']
+			child.risky_effect = owner.risky_effect
 	# Collapse duplicate visible proxies bound to the same hidden native checkbox/radio input.
 	proxy_groups: dict[int, list[Candidate]] = defaultdict(list)
 	for candidate in clicks:
@@ -1582,7 +1697,7 @@ def _drop_click_wrappers(
 		for c in remaining
 		if c.index is not None
 		and not c.name
-		and not (c.editable or c.risky_effect or c.is_submit)
+		and not (c.editable or c.is_submit or (c.risky_effect and c.risky_effect != c.context.get('action_hint')))
 		and nodes[c.index].tag_name not in {'input', 'textarea', 'select'}
 	}
 	if len(unlabeled_ids) >= 2:
@@ -1631,11 +1746,12 @@ def _drop_click_wrappers(
 			if len(chain) < 2:
 				continue
 
-			def _icon_rank(node_id: int) -> tuple[bool, bool, bool, bool, int]:
+			def _icon_rank(node_id: int) -> tuple[bool, bool, bool, bool, bool, int]:
 				c = unlabeled_ids[node_id]
 				n = nodes[c.index] if c.index is not None else None
 				area = (c.rect['w'] * c.rect['h']) if c.rect else 10**9
 				return (
+					bool(c.risky_effect),
 					bool(n and n.has_js_click_listener),
 					bool(n and (n.tag_name in {'button', 'a'} or n.attributes.get('role') in {'button', 'link', 'menuitem'})),
 					bool(n and n.snapshot_node and n.snapshot_node.is_clickable),
@@ -1941,6 +2057,16 @@ def _element(index: int, node: EnhancedDOMTreeNode, url: str, settings: JevSetti
 			name = f'{title} (iframe body)' if title else 'iframe body'
 	if editable and (hint := _field_hint(node, name, placeholder)):
 		context['field_hint'] = hint
+	action_hint = None
+	if tag in {'span', 'div', 'i', 'button'} and not editable and not href and role not in {'link', 'tab', 'navigation'}:
+		action_hint = _count_action_hint(node, name)
+		if action_hint:
+			context['action_hint'] = action_hint
+	risky_effect = None
+	if settings.checks.mode('risky_action') != 'off':
+		risky_effect = rules.risky_effect(
+			role, name, settings.risky_action_labels, action_hint=action_hint, in_nav=_in_navigation(node)
+		)
 	return Candidate(
 		key=str(index),
 		kind='element',
@@ -1960,9 +2086,7 @@ def _element(index: int, node: EnhancedDOMTreeNode, url: str, settings: JevSetti
 		editable=editable,
 		rich_text=editable and tag not in {'input', 'textarea'} and bool(content_editable or states.get('editable')),
 		is_submit=rules.is_ordinary_submit(tag, kind, attrs.get('type'), bool(form_key or 'form' in attrs)),
-		risky_effect=rules.risky_effect(role, name, settings.risky_action_labels)
-		if settings.checks.mode('risky_action') != 'off'
-		else None,
+		risky_effect=risky_effect,
 		form_key=form_key,
 		dialog_key=dialog_key,
 	)
@@ -2337,7 +2461,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 					diagnostics=detailed_audit,
 					node=summary.dom_state.selector_map.get(candidate.index) if candidate.index is not None else None,
 				)
-	_describe_repeated_controls(clicks, summary.dom_state.selector_map)
+	_describe_repeated_controls(clicks, summary.dom_state.selector_map, viewport=(width, height))
 	_describe_unlabeled_icons(clicks, summary.dom_state.selector_map)
 	_describe_toolbar_toggles(clicks, summary.dom_state.selector_map)
 	_describe_color_swatches(clicks, summary.dom_state.selector_map)

@@ -274,6 +274,52 @@ async def test_repeated_controls_keep_their_generic_card_position_and_text(jev_b
 	assert sum('item_position' in c.context for c in buttons) == 3
 
 
+async def test_repeated_controls_use_viewport_text_and_keep_item_position(jev_browser, httpserver):
+	body = """
+	<style>
+	body { margin: 0; height: 260vh; }
+	article { position: absolute; top: 0; width: 45%; height: 230vh; }
+	article + article { left: 50%; }
+	button { position: absolute; top: 120vh; }
+	.author { position: absolute; top: 110vh; height: 0; }
+	.wbtext { position: absolute; top: calc(150vh - 13px); line-height: 20px; }
+	</style>
+	<main>
+		<article><p>Above the viewport</p>
+			<div class="author"><span style="display:contents"><span style="float:left">可见作者</span></span></div>
+			<button>\ue00f 关注</button>
+			<div class="wbtext"><a href="#topic">#话题#</a><br>直属离屏正文</div>
+		</article>
+		<article><button>\ue00f 关注</button><p style="position:absolute;top:185vh">第二条正文</p></article>
+	</main>"""
+	await jev_browser.navigate_to(serve_page(httpserver, '/partial-cards', body))
+	assert await browser_eval(jev_browser, 'window.scrollTo(0, innerHeight / 2); scrollY') > 0
+
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	first = await observe(jev_browser, summary, JevSettings(), 1)
+	buttons = [c for c in first.candidates['CLICK'] if c.name == '\ue00f 关注']
+	assert [c.context.get('item_position') for c in buttons] == ['1 of 2', '2 of 2']
+	assert buttons[0].index is not None
+	card = summary.dom_state.selector_map[buttons[0].index].parent
+	assert card is not None
+	wbtext = next(n for n in card.children if n.attributes.get('class') == 'wbtext')
+	direct_text = next(n for n in wbtext.children if n.tag_name == '#text' and n.node_value == '直属离屏正文')
+	height = await browser_eval(jev_browser, 'innerHeight')
+	assert wbtext.absolute_position is not None and wbtext.absolute_position.y < height
+	assert direct_text.absolute_position is not None and direct_text.absolute_position.y >= height
+	assert direct_text.absolute_position.height > 0 and direct_text.absolute_position.width > 0
+	assert buttons[0].context['nearby_text'] == '可见作者 #话题#'
+	assert 'nearby_text' not in buttons[1].context
+	assert '直属离屏正文' not in first.visible_text
+
+	await browser_eval(jev_browser, 'window.scrollTo(0, innerHeight)')
+	second = await observe_page(jev_browser)
+	buttons = [c for c in second.candidates['CLICK'] if c.name == '\ue00f 关注']
+	assert len(buttons) == 2
+	assert '直属离屏正文' in second.visible_text and '直属离屏正文' in buttons[0].context['nearby_text']
+	assert buttons[1].context['nearby_text'] == '第二条正文'
+
+
 async def test_candidate_records_the_browser_focused_editable_field(jev_browser, httpserver):
 	await jev_browser.navigate_to(serve_page(httpserver, '/focused', '<input aria-label="First"><input aria-label="Second">'))
 	observations = []

@@ -1,5 +1,6 @@
 """Regression tests for first-principles Jev harness fixes (#12, #26, #31, #33, #52, #68, #90)."""
 
+import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -22,6 +23,190 @@ from tests.ci.jev_support import jev_browser as _jev_browser_fixture  # noqa: F4
 from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
 from tests.ci.test_jev_alignment import native_summary, viewport
 from tests.ci.test_jev_executor import close_driver, routed, start_stage
+
+
+async def test_interaction_controls_expose_only_their_own_action(jev_browser, httpserver):
+	icon = '<svg width="20" height="20" class="reds-icon"><path d="M0 0h20v20H0z"/></svg>'
+	counts = ''.join(
+		f'<span id="{kind}" class="{kind}-wrapper" onclick="void 0">{icon}'
+		f'<span id="{kind}-count" class="count" selected-disabled-search="">{count}</span></span>'
+		for kind, count in [('like', '275'), ('collect', '189'), ('chat', '6')]
+	)
+	url = serve_page(
+		httpserver,
+		'/interaction-controls',
+		'<style>.buttons span, .negative {cursor:pointer;display:inline-flex;align-items:center;padding:2px}</style>'
+		f'<div class="buttons engage-bar-style" id="bar" onclick="void 0">{counts}'
+		'<span id="empty" class="like-wrapper" onclick="void 0"><svg class="like-icon" width="20" height="20"></svg></span>'
+		'<span id="deep" class="engage-btn" onclick="void 0"><span class="icon-wrap">'
+		'<svg width="20" height="20"><use xlink:href="#thumbs-up"/></svg></span><span>1.2w</span></span>'
+		'<button class="woo-like-main">\ue60c 1,234</button><button data-testid="shareButton">10万+</button>'
+		'<button data-e2e="upvoteCount">1.2万</button><button class="like">\ue60c</button>'
+		'<button id="ambiguous"><i class="like"></i><i class="bookmark"></i>7</button></div>'
+		'<span id="likely" class="negative likely-rating" onclick="void 0">4.9</span>'
+		'<span id="dislike" class="negative dislike-btn" onclick="void 0">12</span>'
+		'<span id="date" class="negative like" onclick="void 0">10-15</span>'
+		'<button id="full-date" class="like">2026/12/04</button><button id="word" class="like">读后感</button>'
+		'<span id="passive" class="negative rating-like-display" style="cursor:pointer">4.9</span>'
+		'<nav>' + '<div>' * 15 + '<button id="channel">关注</button>' + '</div>' * 15 + '</nav>'
+		'<article><header><button id="follow">\ue00f 关注</button></header></article>',
+	)
+	await jev_browser.navigate_to(url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	clicks = obs.candidates['CLICK']
+	nodes = summary.dom_state.selector_map
+	by_id = {nodes[c.index].attributes.get('id'): c for c in clicks if c.index is not None}
+	for name, hint, effect in [
+		('275', 'like', 'like'),
+		('189', 'bookmark', 'bookmark'),
+		('6', 'comment', None),
+		('1.2w', 'like', 'like'),
+		('\ue60c 1,234', 'like', 'like'),
+		('10万+', 'share', None),
+		('1.2万', 'like', 'like'),
+		('\ue60c', 'like', 'like'),
+	]:
+		matches = [c for c in clicks if c.name == name]
+		assert matches, name
+		assert all((c.context.get('action_hint'), c.risky_effect) == (hint, effect) for c in matches), matches
+	assert len([c for c in clicks if c.name == '1.2w']) == 1
+	assert by_id['empty'].context['action_hint'] == by_id['empty'].risky_effect == 'like'
+	# The SVGs under the listener and under each count must not survive as unguarded click targets.
+	for c in clicks:
+		if c.index is not None and c.tag in {'svg', 'path'} and not c.name:
+			assert not any(
+				n.attributes.get('id') in {'empty', 'like', 'collect', 'chat'} for n in state._control_ancestors(nodes[c.index])
+			)
+	assert by_id['channel'].risky_effect is None
+	assert by_id['follow'].risky_effect == 'follow'
+	for key in ('bar', 'ambiguous', 'likely', 'dislike', 'date', 'full-date', 'word', 'passive'):
+		assert by_id[key].context.get('action_hint') is None and by_id[key].risky_effect is None
+
+
+@pytest.mark.parametrize(
+	('check_mode', 'target_id', 'effect'),
+	[('enforce', 'owner', 'like'), ('enforce', 'count', 'like'), ('record', 'owner', 'like'), ('record', 'follow', 'follow')],
+)
+async def test_readonly_subgoal_checks_social_click(jev_browser, httpserver, tmp_path, check_mode, target_id, effect):
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body='<div class="buttons engage-bar-style"><span id="owner" class="like-wrapper like-active" '
+		'style="display:inline-flex;align-items:center;cursor:pointer" onclick="out.value=1">'
+		'<svg width="20" height="20"></svg><span id="count" class="count" selected-disabled-search="">275</span></span>'
+		'<button id="follow" onclick="out.value=1">\ue00f 关注</button><output id="out"></output></div>',
+		checks=JevChecks(risky_action='enforce') if check_mode == 'enforce' else JevChecks(),
+	)
+	run = executor.runs[-1]
+	run.params.may_submit = False
+	try:
+		summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+		index = next(i for i, node in summary.dom_state.selector_map.items() if node.attributes.get('id') == target_id)
+		FakeJev(httpserver, [{'operation': 'CLICK', 'target': f'[{index}]'}])
+		out = await routed(agent)
+		events = [json.loads(line) for line in (tmp_path / 'trace.jsonl').read_text(encoding='utf-8').splitlines()]
+		checks = [e for e in events if e['event'] == 'check' and e['name'] == 'risky_action']
+		assert len(checks) == 1 and effect in checks[0]['detail']
+		if check_mode == 'enforce':
+			assert out.model_output is None and run.handback and run.handback.reason == 'risk_not_allowed'
+			assert (
+				checks[0]['outcome'] == 'blocked'
+				and await browser_eval(jev_browser, 'document.querySelector("output").value') == ''
+			)
+		else:
+			assert out.model_output and checks[0]['outcome'] == 'would_block'
+			assert await browser_eval(jev_browser, 'document.querySelector("output").value') == '1'
+	finally:
+		await close_driver(agent)
+
+
+async def test_passive_social_count_span_dedup_keeps_non_layout_guarded(jev_browser, httpserver, tmp_path):
+	# Aligns with Xiaohongshu's engage-bar DOM (102_xiaoyi_4_12 / 55_xiaoyi_18):
+	# pure-layout passive count spans collapse into their owner, while non-layout
+	# inner spans stay guarded with inherited action_hint and risky_effect.
+	body = """
+	<style>
+		.engage-bar-style .like-wrapper, .engage-bar-style .collect-wrapper {
+			cursor: pointer; display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px;
+		}
+		.engage-bar-style .like-lottie { display: inline-block; width: 24px; height: 24px; }
+		.engage-bar-style .count, .engage-bar-style .like-count { font-size: 14px; line-height: 16px; }
+	</style>
+	<div class="buttons engage-bar-style">
+		<span id="xhs-like" class="like-wrapper like-active" data-v-4e093e84="" data-v-650bdca2="">
+			<span class="like-lottie" data-v-4e093e84=""></span>
+			<span class="count" data-v-4e093e84="">5492</span>
+		</span>
+		<span id="xhs-collect" class="collect-wrapper" data-v-4e093e84="" data-v-650bdca2="">
+			<svg width="20" height="20"></svg>
+			<span class="count" data-v-4e093e84="">680</span>
+		</span>
+		<span id="xhs-hint-like" class="like-wrapper" data-v-4e093e84="">
+			<svg width="20" height="20"></svg>
+			<span class="like-count" data-v-4e093e84="">99</span>
+		</span>
+		<span id="ambiguous-inner" style="cursor:pointer;display:inline-flex;padding:4px 8px" onclick="void 0"><i class="like"></i><i class="bookmark"></i><span class="like-count">77</span></span>
+		<span id="xhs-guarded" class="like-wrapper like-active" data-v-4e093e84="" data-v-650bdca2="">
+			<svg width="20" height="20"></svg>
+			<span id="xhs-guarded-count" class="count" data-v-4e093e84="" selected-disabled-search="">275</span>
+		</span>
+	</div>
+	<output id="out"></output>
+	<script>
+		for (const el of document.querySelectorAll('.like-wrapper, .collect-wrapper')) {
+			el.addEventListener('click', () => { out.value = el.id; });
+		}
+	</script>
+	"""
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, body=body, checks=JevChecks(risky_action='enforce'))
+	run = executor.runs[-1]
+	run.params.may_submit = False
+	try:
+		summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+		obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+		clicks = obs.candidates['CLICK']
+		nodes = summary.dom_state.selector_map
+
+		for label, target_id, hint in [
+			('5492', 'xhs-like', 'like'),
+			('680', 'xhs-collect', 'bookmark'),
+			('99', 'xhs-hint-like', 'like'),
+		]:
+			matches = [c for c in clicks if c.name == label]
+			assert len(matches) == 1, (label, matches)
+			assert matches[0].index is not None
+			assert nodes[matches[0].index].attributes.get('id') == target_id
+			assert (matches[0].context.get('action_hint'), matches[0].risky_effect) == (hint, hint)
+			assert 'contains_same_label' not in matches[0].context
+
+		ambiguous_matches = [c for c in clicks if c.name == '77']
+		assert len(ambiguous_matches) == 2, ambiguous_matches
+		ambiguous_inner = next(c for c in ambiguous_matches if c.context.get('inside_same_label') == 'true')
+		assert ambiguous_inner.risky_effect == 'like'
+
+		guarded_matches = [c for c in clicks if c.name == '275']
+		assert len(guarded_matches) == 2, guarded_matches
+		assert all((c.context.get('action_hint'), c.risky_effect) == ('like', 'like') for c in guarded_matches), guarded_matches
+		inner_guarded = next(c for c in guarded_matches if c.context.get('inside_same_label') == 'true')
+		assert inner_guarded.index is not None and not nodes[inner_guarded.index].has_js_click_listener
+
+		# Enforce check still blocks clicking the retained non-layout inner count span,
+		# while clicking the deduplicated outer like-wrapper succeeds when allowed.
+		guarded_index = next(i for i, node in nodes.items() if node.attributes.get('id') == 'xhs-guarded-count')
+		FakeJev(httpserver, [{'operation': 'CLICK', 'target': f'[{guarded_index}]'}])
+		out = await routed(agent)
+		assert out.model_output is None and run.handback is not None and run.handback.reason == 'risk_not_allowed'
+		assert await browser_eval(jev_browser, 'out.value') == ''
+
+		like_index = next(i for i, node in nodes.items() if node.attributes.get('id') == 'xhs-like')
+		res = await Tools().registry.execute_action('click', {'index': like_index}, browser_session=jev_browser)
+		assert not res.error
+		assert await browser_eval(jev_browser, 'out.value') == 'xhs-like'
+	finally:
+		await close_driver(agent)
+
 
 # ---------------------------------------------------------------------------
 # P0-1: Snapshot alignment counter-only drift + readback decoupling (#26, #52)

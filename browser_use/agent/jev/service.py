@@ -291,6 +291,7 @@ class JevExecutor:
 		self._diagnostic_omissions: list[DiagnosticOmission] = []
 		self._candidate_probe: asyncio.Task[None] | None = None
 		self.pending_record: ActionRecord | None = None
+		self._saved_collect_action: ActionRecord | None = None
 		self._record_target: Candidate | None = None
 		self._typed_field: _TypedField | None = None
 		self._date_inputs: dict[tuple[str | None, int], _TrackedDate] = {}
@@ -630,6 +631,7 @@ class JevExecutor:
 		return ActionResult(long_term_memory=f'Delegated {run.id} to System1: {params.objective}')
 
 	async def collect(self, session: BrowserSession) -> ActionResult:
+		action = self.pending_record
 		obs = self.last_observation
 		if obs is not None and obs.step == self.step:
 			page = {'url': obs.url, 'title': obs.title, 'text': obs.visible_text, 'links': obs.links}
@@ -652,6 +654,8 @@ class JevExecutor:
 			record.summary_status = 'failed'
 			record.summary_error = type(exc).__name__
 		self.captures.write(record)
+		if action and action.operation == 'COLLECT' and action.status == 'dispatched' and action.step == record.step:
+			self._saved_collect_action = action
 		self.trace.write(
 			'capture',
 			self.step,
@@ -2144,8 +2148,10 @@ class JevExecutor:
 			else:
 				self._last_rich_text_field = None
 				self._last_rich_text_format = None
-		changes = record.operation in ('TYPE_TEXT', 'SELECT', 'PRESS_ENTER') or (
-			record.operation == 'CLICK' and target and target.kind == 'element' and not target.editable
+		changes = (
+			record.operation in ('TYPE_TEXT', 'SELECT', 'PRESS_ENTER')
+			or (record.operation == 'CLICK' and target and target.kind == 'element' and not target.editable)
+			or record is self._saved_collect_action
 		)
 		record.applied = record.status == 'executed_ok' and bool(changes)
 		run.applied = run.applied or record.applied

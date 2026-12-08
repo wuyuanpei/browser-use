@@ -593,6 +593,7 @@ async def start_stage(
 	max_candidates=200,
 	body=None,
 	requires=False,
+	may_submit=True,
 	screenshot_policy: Literal['off', 'always', 'smart'] = 'off',
 	min_operation_probability=0.8,
 	min_read_operation_probability=0.6,
@@ -637,7 +638,7 @@ async def start_stage(
 		objective='Use controls',
 		completion='State observed',
 		reason='Proceed',
-		may_submit=True,
+		may_submit=may_submit,
 		max_actions=max_actions,
 		requires_action=requires,
 	)
@@ -650,6 +651,73 @@ async def start_stage(
 		out = await e.delegate(params, session)
 	assert not out.error
 	return agent, e, params
+
+
+@pytest.mark.parametrize(('mode', 'save'), [('enforce', True), ('record', True), ('record', False)])
+async def test_collect_completes_required_action_only_after_capture(jev_browser, httpserver, tmp_path, mode, save):
+	steps = ([{'operation': 'COLLECT'}] if save else []) + [{'operation': 'STEP_DONE'}]
+	fake = FakeJev(httpserver, steps)
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body='<article>Original article text</article>',
+		checks=JevChecks(completion=mode),
+		requires=True,
+		may_submit=False,
+	)
+	try:
+		run = executor.runs[-1]
+		for _ in steps:
+			await routed(agent)
+		assert not fake.errors and len(fake.requests) == len(steps)
+		first = fake.requests[0]
+		assert first['state']['current_subgoal']['pending_apply'] is True
+		assert ('STEP_DONE' in first['questions']['operation']['criteria']) == (mode == 'record')
+		assert run.applied is save and run.handback is not None and run.handback.reason == 'step_done'
+		checks = [e['outcome'] for e in _events(tmp_path / 'trace.jsonl') if e['event'] == 'check' and e['name'] == 'completion']
+		assert checks == ([] if save else ['would_block'])
+		if save:
+			(capture,) = executor.captures.records
+			assert json.loads(executor.captures.path(capture).read_text(encoding='utf8'))['text'] == 'Original article text'
+			assert run.actions[0].operation == 'COLLECT' and run.actions[0].applied
+			second = fake.requests[1]
+			assert 'pending_apply' not in second['state']['current_subgoal']
+			assert 'STEP_DONE' in second['questions']['operation']['criteria']
+	finally:
+		await close_driver(agent)
+
+
+async def test_collect_saved_between_prediction_and_dispatch_is_noop(jev_browser, httpserver, tmp_path):
+	fake = FakeJev(httpserver, [{'operation': 'COLLECT'}, {'operation': 'STEP_DONE'}])
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		checks=JevChecks(completion='record'),
+		requires=True,
+		may_submit=False,
+	)
+	try:
+		summary = await agent._prepare_context(AgentStepInfo(agent.state.n_steps - 1, 30))
+		prediction = await routed(agent, execute=False, summary=summary)
+		assert prediction.model_output is not None
+		# Save the same viewport before the predicted operation actually runs.
+		await executor.collect(jev_browser)
+		agent.state.last_model_output = prediction.model_output
+		await agent._execute_actions()
+		assert agent.state.last_result and agent.state.last_result[-1].long_term_memory is not None
+		assert 'already saved' in agent.state.last_result[-1].long_term_memory
+		await agent._post_process()
+		await agent._finalize(summary)
+		await routed(agent)
+		run = executor.runs[-1]
+		assert not fake.errors and len(executor.captures.records) == 1
+		assert run.actions[0].status == 'executed_ok'
+		assert not run.actions[0].applied and not run.applied
+		assert fake.requests[1]['state']['current_subgoal']['pending_apply']
+	finally:
+		await close_driver(agent)
 
 
 async def test_modal_loop_returns_disappeared_text_to_planner(jev_browser, httpserver, tmp_path):

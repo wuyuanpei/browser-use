@@ -55,7 +55,13 @@ def test_document_identity_and_visible_links():
 		('switch', 'Enable notifications', None, 'account_setting'),
 		('button', '启用自动回复功能', None, 'account_setting'),
 		('menuitem', 'Add to favorites', None, 'bookmark'),
-		('button', 'Follow', ['follow'], 'custom'),
+		('button', 'Archive', ['archive'], 'custom'),
+		('button', 'Follow', ['follow'], 'follow'),
+		('button', '\ue00f 关注', None, 'follow'),
+		('button', '+ 关注', None, 'follow'),
+		('button', '＋取消关注', None, 'follow'),
+		('button', '关注 TA', None, 'follow'),
+		('button', '关注+', None, 'follow'),
 		('button', 'Search', None, None),
 		('button', 'Pay!', None, 'pay'),
 		('button', 'Place order', None, 'order'),
@@ -67,6 +73,30 @@ def test_document_identity_and_visible_links():
 )
 def test_risky_effect(role, name, extra, effect):
 	assert rules.risky_effect(role, name, extra) == effect
+
+
+@pytest.mark.parametrize('name', ['关注列表', '关注的人', '关注动态', '关注频道', '关注的博主', '关注数', '+', '\ue60c'])
+def test_follow_requires_an_action_label(name):
+	assert rules.risky_effect('button', name) is None
+
+
+@pytest.mark.parametrize(('name', 'hint'), [('关注', 'follow'), ('收藏', 'bookmark'), ('点赞', 'like')])
+def test_social_toggle_requires_non_navigation_control(name, hint):
+	for role in ('link', 'tab', 'navigation'):
+		assert rules.risky_effect(role, name) is None
+		assert rules.risky_effect(role, '275', action_hint=hint) is None
+	assert rules.risky_effect('button', name, [name], in_nav=True) is None
+	assert rules.risky_effect('span', '275', action_hint=hint, in_nav=True) is None
+	assert rules.risky_effect('span', '275', action_hint=hint) == hint
+
+
+def test_enter_in_comment_field_ignores_non_submit_social_toggles():
+	field = Candidate(key='1', kind='element', role='textbox', name='写评论', form_key='editor')
+	like = Candidate(key='2', kind='element', role='span', name='275', risky_effect='like', form_key='editor')
+	follow = Candidate(key='3', kind='element', role='button', name='关注', risky_effect='follow', form_key='editor')
+	assert rules.enter_effect(field, [like, follow]) is None
+	follow.is_submit = True
+	assert rules.enter_effect(field, [like, follow]) == ('follow', follow)
 
 
 @pytest.mark.parametrize(

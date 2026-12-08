@@ -277,6 +277,7 @@ class ScrollObservation(JevModel):
 	center_path: str | None = None
 	center_y: float | None = None
 	center_embedded: bool = False
+	center_embedded_opaque: bool = False
 	page_suppressed: bool = False
 	# Selector index -> (target, frame, backend node, scrollTop).
 	indexed: dict[int, tuple[str, str | None, int, float]] = Field(default_factory=dict)

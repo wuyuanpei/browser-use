@@ -100,6 +100,21 @@ def _live_name_changed(expected: str, live: str) -> bool:
 	return len(set(expected) & set(live)) / len(set(expected)) < 0.2
 
 
+def _can_check_scroll_content(effect: ScrollEffect, before: Observation, after: Observation) -> bool:
+	if effect.page_changed is not None:
+		return False
+	deltas = (effect.root_delta_y, effect.center_delta_y, effect.target_delta_y)
+	if not all(delta is None or abs(delta) < 5 for delta in deltas):
+		return False
+	# Cross-origin/opaque frames and shadow roots hide inner scroll content from top-level text reads.
+	if any(view.scroll_observation and view.scroll_observation.center_embedded_opaque for view in (before, after)):
+		return False
+	# With no measured outer container, scrolling inside an embedded reader can be invisible to the parent.
+	return effect.center_delta_y is not None or not any(
+		view.scroll_observation and view.scroll_observation.center_embedded for view in (before, after)
+	)
+
+
 @dataclass
 class RouteResult:
 	model_output: AgentOutput | None = None
@@ -2140,8 +2155,11 @@ class JevExecutor:
 				previous is not None
 				and not obs.state_error
 				and not previous.state_error
-				and record.scroll_effect is None
-				and not (target and _INCREMENT_CONTROL.search(target.name))
+				and (
+					_can_check_scroll_content(record.scroll_effect, previous, obs)
+					if record.scroll_effect is not None
+					else not (target and _INCREMENT_CONTROL.search(target.name))
+				)
 			):
 				unchanged = state.meaningful_fingerprint(previous) == state.meaningful_fingerprint(obs)
 				if unchanged and record.status == 'executed_ok':
@@ -2151,6 +2169,10 @@ class JevExecutor:
 						unchanged = fresh['url'] == obs.url and state.progress_lines(
 							fresh.get('text', '')
 						) == state.progress_lines((summary.jev_viewport or {}).get('text', obs.visible_text))
+					elif record.scroll_effect is not None:
+						unchanged = False
+				if unchanged and record.scroll_effect is not None:
+					record.page_changed = False
 			record.stalled_click = bool(
 				record.operation == 'CLICK'
 				and record.status == 'executed_ok'

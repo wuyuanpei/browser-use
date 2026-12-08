@@ -177,7 +177,7 @@ def trace_markdown(history, labels, header, trailing=None):
 				label = result.get('extracted_content')
 			business = {key: params[key] for key in ACTION_FIELDS.get(op, ()) if key in params}
 			if op == 'upload_file' and params.get('path'):
-				business['file'] = Path(params['path']).name
+				business['path'] = params['path']
 			action = ' '.join(filter(None, [op, str(label or ''), json.dumps(business, ensure_ascii=False) if business else '']))
 		if entry is extra and not completed:
 			action += INTERRUPTED_SUFFIX

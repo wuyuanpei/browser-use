@@ -561,3 +561,29 @@ def test_selected_labels_allows_stale_retry_after_discarded_execute(tmp_path):
 	(ambiguous / 'jev_trace.jsonl').write_text('\n'.join(json.dumps(e, ensure_ascii=False) for e in dup), encoding='utf-8')
 	with pytest.raises(ValueError, match='ambiguous execute event for step 4'):
 		ultron_export.selected_labels(ambiguous, {})
+
+
+def test_upload_file_preserves_full_path_for_judging(tmp_path):
+	upload_path = r'C:\case\fixtures\eval.txt'
+	folder = tmp_path / 'runs' / '33_xiaoyi_baidu_upload' / 'attempt-01'
+	write(
+		folder / 'trace.json',
+		{
+			'goal': f'上传文件{upload_path}',
+			'history': [
+				{
+					'step': 1,
+					'operation': 'upload_file',
+					'native_action': {'upload_file': {'index': 9, 'path': upload_path}},
+					'source_url': 'https://pan.baidu.com/disk/main',
+					'result': [{}],
+				}
+			],
+		},
+	)
+	attempts = tmp_path / 'attempts.json'
+	write(attempts, [{'case_id': '33_xiaoyi_baidu_upload', 'attempt_dir': str(folder), 'elapsed_s': 5}])
+	out = tmp_path / 'out'
+	ultron_export.main(['--attempts', str(attempts), '--eval-file', upload_path, '--out', str(out)])
+	trace_md = (out / '5_23' / 'trace.md').read_text(encoding='utf-8')
+	assert json.dumps({'path': upload_path}, ensure_ascii=False) in trace_md

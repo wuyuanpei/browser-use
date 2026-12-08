@@ -10,8 +10,9 @@ import re
 import secrets
 from contextlib import suppress
 from pathlib import Path
+from posixpath import normpath
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import websockets
 from websockets.protocol import State
@@ -56,6 +57,17 @@ def _read_loopback_endpoint(active_port: Path) -> str:
 	return f'ws://127.0.0.1:{port}{path}'
 
 
+def _is_local_benchmark_page(parsed, fixture_origin: str) -> bool:
+	if f'{parsed.scheme}://{parsed.netloc}' != fixture_origin:
+		return False
+	if parsed.path == '/fixture.html':
+		return True
+	if parsed.path.startswith('/mirrors/'):
+		decoded = unquote(parsed.path)
+		return '\\' not in decoded and '..' not in decoded.split('/') and normpath(decoded).startswith('/mirrors/')
+	return False
+
+
 def _require_web_url(url: str, fixture_origin: str) -> None:
 	if url in ('about:blank', ''):
 		return
@@ -66,7 +78,7 @@ def _require_web_url(url: str, fixture_origin: str) -> None:
 			is_private = host == 'localhost' or host.endswith('.localhost') or host.isdecimal()
 			with suppress(ValueError):
 				is_private = is_private or not ipaddress.ip_address(host).is_global
-			if not is_private or (f'{parsed.scheme}://{parsed.netloc}' == fixture_origin and parsed.path == '/fixture.html'):
+			if not is_private or _is_local_benchmark_page(parsed, fixture_origin):
 				return
 	except ValueError:
 		pass

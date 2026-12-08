@@ -532,3 +532,32 @@ def test_trailing_finish_and_interrupted_action_are_appended(tmp_path):
 	assert cases['57_2_4']['appended_step'] == {'step': 2, 'operation': 'finish', 'completed': True}
 	assert cases['57_2_7']['appended_step'] is None and 'events.jsonl' in cases['57_2_7']['input_sha256']
 	assert (manifest['counts']['finish_steps_appended'], manifest['counts']['interrupted_steps_appended']) == (2, 2)
+
+
+def test_selected_labels_allows_stale_retry_after_discarded_execute(tmp_path):
+	import pytest
+
+	folder = tmp_path / 'retry'
+	folder.mkdir()
+	events = [
+		{'event': 'system1_decision', 'outcome': 'execute', 'step': 2, 'target_label': '[543] combobox "旧占位"'},
+		{'event': 'action_result', 'status': 'discarded', 'step': 2, 'record_step': 2},
+		{'event': 'system1_decision', 'outcome': 'execute', 'step': 2, 'target_label': '[543] combobox "新占位"'},
+		{'event': 'system1_decision', 'outcome': 'execute', 'step': 3, 'target_label': '[700] button "废弃"'},
+		{'event': 'action_result', 'status': 'discarded', 'step': 3, 'record_step': 3},
+	]
+	(folder / 'jev_trace.jsonl').write_text('\n'.join(json.dumps(e, ensure_ascii=False) for e in events), encoding='utf-8')
+	hashes: dict[str, str] = {}
+	labels = ultron_export.selected_labels(folder, hashes)
+	assert labels == {2: '[543] combobox "新占位"'}
+	assert 'jev_trace.jsonl' in hashes
+
+	ambiguous = tmp_path / 'ambiguous'
+	ambiguous.mkdir()
+	dup = [
+		{'event': 'system1_decision', 'outcome': 'execute', 'step': 4, 'target_label': '[1] button "A"'},
+		{'event': 'system1_decision', 'outcome': 'execute', 'step': 4, 'target_label': '[2] button "B"'},
+	]
+	(ambiguous / 'jev_trace.jsonl').write_text('\n'.join(json.dumps(e, ensure_ascii=False) for e in dup), encoding='utf-8')
+	with pytest.raises(ValueError, match='ambiguous execute event for step 4'):
+		ultron_export.selected_labels(ambiguous, {})

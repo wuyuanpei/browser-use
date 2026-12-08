@@ -69,6 +69,25 @@ def test_mirror_route_stays_inside_mirrors(local_server, path):
 	assert error.value.code == 404
 
 
+def test_attached_chrome_allows_local_mirror_pages_only():
+	from browser_use.benchmark.chrome_attachment import ChromeScopeViolation, _require_web_url
+
+	_require_web_url(f'{ORIGIN}/fixture.html?scenario=dense', ORIGIN)
+	_require_web_url(f'{ORIGIN}/mirrors/wj.qq.com.fc56/index.html', ORIGIN)
+	_require_web_url(f'{ORIGIN}/mirrors/wj.qq.com.3y5g/index.html?tab=1', ORIGIN)
+	for blocked in (
+		f'{ORIGIN}/',
+		f'{ORIGIN}/api/status',
+		f'{ORIGIN}/mirrors/',
+		f'{ORIGIN}/mirrors/../tasks.py',
+		f'{ORIGIN}/mirrors/%2e%2e/server.py',
+		f'{ORIGIN}/mirrors/a\\..\\b',
+		'http://127.0.0.1:9999/mirrors/wj.qq.com.fc56/index.html',
+	):
+		with pytest.raises(ChromeScopeViolation):
+			_require_web_url(blocked, ORIGIN)
+
+
 def test_mirror_pages_have_no_remote_dependencies():
 	for page in (Path(server.ROOT) / 'static' / 'mirrors').glob('*/index.html'):
 		text = page.read_text(encoding='utf-8')

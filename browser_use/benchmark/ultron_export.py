@@ -82,7 +82,12 @@ def selected_labels(folder, hashes):
 				if not line.strip():
 					continue
 				event = json.loads(line)
-				if event.get('event') == 'system1_decision' and event.get('outcome') == 'execute':
+				if event.get('event') == 'action_result' and event.get('status') == 'discarded':
+					step = event.get('record_step')
+					if step is None:
+						step = event.get('step')
+					labels.pop(step, None)
+				elif event.get('event') == 'system1_decision' and event.get('outcome') == 'execute':
 					step = event['step']
 					if step in labels:
 						raise ValueError(f'{events}: ambiguous execute event for step {step}')

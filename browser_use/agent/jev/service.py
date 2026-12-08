@@ -113,7 +113,7 @@ def _live_name_changed(expected: str, live: str, *, role: str = '') -> bool:
 	return True
 
 
-def _can_check_scroll_content(effect: ScrollEffect, before: Observation, after: Observation) -> bool:
+def _can_check_scroll_content(effect: ScrollEffect, before: Observation, after: Observation, *, down: bool = True) -> bool:
 	if effect.page_changed is not None:
 		return False
 	deltas = (effect.root_delta_y, effect.center_delta_y, effect.target_delta_y)
@@ -122,10 +122,19 @@ def _can_check_scroll_content(effect: ScrollEffect, before: Observation, after: 
 	# Cross-origin/opaque frames and shadow roots hide inner scroll content from top-level text reads.
 	if any(view.scroll_observation and view.scroll_observation.center_embedded_opaque for view in (before, after)):
 		return False
-	# With no measured outer container, scrolling inside an embedded reader can be invisible to the parent.
-	return effect.center_delta_y is not None or not any(
-		view.scroll_observation and view.scroll_observation.center_embedded for view in (before, after)
-	)
+	# With no measured outer container, skip visible-text fallback only while the embedded frame
+	# still has scrollable headroom in the requested direction (or could scroll before the step).
+	if effect.center_delta_y is None and any(
+		view.scroll_observation
+		and (
+			view.scroll_observation.center_embedded_can_scroll_down
+			if down
+			else view.scroll_observation.center_embedded_can_scroll_up
+		)
+		for view in (before, after)
+	):
+		return False
+	return True
 
 
 @dataclass
@@ -376,6 +385,7 @@ class JevExecutor:
 		self.pending_record: ActionRecord | None = None
 		self._record_target: Candidate | None = None
 		self._typed_field: _TypedField | None = None
+		self._selected_field: _TypedField | None = None
 		self._date_inputs: dict[tuple[str | None, int], _TrackedDate] = {}
 		self._reviewed_click: _ReviewedClick | None = None
 		self._handback_message: str | None = None
@@ -480,6 +490,9 @@ class JevExecutor:
 		self.last_observation = None
 		self._routed_observation = None
 		self._typed_field = None
+		self._selected_field = None
+		self._last_rich_text_field = None
+		self._last_rich_text_format = None
 		self.final_browser_observation = None
 		self._seen_evidence.clear()
 		self._confidence_rechecked.clear()
@@ -607,11 +620,27 @@ class JevExecutor:
 		smart = params if policy == 'smart' and isinstance(params, DelegateSubgoalParamsSmart) else None
 		declared = smart.screenshot_required if smart else None
 		reason = smart.screenshot_reason if smart else None
-		source: Literal['policy', 'planner'] | None = None
+		source: Literal['policy', 'planner', 'carryover', 'auto'] | None = None
 		if policy == 'always':
 			source = 'policy'
 		elif declared is True:
 			source = 'planner'
+		elif (
+			policy == 'smart'
+			and declared is None
+			and self._vision_disabled is None
+			and previous is not None
+			and previous.vision
+			and params.start_url is None
+			and params.start_tab is None
+			and self.last_observation is not None
+			and any(c.rich_text for c in self.last_observation.candidates.get('TYPE_TEXT', ()))
+			and (
+				self._last_rich_text_field is not None
+				or sum(1 for c in self.last_observation.candidates.get('CLICK', ()) if c.context.get('unlabeled') == 'icon') >= 3
+			)
+		):
+			source = 'carryover'
 		if (
 			previous
 			and previous.handback
@@ -680,6 +709,8 @@ class JevExecutor:
 			if error:
 				return ActionResult(error=error)
 		url = await browser_session.get_current_page_url()
+		if source == 'carryover' and previous is not None and rules.document_key(previous.start_url) != rules.document_key(url):
+			source = None
 		run = SubgoalRun(
 			id=run_id,
 			params=params,
@@ -688,6 +719,7 @@ class JevExecutor:
 			started_step=self.step,
 			start_url=url,
 			start_site=rules.site_of(url),
+			start_editor_format=None,
 			vision=source is not None,
 			vision_at_start=source is not None,
 			vision_source=source,
@@ -698,8 +730,10 @@ class JevExecutor:
 		)
 		self.runs.append(run)
 		self._last_candidate_limit_omitted = 0
-		self._last_rich_text_format = None
-		self._last_rich_text_field = None
+		self._selected_field = None
+		if previous is None or rules.document_key(previous.start_url) != rules.document_key(url):
+			self._last_rich_text_format = None
+			self._last_rich_text_field = None
 		previous_reason = previous.handback.reason if previous and previous.handback else None
 		if policy == 'smart':
 			if run.review_delegation and declared is None:
@@ -752,6 +786,8 @@ class JevExecutor:
 		alignment_attempts: list[dict[str, Any]] | None = None,
 		reverted_inputs: list[str] | None = None,
 	) -> RouteResult:
+		if obs is not None:
+			await self._refresh_rich_text_format()
 		await self._drain_summary_tasks()
 		return self._handback(
 			run,
@@ -762,6 +798,49 @@ class JevExecutor:
 			alignment_attempts=alignment_attempts,
 			reverted_inputs=reverted_inputs,
 		)
+
+	async def _refresh_rich_text_format(self) -> None:
+		try:
+			obs = self.last_observation
+			rt_field = self._last_rich_text_field
+			if rt_field is not None:
+				rt_key = (rt_field.node.target_id, rt_field.node.backend_node_id)
+				if obs is not None and obs.step == self.step and obs.editor_format_node == rt_key:
+					self._last_rich_text_format = obs.editor_format
+					return
+			elif obs is not None and obs.step == self.step and obs.editor_format_node is not None:
+				self._last_rich_text_format = obs.editor_format
+				return
+			if rt_field is None and obs is not None and self._routed_observation is not None:
+				rt_candidates = [c for c in obs.candidates.get('TYPE_TEXT', ()) if c.rich_text and c.index is not None]
+				if rt_candidates:
+					primary_rt = max(
+						rt_candidates,
+						key=lambda c: (bool(c.states.get('focused')), (c.rect['w'] * c.rect['h']) if c.rect else 0),
+					)
+					rt_node = (
+						self._routed_observation.dom_state.selector_map.get(primary_rt.index)
+						if primary_rt.index is not None
+						else None
+					)
+					doc = state.captured_document(self._routed_observation)
+					if rt_node is not None and doc is not None:
+						rt_field = _TypedField(doc, rt_node)
+			if rt_field is None:
+				return
+			captured = state.captured_document(self._routed_observation) if self._routed_observation is not None else None
+			same_rt_doc = (
+				state.same_document_instance(rt_field.document, captured)
+				if captured is not None
+				else await state.same_live_document(self.agent.browser_session, rt_field.document)
+			)
+			if same_rt_doc:
+				self._last_rich_text_format = await state.read_rich_text_format(self.agent.browser_session, rt_field.node)
+			else:
+				self._last_rich_text_field = None
+				self._last_rich_text_format = None
+		except Exception as exc:
+			logger.debug('Could not refresh rich-text format before handback: %s', exc)
 
 	async def collect(self, session: BrowserSession) -> ActionResult:
 		action = self.pending_record
@@ -1002,6 +1081,11 @@ class JevExecutor:
 			progress = (
 				url not in self._progress_urls
 				or len(new_lines) >= 2
+				or (
+					run.start_editor_format is not None
+					and state.normalize_editor_format(obs.editor_format or '')
+					!= state.normalize_editor_format(run.start_editor_format)
+				)
 				or any(
 					a.status == 'executed_ok'
 					and ((a.operation == 'COLLECT' and a.capture_saved) or a.field_value_changed is True)
@@ -1920,8 +2004,24 @@ class JevExecutor:
 		elif self.pending_record and self.pending_record.status == 'dispatched':
 			self.pending_record.status = 'unknown'
 			self.pending_record.error = 'No execution result was received'
+		preferred_rt: tuple[str, int] | None = None
+		if self._last_rich_text_field is not None:
+			captured_doc = state.captured_document(browser_state_summary)
+			if captured_doc is not None and state.same_document_instance(self._last_rich_text_field.document, captured_doc):
+				preferred_rt = (
+					self._last_rich_text_field.node.target_id,
+					self._last_rich_text_field.node.backend_node_id,
+				)
+			elif captured_doc is not None:
+				self._last_rich_text_field = None
+				self._last_rich_text_format = None
 		try:
-			obs = await state.observe(agent.browser_session, browser_state_summary, self.settings, self.step)
+			if preferred_rt is not None:
+				obs = await state.observe(
+					agent.browser_session, browser_state_summary, self.settings, self.step, preferred_rich_text=preferred_rt
+				)
+			else:
+				obs = await state.observe(agent.browser_session, browser_state_summary, self.settings, self.step)
 		except Exception as exc:
 			self._emit_result()
 			return await self._handback_after_drain(
@@ -1935,6 +2035,8 @@ class JevExecutor:
 		if not obs.state_error:
 			sensitive = collect_sensitive_data_values(self.agent.sensitive_data or {})
 			_track_progress(run, redact_sensitive_string(obs.visible_text, sensitive))
+			if run.start_editor_format is None and not run.executed_actions:
+				run.start_editor_format = obs.editor_format or ''
 		if not obs.state_error and key not in self._seen_evidence:
 			self._seen_evidence.add(key)
 			run.new_evidence = True
@@ -2305,6 +2407,7 @@ class JevExecutor:
 		return None
 
 	def on_dispatch_error(self, agent: 'Agent', error: BaseException):
+		self._selected_field = None
 		record = self.pending_record
 		if self._source != 'system1' or not record or record.step != self.step:
 			return
@@ -2328,6 +2431,7 @@ class JevExecutor:
 						if name not in {'delegate_subgoal', 'finish', 'done', *decision.SYSTEM1_INTERNAL_ACTIONS}:
 							self._planner_page_action = True
 							self._typed_field = None
+							self._selected_field = None
 			return
 		record = self.pending_record
 		if not record or record.step != self.step or record.status != 'dispatched':
@@ -2370,6 +2474,23 @@ class JevExecutor:
 			self._typed_field = _TypedField(document, node) if document is not None and node is not None else None
 			if self._typed_field is not None and state.is_date_input(self._typed_field.node):
 				await self._commit_typed_date(self._typed_field, record)
+		if not error and record.operation == 'SELECT' and isinstance(index, int):
+			document = state.captured_document(self._routed_observation)
+			summary = self._routed_observation
+			node = summary.dom_state.selector_map.get(index) if summary else None
+			self._selected_field = _TypedField(document, node) if document is not None and node is not None else None
+		if (
+			not error
+			and record.operation == 'CLICK'
+			and self._record_target is not None
+			and self._record_target.rich_text
+			and isinstance(index, int)
+		):
+			document = state.captured_document(self._routed_observation)
+			summary = self._routed_observation
+			node = summary.dom_state.selector_map.get(index) if summary else None
+			if document is not None and node is not None:
+				self._last_rich_text_field = _TypedField(document, node)
 
 	async def _commit_typed_date(self, field: _TypedField, record: ActionRecord) -> None:
 		browser = self.agent.browser_session
@@ -2442,19 +2563,32 @@ class JevExecutor:
 		else:
 			record.page_changed = obs.fingerprint != record.fingerprint_before
 		if record.operation == 'SELECT' and target and target.index is not None and record.status == 'executed_ok':
-			node = summary.dom_state.selector_map.get(target.index)
-			# A different document may legally reuse a backend node id.
-			if node is not None and rules.document_key(obs.url) == rules.document_key(record.url_before):
-				# The site's change handler may roll back the selection after the first render.
-				await asyncio.sleep(0.12)
-				current = await state.selected_option(self.agent.browser_session, node, live=True)
+			selected_field = self._selected_field
+			self._selected_field = None
+			node = None
+			same_select_doc = False
+			if selected_field is not None:
+				captured = state.captured_document(summary)
+				same_select_doc = (
+					state.same_document_instance(selected_field.document, captured)
+					if captured is not None
+					else await state.same_live_document(self.agent.browser_session, selected_field.document)
+				)
+				if same_select_doc:
+					node = selected_field.node
+			elif rules.document_key(obs.url) == rules.document_key(record.url_before):
+				node = summary.dom_state.selector_map.get(target.index)
+				same_select_doc = node is not None
+			if node is not None and same_select_doc:
+				# state.selected_option(..., live=True) already waits on the JS timer queue (100ms) for rollbacks.
+				current = await state.selected_option(self.agent.browser_session, node, live=True, include_value=True)
 				if current is not None:
 					n = int(target.key.rsplit(':', 1)[1])
 					record.verified = current[0] == n and current[1] == target.option_text
 					record.field_value_changed = record.verified and not target.states.get('selected', False)
 					if not record.verified:
 						record.status = 'executed_failed'
-						record.error = f'The page did not keep option {n} "{target.option_text}"; current: {current}.'
+						record.error = f'The page did not keep option {n} "{target.option_text}"; current: {current[:2]}.'
 		if record.operation == 'TYPE_TEXT' and record.status == 'executed_ok' and self.settings.verify_typed_text:
 			field = self._typed_field
 			actual = None
@@ -2469,7 +2603,6 @@ class JevExecutor:
 					actual = await state.typed_target_value(self.agent.browser_session, field.node)
 					if target is not None and target.rich_text:
 						self._last_rich_text_field = field
-						self._last_rich_text_format = await state.read_rich_text_format(self.agent.browser_session, field.node)
 
 			def normalized_value(value: str) -> str:
 				return ' '.join(re.sub(r'[\u200b-\u200d\ufeff]', '', value).split())
@@ -2487,7 +2620,11 @@ class JevExecutor:
 				else:
 					record.verified = current is not None and expected in current
 				if current is not None and target is not None:
-					record.field_value_changed = current != normalized_value(target.value or '')
+					prev_norm = normalized_value(target.value or '')
+					if len(prev_norm) >= 118 and current.startswith(prev_norm):
+						record.field_value_changed = obs.fingerprint != record.fingerprint_before
+					else:
+						record.field_value_changed = current != prev_norm
 			if record.verified is False:
 				record.status = 'executed_failed'
 				record.error = (
@@ -2496,23 +2633,6 @@ class JevExecutor:
 					else 'typed text not found in the target'
 				)
 				self._typed_field = None
-		if (
-			self._last_rich_text_field is not None
-			and record.operation in ('CLICK', 'PRESS_ENTER')
-			and record.status == 'executed_ok'
-		):
-			rt_field = self._last_rich_text_field
-			captured = state.captured_document(summary)
-			same_rt_doc = (
-				state.same_document_instance(rt_field.document, captured)
-				if captured is not None
-				else await state.same_live_document(self.agent.browser_session, rt_field.document)
-			)
-			if same_rt_doc:
-				self._last_rich_text_format = await state.read_rich_text_format(self.agent.browser_session, rt_field.node)
-			else:
-				self._last_rich_text_field = None
-				self._last_rich_text_format = None
 		changes = (
 			record.operation in ('TYPE_TEXT', 'SELECT', 'PRESS_ENTER')
 			or (record.operation == 'COLLECT' and record.capture_saved)
@@ -2527,7 +2647,7 @@ class JevExecutor:
 				and not obs.state_error
 				and not previous.state_error
 				and (
-					_can_check_scroll_content(record.scroll_effect, previous, obs)
+					_can_check_scroll_content(record.scroll_effect, previous, obs, down=record.operation == 'SCROLL_DOWN')
 					if record.scroll_effect is not None
 					else not (target and _INCREMENT_CONTROL.search(target.name))
 				)

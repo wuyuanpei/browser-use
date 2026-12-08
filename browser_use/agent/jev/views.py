@@ -353,6 +353,8 @@ class ActionRecord(JevModel):
 	url_before: str
 	state_before: str | None = None
 	state_after: str | None = None
+	progress_before: str | None = Field(default=None, exclude=True)
+	progress_after: str | None = Field(default=None, exclude=True)
 	target_signature: str | None = None
 	status: ActionStatus = 'predicted'
 	error: str | None = None
@@ -360,6 +362,7 @@ class ActionRecord(JevModel):
 	page_changed: bool | None = None
 	field_value_changed: bool | None = Field(default=None, exclude=True)
 	stalled_click: bool = Field(default=False, exclude=True)
+	capture_saved: bool = Field(default=False, exclude=True)
 	scroll_effect: ScrollEffect | None = None
 	url_after: str | None = None
 	applied: bool = False  # counts as an actual change (D15), set when status becomes executed_ok
@@ -437,6 +440,8 @@ class Candidate(JevModel):
 	match_text: str | None = None  # for kind='option': the select_dropdown text that hits this option first (D30)
 	form_key: str | None = None  # backend node id of the nearest form ancestor, as str (D31)
 	dialog_key: str | None = None  # backend node id of the nearest dialog ancestor, as str (D31)
+	document_key: tuple[str, int] | None = Field(default=None, exclude=True)
+	name_source: str | None = Field(default=None, exclude=True)
 	rect: dict[str, int] | None = None  # clipped CSS viewport coordinates
 	click_path: tuple[int, ...] = Field(default=(), exclude=True)
 

@@ -28,6 +28,12 @@ _EFFECT_LABELS = {
 }
 _SETTING_NAME = re.compile(r'(?:(?:启用|开启|停用|禁用).+功能|(?:enable|disable) .+)')
 _DELETE_NON_DESTRUCTIVE = re.compile(r'^删除线(?:$|[\s(\[（【:：\-_/·•a-zA-Z]|样式|格式|效果|快捷|按钮)')
+_NON_SUBMISSION_SUFFIX = re.compile(
+	r'^(?:[\s:：\-_/·•]*(?:设置|选项|配置|偏好|权限|规则|规范|说明|帮助)|'
+	r'[\s:：\-_/·•]+(?:settings?|options?|config(?:uration)?|preferences?|permissions?|rules?|help))$',
+	re.IGNORECASE,
+)
+_MULTILINE_EDITOR_MIN_HEIGHT = 140
 SEND_EFFECTS = frozenset({'send', 'publish', 'share'})
 SOCIAL_TOGGLES = frozenset({'like', 'bookmark', 'follow'})
 _SITE_FAMILIES = (
@@ -141,6 +147,8 @@ def risky_effect(
 						or unicodedata.category(remainder[0]).startswith('P')
 						or (effect == 'follow' and unicodedata.category(remainder[0]).startswith('S'))
 					):
+						if effect != 'delete' and remainder and _NON_SUBMISSION_SUFFIX.fullmatch(remainder):
+							break
 						return None if in_nav and effect in SOCIAL_TOGGLES else effect
 		if _SETTING_NAME.fullmatch(normalized):
 			return 'account_setting'
@@ -151,18 +159,36 @@ def risky_effect(
 	return None
 
 
+def same_document_candidate(field: Candidate, control: Candidate) -> bool:
+	"""Return False only when both candidates carry confirmed distinct document identities."""
+	return field.document_key is None or control.document_key is None or field.document_key == control.document_key
+
+
+def is_multiline_document_editor(field: Candidate) -> bool:
+	return (field.rich_text or field.tag == 'textarea') and (
+		field.tag in {'body', 'html'} or (field.rect is not None and field.rect['h'] >= _MULTILINE_EDITOR_MIN_HEIGHT)
+	)
+
+
 def enter_effect(field: Candidate, click_candidates: list[Candidate]) -> tuple[str, Candidate] | None:
 	"""Find the control whose effect Enter in this form or editor can trigger."""
+	if is_multiline_document_editor(field):
+		return None
+	same_doc = [c for c in click_candidates if same_document_candidate(field, c)]
 	if field.form_key is not None:
-		controls = [
-			c
-			for c in click_candidates
-			if c.form_key == field.form_key and c.risky_effect and (c.is_submit or c.risky_effect not in SOCIAL_TOGGLES)
-		]
+		if field.rich_text or field.tag == 'textarea':
+			# Compact <form><textarea> / chat boxes can trigger a Send button on Enter, but not Publish/Submit.
+			controls = [c for c in same_doc if c.form_key == field.form_key and c.risky_effect == 'send']
+		else:
+			controls = [
+				c
+				for c in same_doc
+				if c.form_key == field.form_key and c.risky_effect and (c.is_submit or c.risky_effect not in SOCIAL_TOGGLES)
+			]
 		controls.sort(key=lambda c: not c.is_submit)
 	else:
-		allowed = {'send'} if field.rich_text else SEND_EFFECTS
-		controls = [c for c in click_candidates if c.dialog_key == field.dialog_key and c.risky_effect in allowed]
+		allowed = {'send'} if (field.rich_text or field.tag == 'textarea') else SEND_EFFECTS
+		controls = [c for c in same_doc if c.dialog_key == field.dialog_key and c.risky_effect in allowed]
 	for control in controls:
 		if control.risky_effect:
 			return control.risky_effect, control

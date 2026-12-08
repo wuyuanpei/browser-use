@@ -291,6 +291,7 @@ def _alignment(view: dict) -> dict:
 	# affect this comparison; labels, lazy-loaded dimensions and moving boxes can change independently.
 	stable = {k: v for k, v in view.items() if k not in ('regions', 'scrollDiagnostics')}
 	if (center := _center_scroll_pair(view)) is not None:
+		# Preserve None vs int while stripping scrollHeight-dependent remaining distance (center[1]).
 		stable['centerScroll'] = center[0]
 	stable['regions'] = [(r['backendNodeId'], r['scrollTop']) for r in view.get('regions', []) if r.get('backendNodeId')]
 	return stable
@@ -352,13 +353,75 @@ def _alignment_attempt(attempt: int, before: dict, after: dict, summary_url: str
 	return result
 
 
+def _safe_links_equivalent(before_links: list[Any], after_links: list[Any]) -> bool:
+	"""Allow link drift only when exact URLs match and link text differs solely in digits."""
+	if len(before_links) != len(after_links):
+		return False
+	for old_link, new_link in zip(before_links, after_links, strict=True):
+		if not isinstance(old_link, dict) or not isinstance(new_link, dict):
+			return False
+		if old_link.get('url') != new_link.get('url'):
+			return False
+		old_txt = re.sub(r'\d+', '#', str(old_link.get('text', '')))
+		new_txt = re.sub(r'\d+', '#', str(new_link.get('text', '')))
+		if old_txt != new_txt:
+			return False
+	return True
+
+
+_LETTER_OR_CJK = re.compile(r'[A-Za-z\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]')
+_TITLE_COUNTER_PREFIX = re.compile(r'^\s*[(\[（【]\s*\d+\+?\s*[)\]）】]\s*(.+)$')
+
+
+def _has_meaningful_text(text: str) -> bool:
+	return any(_LETTER_OR_CJK.search(line) is not None for line in progress_lines(text))
+
+
+def _safe_title_drift(before_title: str, after_title: str) -> bool:
+	"""Allow title drift only for badge counter prefixes or genuine cyclic marquees."""
+	a = ' '.join(before_title.split())
+	b = ' '.join(after_title.split())
+	if a == b:
+		return True
+	if not a or not b:
+		return False
+	ma = _TITLE_COUNTER_PREFIX.match(a)
+	mb = _TITLE_COUNTER_PREFIX.match(b)
+	if ma or mb:
+		base_a = ma.group(1).strip() if ma else a
+		base_b = mb.group(1).strip() if mb else b
+		if base_a == base_b and _LETTER_OR_CJK.search(base_a) is not None:
+			return True
+	if min(len(a), len(b)) < 6 or len(_LETTER_OR_CJK.findall(a)) < 3:
+		return False
+	a_words, b_words = a.split(), b.split()
+	if len(a_words) == 2 and a_words[::-1] == b_words:
+		return False
+	if len(a) == len(b):
+		return b in (a + a) or f'{b} ' in f'{a} ' * 2
+	if abs(len(a) - len(b)) == 1:
+		short, long = (a, b) if len(a) < len(b) else (b, a)
+		return long in f'{short} ' * 2
+	return False
+
+
 def _counter_only_text_drift(before: dict, after: dict, comparison: dict) -> bool:
-	"""Allow enforce-mode alignment when only digits/timers changed without structural drift."""
+	"""Allow enforce-mode alignment when only digits/timers/safe title marquees changed without structural drift."""
 	if not before.get('target_id') or before.get('document') is None:
 		return False
-	if comparison['components'] != ['text']:
+	comps = set(comparison['components'])
+	if not comps or comps - {'text', 'links', 'title'}:
 		return False
-	return progress_lines(before.get('text', '')) == progress_lines(after.get('text', ''))
+	if 'text' in comps and progress_lines(before.get('text', '')) != progress_lines(after.get('text', '')):
+		return False
+	if 'links' in comps and not _safe_links_equivalent(before.get('links') or [], after.get('links') or []):
+		return False
+	if 'title' in comps and (
+		not _has_meaningful_text(str(before.get('text', '')))
+		or not _safe_title_drift(str(before.get('title', '')), str(after.get('title', '')))
+	):
+		return False
+	return True
 
 
 def _minor_alignment_drift(before: dict, after: dict, comparison: dict) -> bool:
@@ -416,17 +479,29 @@ async def capture_aligned_state(
 			summary.jev_viewport = after
 			return summary
 		comparison = _alignment_attempt(attempt, before, after, summary.url)
-		if (alignment_mode != 'enforce' and _minor_alignment_drift(before, after, comparison)) or (
-			matches_url and after['url'] and _counter_only_text_drift(before, after, comparison)
-		):
+		safe_counter = matches_url and after['url'] and _counter_only_text_drift(before, after, comparison)
+		minor = alignment_mode != 'enforce' and _minor_alignment_drift(before, after, comparison)
+		if safe_counter or minor:
 			summary.jev_viewport = after
 			summary.jev_alignment_drift = comparison
-			if alignment_mode != 'enforce' and set(comparison['components']) - {'links'}:
+			if not safe_counter and alignment_mode != 'enforce' and set(comparison['components']) - {'links'}:
 				summary.screenshot = None
 				summary.jev_screenshot_deferred = True
 			return summary
 		rejected.append(comparison)
-		before = after
+		if (
+			attempt == 1
+			and before.get('target_id')
+			and before.get('target_id') == after.get('target_id')
+			and before.get('document') is not None
+			and before.get('document') == after.get('document')
+			and before.get('url')
+			and before.get('url') == after.get('url')
+		):
+			await asyncio.sleep(0.25)
+			before = await read(browser)
+		else:
+			before = after
 
 	# These selectors must not survive a capture made across two versions of the page.
 	browser.update_cached_selector_map({})
@@ -444,6 +519,13 @@ async def capture_aligned_state(
 	return UnalignedState(**data, alignment_attempts=rejected)
 
 
+def _deferred_screenshot_aligned(viewport: dict[str, Any], sample: dict[str, Any]) -> bool:
+	if _alignment(sample) == _alignment(viewport):
+		return True
+	comparison = _alignment_attempt(1, viewport, sample, viewport.get('url', ''))
+	return bool(sample.get('url')) and _counter_only_text_drift(viewport, sample, comparison)
+
+
 async def capture_deferred_screenshot(
 	browser: BrowserSession, summary: BrowserStateSummary, *, include_regions: bool
 ) -> str | None:
@@ -453,11 +535,11 @@ async def capture_deferred_screenshot(
 	if viewport['target_id'] != browser.agent_focus_target_id:
 		return None
 	before = await read_visible_text(browser, include_regions=include_regions)
-	if _alignment(before) != _alignment(viewport):
+	if not _deferred_screenshot_aligned(viewport, before):
 		return None
 	image = await browser.take_screenshot()
 	after = await read_visible_text(browser, include_regions=include_regions)
-	if _alignment(after) != _alignment(viewport):
+	if not _deferred_screenshot_aligned(viewport, after):
 		return None
 	return b64encode(image).decode('ascii')
 
@@ -808,7 +890,15 @@ async def commit_date_input(browser: BrowserSession, node: EnhancedDOMTreeNode, 
 		return False
 
 
-async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode) -> str | None:
+def _clean_label(value: str | None, limit: int = 120) -> str:
+	"""Strip Private Use Area iconfont glyphs (e.g. \\ue630) before normalizing a control label."""
+	if not value:
+		return ''
+	cleaned = ''.join(ch for ch in value if unicodedata.category(ch) != 'Co')
+	return ' '.join(cleaned.split())[:limit]
+
+
+async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode, *, prefer_title: bool = False) -> str | None:
 	"""Read the click target's current label without treating editable content as a label."""
 	if node.tag_name in {'html', 'body'} and (
 		_states(node).get('editable')
@@ -818,58 +908,99 @@ async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode) ->
 		if frame := _owning_frame(node):
 			# The observed editor name belongs to the embedding element, even for an OOPIF.
 			title = await _read_node_value(
-				browser, frame, "function() { return this.isConnected ? this.title || this.name || '' : null; }"
+				browser,
+				frame,
+				r"""function() {
+					if (!this.isConnected) return null;
+					const clean = v => (typeof v === 'string' ? v.replace(/\p{Co}/gu, '').replace(/\s+/g, ' ').trim() : '');
+					return clean(this.title) || clean(this.name);
+				}""",
 			)
-			return (_short(title, 104) or 'iframe body') if title is not None else None
+			return (_clean_label(title, 104) or 'iframe body') if title is not None else None
 
-	return await _read_node_value(
+	raw = await _read_node_value(
 		browser,
 		node,
-		r"""function() {
+		r"""function(preferTitle) {
 			if (!this.isConnected) return null;
+			const clean = v => (typeof v === 'string' ? v.replace(/\p{Co}/gu, '').replace(/\s+/g, ' ').trim() : '');
+			if (preferTitle) {
+				const directTitle = clean(this.getAttribute('title'));
+				if (directTitle) return directTitle;
+			}
 			const root = this.getRootNode();
-			const labelledBy = (this.getAttribute('aria-labelledby') || '').split(/\s+/)
+			const labelledBy = clean((this.getAttribute('aria-labelledby') || '').split(/\s+/)
 				.map(id => (root.getElementById?.(id) || this.ownerDocument.getElementById(id))?.textContent || '')
-				.join(' ').trim();
-			const explicit = labelledBy || (this.getAttribute('aria-label') || '').trim();
+				.join(' '));
+			const explicit = labelledBy || clean(this.getAttribute('aria-label'));
 			if (explicit) return explicit;
-			const labels = Array.from(this.labels || [])
-				.map(label => label.innerText || label.textContent || '').join(' ').trim();
+			const labels = clean(Array.from(this.labels || [])
+				.map(label => label.innerText || label.textContent || '').join(' '));
 			if (labels) return labels;
-			const hint = (this.getAttribute('placeholder') || this.getAttribute('title') || '').trim();
-			const alt = (this.getAttribute('alt') || '').trim();
+			const hint = clean(this.getAttribute('placeholder')) || clean(this.getAttribute('title'));
+			const alt = clean(this.getAttribute('alt'));
 			const isInputButton = this.tagName === 'INPUT' &&
 				['button', 'submit', 'reset', 'image'].includes((this.type || '').toLowerCase());
 			const role = (this.getAttribute('role') || '').toLowerCase();
 			if (!isInputButton && (this.isContentEditable || this.tagName === 'TEXTAREA' || this.tagName === 'INPUT' ||
 					role === 'textbox' || role === 'searchbox')) return hint || alt;
-			if (isInputButton && (alt || this.value)) return alt || this.value.trim();
+			if (isInputButton && (alt || clean(this.value))) return alt || clean(this.value);
 			if (this.tagName === 'IMG' && alt) return alt;
 
 			const words = [];
-			const visit = el => {
-				if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(el.tagName) ||
-						el.getAttribute('aria-hidden') === 'true') return;
+			const seen = new Set();
+			const visit = (el, depth) => {
+				if (!el || depth > 16 || seen.has(el)) return;
+				seen.add(el);
+				const tag = (el.tagName || '').toUpperCase();
+				if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(tag) ||
+						el.getAttribute?.('aria-hidden') === 'true') return;
 				const style = getComputedStyle(el);
 				if (style.display === 'none') return;
 				const visible = style.visibility !== 'hidden' && style.visibility !== 'collapse';
-				if (el.tagName === 'IMG' || (el.tagName === 'INPUT' && el.type === 'image')) {
-					const imageRole = (el.getAttribute('role') || '').toLowerCase();
-					if (visible && imageRole !== 'presentation' && imageRole !== 'none' &&
-							(!el.checkVisibility || el.checkVisibility({checkVisibilityCSS: true}))) {
-						words.push(el.getAttribute('alt') || '');
+				if (el !== this) {
+					const ariaLabel = clean(el.getAttribute?.('aria-label'));
+					if (visible && ariaLabel) {
+						words.push(ariaLabel);
+						return;
+					}
+				}
+				if (tag === 'SVG') {
+					if (visible) {
+						const titleEl = Array.from(el.children || []).find(c => (c.tagName || '').toLowerCase() === 'title');
+						const svgTitle = clean(titleEl?.textContent);
+						if (svgTitle) words.push(svgTitle);
 					}
 					return;
 				}
-				for (const child of el.childNodes) {
-					if (child.nodeType === 1) visit(child);
+				if (tag === 'IMG' || (tag === 'INPUT' && el.type === 'image')) {
+					const imageRole = (el.getAttribute('role') || '').toLowerCase();
+					if (visible && imageRole !== 'presentation' && imageRole !== 'none' &&
+							(!el.checkVisibility || el.checkVisibility({checkVisibilityCSS: true}))) {
+						const imgAlt = clean(el.getAttribute('alt'));
+						if (imgAlt) words.push(imgAlt);
+					}
+					return;
+				}
+				if (el.shadowRoot) {
+					for (const child of el.shadowRoot.childNodes) {
+						if (child.nodeType === 1) visit(child, depth + 1);
+						else if (visible && child.nodeType === 3) words.push(child.nodeValue);
+					}
+					return;
+				}
+				const nodes = tag === 'SLOT' && el.assignedNodes ? el.assignedNodes({flatten: true}) : el.childNodes;
+				for (const child of nodes) {
+					if (child.nodeType === 1) visit(child, depth + 1);
 					else if (visible && child.nodeType === 3) words.push(child.nodeValue);
 				}
 			};
-			if (!this.closest('[aria-hidden="true"]')) visit(this);
-			return words.join(' ').replace(/\s+/g, ' ').trim() || hint || alt;
+			if (!this.closest('[aria-hidden="true"]')) visit(this, 0);
+			return clean(words.join(' ')) || hint || alt;
 		}""",
+		arguments=[{'value': prefer_title}],
 	)
+	return _clean_label(raw, 200) if raw is not None else None
 
 
 async def still_focused(browser: BrowserSession, node: EnhancedDOMTreeNode, document: tuple[str, float, str]) -> bool:
@@ -924,14 +1055,6 @@ _TEXT_INPUTS = frozenset({'text', 'search', 'email', 'url', 'tel', 'number'})
 
 def _short(value: str | None, limit: int) -> str:
 	return ' '.join((value or '').split())[:limit]
-
-
-def _clean_label(value: str | None, limit: int = 120) -> str:
-	"""Strip Private Use Area iconfont glyphs (e.g. \\ue630) before normalizing a control label."""
-	if not value:
-		return ''
-	cleaned = ''.join(ch for ch in value if unicodedata.category(ch) != 'Co')
-	return ' '.join(cleaned.split())[:limit]
 
 
 def _role(node: EnhancedDOMTreeNode) -> str:
@@ -1061,6 +1184,10 @@ def describe_name(node: EnhancedDOMTreeNode, for_targets: dict[int, EnhancedDOMT
 		('alt', attrs.get('alt')),
 	):
 		if cleaned := _clean_label(value, 120):
+			if source == 'ax_name':
+				for attr_src in ('aria-label', 'placeholder', 'title', 'alt'):
+					if (attr_val := attrs.get(attr_src)) and _clean_label(attr_val, 120) == cleaned:
+						return cleaned, attr_src
 			return cleaned, source
 	if node.tag_name == 'input' and _role(node) == 'button' and (cleaned := _clean_label(attrs.get('value'), 120)):
 		return cleaned, 'value'
@@ -1122,36 +1249,74 @@ def _heading(node: EnhancedDOMTreeNode) -> bool:
 	return node.tag_name in _HEADINGS or node.attributes.get('role') == 'heading'
 
 
+def _same_tree_descendants(node: EnhancedDOMTreeNode) -> Iterator[EnhancedDOMTreeNode]:
+	pending = list(reversed(node.children))
+	while pending:
+		child = pending.pop()
+		if (
+			child.node_type == NodeType.DOCUMENT_NODE
+			or (child.node_type == NodeType.DOCUMENT_FRAGMENT_NODE and child.shadow_root_type is not None)
+			or child.tag_name in {'iframe', 'frame'}
+		):
+			continue
+		yield child
+		pending.extend(reversed(child.children))
+
+
+def _document_key(node: EnhancedDOMTreeNode) -> tuple[str, int] | None:
+	"""Identify the enclosing document without conflating distinct iframes or outer hosts."""
+	cur = node.parent
+	while cur is not None:
+		if cur.node_type == NodeType.DOCUMENT_NODE or cur.tag_name in {'iframe', 'frame'}:
+			return (str(cur.target_id or ''), cur.backend_node_id or id(cur))
+		cur = cur.parent
+	return None
+
+
 def _context(node: EnhancedDOMTreeNode) -> tuple[dict[str, str], str | None, str | None]:
 	"""Name scopes using the same tree that produced the executable action index."""
 	context: dict[str, str] = {}
 	form = dialog = group = table = row = cell = None
+	same_tree = True
+	tree_root: EnhancedDOMTreeNode | None = None
 	child, parent, depth = node, node.parent, 0
 	while parent:
 		tag, attrs = parent.tag_name, parent.attributes
-		if form is None and tag == 'form':
-			form = parent
+		if same_tree and (
+			parent.node_type == NodeType.DOCUMENT_NODE
+			or (parent.node_type == NodeType.DOCUMENT_FRAGMENT_NODE and parent.shadow_root_type is not None)
+			or tag in {'iframe', 'frame'}
+		):
+			same_tree = False
+			tree_root = parent
 		if dialog is None and (tag == 'dialog' or attrs.get('role') in {'dialog', 'alertdialog'}):
 			dialog = parent
-		if group is None and (tag == 'fieldset' or attrs.get('role') in {'group', 'radiogroup'}):
-			group = parent
-		if cell is None and tag in {'td', 'th'}:
-			cell = parent
-		if row is None and tag == 'tr':
-			row = parent
-		if table is None and tag == 'table':
-			table = parent
-		if depth < 12 and 'section' not in context:
-			siblings = parent.children
-			idx = next((i for i, item in enumerate(siblings) if item is child), 0)
-			prior_heading = next((s for s in reversed(siblings[max(0, idx - 15) : idx]) if _heading(s)), None)
-			if prior_heading:
-				context['section'] = _short(prior_heading.get_all_children_text(), 80)
+		if same_tree:
+			if form is None and tag == 'form':
+				form = parent
+			if group is None and (tag == 'fieldset' or attrs.get('role') in {'group', 'radiogroup'}):
+				group = parent
+			if cell is None and tag in {'td', 'th'}:
+				cell = parent
+			if row is None and tag == 'tr':
+				row = parent
+			if table is None and tag == 'table':
+				table = parent
+			if depth < 12 and 'section' not in context:
+				siblings = parent.children
+				idx = next((i for i, item in enumerate(siblings) if item is child), 0)
+				prior_heading = next((s for s in reversed(siblings[max(0, idx - 15) : idx]) if _heading(s)), None)
+				if prior_heading:
+					context['section'] = _short(prior_heading.get_all_children_text(), 80)
 		child, parent = parent, parent.parent
 		depth += 1
-	if node.attributes.get('form'):
+	if 'form' in node.attributes:
 		form_id = node.attributes['form']
-		form = next((n for n in _descendants(child) if n.tag_name == 'form' and n.attributes.get('id') == form_id), None)
+		if form_id:
+			first = next((n for n in _same_tree_descendants(tree_root or child) if n.attributes.get('id') == form_id), None)
+			form = first if first is not None and first.tag_name == 'form' else None
+		else:
+			form = None
 	if form:
 		context['form'] = _short(
 			form.attributes.get('aria-label') or form.attributes.get('name') or form.attributes.get('id'), 60
@@ -2251,14 +2416,15 @@ def _element(
 		href = urljoin(url, attrs['href']) if attrs.get('href') else None
 	except ValueError:
 		href = None
-	name = _name(node, for_targets)
+	name, name_source = describe_name(node, for_targets)
 	placeholder = _short(attrs.get('placeholder'), 80) or None
 	if editable and tag in {'html', 'body'}:
 		role = 'textbox'
 		frame = _owning_frame(node)
 		if frame:
-			title = _short(frame.attributes.get('title') or frame.attributes.get('name'), 104)
+			title = _clean_label(frame.attributes.get('title'), 104) or _clean_label(frame.attributes.get('name'), 104)
 			name = f'{title} (iframe body)' if title else 'iframe body'
+			name_source = 'iframe_host'
 	if editable and (hint := _field_hint(node, name, placeholder)):
 		context['field_hint'] = hint
 	action_hint = None
@@ -2293,6 +2459,8 @@ def _element(
 		risky_effect=risky_effect,
 		form_key=form_key,
 		dialog_key=dialog_key,
+		document_key=_document_key(node),
+		name_source=name_source,
 	)
 
 
@@ -2365,18 +2533,28 @@ def progress_lines(text: str) -> list[str]:
 
 def meaningful_fingerprint(obs: Observation) -> str:
 	"""Compare task progress without treating changing counters or DOM IDs as activity."""
-	controls = {
-		json.dumps([c.role, re.sub(r'\d+', '#', c.name), c.href, c.value, _result_states(c)], sort_keys=True)
+	controls = sorted(
+		json.dumps(
+			[
+				c.role,
+				re.sub(r'\d+', '#', c.name),
+				c.href,
+				c.value,
+				_result_states(c),
+				[c.context.get(k) for k in ('row', 'table_row', 'table_column', 'group')],
+			],
+			sort_keys=True,
+		)
 		for items in obs.candidates.values()
 		for c in items
-	}
+	)
 	payload = [
 		rules.document_key(obs.url),
 		obs.title,
 		obs.scroll['y'] // 10,
 		sorted(t['url'] for t in obs.tabs),
 		progress_lines(obs.visible_text),
-		sorted(controls),
+		controls,
 	]
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()[:16]
 
@@ -2392,6 +2570,38 @@ def evidence_key(obs: Observation) -> str:
 		for c in items
 	}
 	payload = [obs.url, obs.title, rules.content_lines(obs.visible_text), obs.links, sorted(controls)]
+	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def progress_state_key(obs: Observation) -> str:
+	"""Digit-normalized loop-progress key: masks ticking counters/timers while preserving exact URL, values, states, and scroll."""
+	controls = sorted(
+		json.dumps(
+			[
+				c.kind,
+				c.role,
+				re.sub(r'\d+', '#', c.name),
+				c.href,
+				c.value,
+				_result_states(c),
+				[c.context.get(k) for k in ('row', 'table_row', 'table_column', 'group')],
+				c.option_text,
+			],
+			sort_keys=True,
+		)
+		for items in obs.candidates.values()
+		for c in items
+	)
+	regions = [(r.key, r.scroll_top // 10) for r in obs.scroll_regions]
+	payload = [
+		obs.url,
+		re.sub(r'\d+', '#', obs.title),
+		obs.scroll.get('y', 0) // 10,
+		regions,
+		sorted(t['url'] for t in obs.tabs),
+		progress_lines(obs.visible_text),
+		controls,
+	]
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
 

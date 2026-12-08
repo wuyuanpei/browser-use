@@ -440,18 +440,23 @@ class Candidate(JevModel):
 	rect: dict[str, int] | None = None  # clipped CSS viewport coordinates
 	click_path: tuple[int, ...] = Field(default=(), exclude=True)
 
-	def element(self) -> str:
+	def element(self, *, include_href: bool = True) -> str:
 		if self.key == 'page' and self.kind == 'scroll':
 			return '[page] the whole page'
 		if self.kind == 'tab':
 			label = f'[{self.key}] browser tab {json.dumps(self.name, ensure_ascii=False)} {self.href or ""}'
 		else:
 			label = f'[{self.key}] {self.role} {json.dumps(self.name, ensure_ascii=False)}'
+			if not self.name:
+				if color := self.context.get('color'):
+					label += f' color={json.dumps(color, ensure_ascii=False)}'
+				elif hint := self.context.get('icon_hint'):
+					label += f' hint={json.dumps(hint, ensure_ascii=False)}'
 			if self.tag == 'input' and self.input_type:
 				label += f' type={self.input_type}'
 			if self.placeholder:
 				label += f' placeholder={json.dumps(self.placeholder, ensure_ascii=False)}'
-			if self.href:
+			if include_href and self.href:
 				label += f' href={self.href}'
 		return label.rstrip()[:ELEMENT_TEXT_LIMIT]
 

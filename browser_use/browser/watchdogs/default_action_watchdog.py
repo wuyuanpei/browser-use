@@ -1886,22 +1886,40 @@ class DefaultActionWatchdog(BaseWatchdog):
 							// Keep the existing caret here so the editor's active typing format survives.
 							if (!tail.toString()) return true;
 						}
-						// Collapse onto the deepest trailing text leaf (or empty block <br>) so virtual-DOM
-						// editors (DraftJS/Slate/Lexical/ProseMirror) resolve the caret to the true end
-						// instead of snapping an outer-container offset back to 0.
+						// Collapse onto the deepest trailing text leaf (or empty block <br> or empty inline formatting tag)
+						// so virtual-DOM editors (DraftJS/Slate/Lexical/ProseMirror) resolve the caret to the true end
+						// and preserve active formatting tags without entering void/widget nodes.
+						const isVoidOrWidget = (el) => (
+							!el || el.nodeType !== Node.ELEMENT_NODE || !el.isContentEditable
+							|| el.getAttribute('contenteditable') === 'false'
+							|| el.hasAttribute('data-slate-void')
+							|| el.classList.contains('ProseMirror-widget')
+							|| el.classList.contains('ql-ui')
+						);
+						const isEditableFormattingLeaf = (el) => {
+							if (isVoidOrWidget(el) || el === this) return false;
+							if (el.classList.contains('ql-cursor')) return true;
+							const tag = el.tagName;
+							if (['B', 'STRONG', 'I', 'EM', 'U', 'S', 'DEL', 'MARK', 'FONT', 'SUB', 'SUP', 'CODE'].includes(tag)) return true;
+							return tag === 'SPAN' && Boolean(el.getAttribute('style'));
+						};
 						let leaf = this;
 						while (leaf.lastChild) {
 							let child = leaf.lastChild;
-							while (child && child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim() && child.previousSibling) {
+							// Keep zero-width format anchors (\ufeff / \u200b) such as Quill .ql-cursor intact.
+							while (child && child.nodeType === Node.TEXT_NODE && !/[^\\t\\n\\r ]/.test(child.nodeValue) && child.previousSibling) {
 								child = child.previousSibling;
 							}
-							if (!child || (child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim())) break;
+							if (!child || (child.nodeType === Node.TEXT_NODE && !/[^\\t\\n\\r ]/.test(child.nodeValue))) break;
+							if (child.nodeType === Node.ELEMENT_NODE && isVoidOrWidget(child)) break;
 							leaf = child;
 						}
 						if (leaf.nodeType === Node.TEXT_NODE) {
 							selection.collapse(leaf, leaf.nodeValue.length);
 						} else if (leaf.tagName === 'BR' && leaf.parentNode && this.contains(leaf.parentNode)) {
 							selection.collapse(leaf.parentNode, Array.prototype.indexOf.call(leaf.parentNode.childNodes, leaf));
+						} else if (isEditableFormattingLeaf(leaf)) {
+							selection.collapse(leaf, leaf.childNodes.length);
 						} else {
 							selection.collapse(this, this.childNodes.length);
 						}
@@ -2147,6 +2165,19 @@ class DefaultActionWatchdog(BaseWatchdog):
 						if (restore && selection) {
 							if (!host.contains(doc.activeElement)) host.focus({preventScroll: true});
 							if (!this.contains(selection.anchorNode) || !this.contains(selection.focusNode)) {
+								const isVoidOrWidget = (el) => (
+									!el || el.nodeType !== Node.ELEMENT_NODE || !el.isContentEditable
+									|| el.getAttribute('contenteditable') === 'false'
+									|| el.hasAttribute('data-slate-void')
+									|| el.classList.contains('ProseMirror-widget')
+									|| el.classList.contains('ql-ui')
+								);
+								const isEditableFormattingLeaf = (el) => {
+									if (isVoidOrWidget(el) || el === this) return false;
+									const tag = el.tagName;
+									if (['B', 'STRONG', 'I', 'EM', 'U', 'S', 'DEL', 'MARK', 'FONT', 'SUB', 'SUP', 'CODE'].includes(tag)) return true;
+									return tag === 'SPAN' && Boolean(el.getAttribute('style'));
+								};
 								let leaf = this;
 								while (leaf.lastChild) {
 									let child = leaf.lastChild;
@@ -2154,12 +2185,15 @@ class DefaultActionWatchdog(BaseWatchdog):
 										child = child.previousSibling;
 									}
 									if (!child || (child.nodeType === Node.TEXT_NODE && !child.nodeValue.trim())) break;
+									if (child.nodeType === Node.ELEMENT_NODE && isVoidOrWidget(child)) break;
 									leaf = child;
 								}
 								if (leaf.nodeType === Node.TEXT_NODE) {
 									selection.collapse(leaf, leaf.nodeValue.length);
 								} else if (leaf.tagName === 'BR' && leaf.parentNode && this.contains(leaf.parentNode)) {
 									selection.collapse(leaf.parentNode, Array.prototype.indexOf.call(leaf.parentNode.childNodes, leaf));
+								} else if (isEditableFormattingLeaf(leaf)) {
+									selection.collapse(leaf, leaf.childNodes.length);
 								} else {
 									selection.collapse(this, this.childNodes.length);
 								}
@@ -2204,7 +2238,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 		selected = await send.Runtime.callFunctionOn(
 			params={
 				'objectId': object_id,
-				'functionDeclaration': """async function() {
+				'functionDeclaration': r"""async function() {
 					const doc = this.ownerDocument;
 					await new Promise(resolve => doc.defaultView.requestAnimationFrame(resolve));
 					const selection = doc.getSelection();
@@ -2212,8 +2246,11 @@ class DefaultActionWatchdog(BaseWatchdog):
 						|| selection.isCollapsed || !this.contains(selection.anchorNode) || !this.contains(selection.focusNode)) {
 						return null;
 					}
+					const norm = s => (s || '').replace(/[\u200b-\u200d\ufeff\xa0]/g, ' ').replace(/\s+/g, ' ').trim();
 					const selectedText = selection.getRangeAt(0).toString();
-					return selectedText === this.textContent ? selectedText.length : null;
+					return (selectedText === this.textContent || norm(selectedText) === norm(this.innerText || this.textContent))
+						? selectedText.length
+						: null;
 				}""",
 				'awaitPromise': True,
 				'returnByValue': True,
@@ -2241,9 +2278,17 @@ class DefaultActionWatchdog(BaseWatchdog):
 			session_id=session_id,
 		)
 		values = after.get('result', {}).get('value', [])
-		# Chromium may encode typed spaces as nonbreaking spaces in editable DOM text.
+
+		# Chromium may encode typed spaces as nonbreaking spaces or insert block newlines in multi-paragraph editors.
+		def _norm_ws(value: str) -> str:
+			return ' '.join(re.sub(r'[\u200b-\u200d\ufeff]', '', value.replace('\xa0', ' ')).split())
+
 		expected = text.replace('\r\n', '\n').replace('\xa0', ' ')
-		if not any(isinstance(value, str) and value.replace('\xa0', ' ') == expected for value in values):
+		expected_norm = _norm_ws(expected)
+		if not any(
+			isinstance(value, str) and (value.replace('\xa0', ' ') == expected or _norm_ws(value) == expected_norm)
+			for value in values
+		):
 			raise BrowserError('The editable target did not keep the complete replacement text.')
 		return selection_length
 
@@ -2353,10 +2398,43 @@ class DefaultActionWatchdog(BaseWatchdog):
 			if not object_id:
 				raise ValueError('Could not get object_id for element')
 
-			# Step 1: Focus the element using simple strategy
-			focused_successfully = await self._focus_element_simple(
-				backend_node_id=backend_node_id, object_id=object_id, cdp_session=cdp_session, input_coordinates=input_coordinates
-			)
+			# Step 1: Focus the element using simple strategy.
+			# When appending into an already-focused contenteditable whose collapsed caret is already
+			# at the end, skip DOM.focus() + selection.collapse() so pending editor marks
+			# (Blink EditingStyle, ProseMirror storedMarks, Slate editor.marks, Quill ql-cursor) survive.
+			preserve_rich_caret = False
+			if not clear and element_node.tag_name not in ('input', 'textarea'):
+				try:
+					caret_check = await cdp_session.cdp_client.send.Runtime.callFunctionOn(
+						params={
+							'objectId': object_id,
+							'functionDeclaration': """function() {
+								if (!this.isConnected || !this.isContentEditable) return false;
+								const doc = this.ownerDocument;
+								if (!this.contains(doc.activeElement)) return false;
+								const sel = doc.getSelection();
+								if (!sel || !sel.isCollapsed || sel.rangeCount === 0 || !this.contains(sel.anchorNode)) return false;
+								const tail = sel.getRangeAt(0).cloneRange();
+								tail.setEnd(this, this.childNodes.length);
+								return !tail.toString();
+							}""",
+							'returnByValue': True,
+						},
+						session_id=cdp_session.session_id,
+					)
+					preserve_rich_caret = caret_check.get('result', {}).get('value') is True
+				except Exception:
+					preserve_rich_caret = False
+
+			if preserve_rich_caret:
+				focused_successfully = True
+			else:
+				focused_successfully = await self._focus_element_simple(
+					backend_node_id=backend_node_id,
+					object_id=object_id,
+					cdp_session=cdp_session,
+					input_coordinates=input_coordinates,
+				)
 
 			# Step 2: Check if this element requires direct value assignment (date/time inputs)
 			requires_direct_assignment = self._requires_direct_value_assignment(element_node)
@@ -2410,7 +2488,7 @@ class DefaultActionWatchdog(BaseWatchdog):
 						raise BrowserError('Could not clear the editable target.')
 					self.logger.warning('⚠️ Text field clearing failed, typing may append to existing text')
 
-			elif not await self._move_caret_to_end(object_id, cdp_session) and not is_rich_editable:
+			elif not preserve_rich_caret and not await self._move_caret_to_end(object_id, cdp_session) and not is_rich_editable:
 				raise RuntimeError('Could not place the caret at the end of the editable field')
 
 			if is_rich_editable and await self._insert_rich_text(object_id, cdp_session, text):
@@ -2818,17 +2896,72 @@ class DefaultActionWatchdog(BaseWatchdog):
 				params={
 					'expression': f"""(() => {{
 						const root = document.scrollingElement || document.documentElement;
-							const hit = document.elementFromPoint({x}, {y});
-							const frame = hit instanceof HTMLIFrameElement;
-							const frameRoot = frame ? hit.contentDocument?.scrollingElement : null;
-							let inner = hit;
+						const hit = document.elementFromPoint({x}, {y});
+						const embeddedTargets = [];
+						let embeddedOpaque = false;
+						let cur = hit, curX = {x}, curY = {y};
+						for (let depth = 0; cur && depth < 16; depth++) {{
+							if (cur.shadowRoot) {{
+								const next = cur.shadowRoot.elementFromPoint(curX, curY);
+								const sWin = cur.ownerDocument?.defaultView || window;
+								let sEl = next;
+								while (sEl && sEl !== cur) {{
+									if (sEl.scrollHeight > sEl.clientHeight + 2) {{
+										const sStyle = sWin.getComputedStyle(sEl);
+										if (/^(auto|scroll|overlay)$/.test(sStyle.overflowY)) {{
+											embeddedTargets.push({{el: sEl, startY: sEl.scrollTop, overscroll: sStyle.overscrollBehaviorY}});
+										}}
+									}}
+									sEl = sEl.parentElement;
+								}}
+								if (!next || next === cur) break;
+								cur = next;
+								continue;
+							}}
+							if (!cur.matches?.('iframe,frame')) break;
+							let fDoc = null;
+							try {{ fDoc = cur.contentDocument; }} catch {{ fDoc = null; }}
+							if (!fDoc?.defaultView) {{
+								embeddedOpaque = true;
+								break;
+							}}
+							const fRect = cur.getBoundingClientRect();
+							if (cur.offsetWidth > 0 && Math.abs(fRect.width - cur.offsetWidth) > 2) {{
+								embeddedOpaque = true;
+								break;
+							}}
+							const fWin = fDoc.defaultView;
+							const fHtml = fDoc.documentElement;
+							const fRoot = fDoc.scrollingElement || fHtml;
+							if (fRoot && (cur.getAttribute('scrolling') || '').toLowerCase() !== 'no') {{
+								const fHtmlStyle = fHtml ? fWin.getComputedStyle(fHtml) : null;
+								const fFromBody = fDoc.body && fHtmlStyle && fHtmlStyle.overflowX === 'visible' && fHtmlStyle.overflowY === 'visible';
+								const fStyle = fFromBody ? fWin.getComputedStyle(fDoc.body) : fHtmlStyle;
+								if (fRoot.scrollHeight > fRoot.clientHeight + 2 && !/^(hidden|clip)$/.test(fStyle?.overflowY || '')) {{
+									embeddedTargets.push({{el: fRoot, startY: fRoot.scrollTop, overscroll: fStyle?.overscrollBehaviorY || ''}});
+								}}
+							}}
+							curX -= fRect.left + cur.clientLeft;
+							curY -= fRect.top + cur.clientTop;
+							const next = fDoc.elementFromPoint(curX, curY);
+							for (let fHit = next; fHit && fHit !== fRoot; fHit = fHit.parentElement) {{
+								if (fHit.scrollHeight > fHit.clientHeight + 2) {{
+									const fHitStyle = fWin.getComputedStyle(fHit);
+									if (/^(auto|scroll|overlay)$/.test(fHitStyle.overflowY)) {{
+										embeddedTargets.push({{el: fHit, startY: fHit.scrollTop, overscroll: fHitStyle.overscrollBehaviorY}});
+									}}
+								}}
+							}}
+							cur = next;
+						}}
+						let inner = hit;
 						while (inner && inner !== root && !(
 							inner.scrollHeight > inner.clientHeight + 2 &&
 							/^(auto|scroll|overlay)$/.test(getComputedStyle(inner).overflowY)
 						)) inner = inner.parentElement || inner.getRootNode().host;
 						if (inner === root) inner = null;
-							return {{root, inner, frame, frameRoot, rootY: root.scrollTop,
-								innerY: inner?.scrollTop ?? 0, frameY: frameRoot?.scrollTop ?? 0}};
+						return {{root, inner, embeddedOpaque, embeddedTargets, rootY: root.scrollTop,
+							innerY: inner?.scrollTop ?? 0}};
 					}})()"""
 				},
 				session_id=session_id,
@@ -2855,8 +2988,16 @@ class DefaultActionWatchdog(BaseWatchdog):
 						'functionDeclaration': """function(dy, acknowledged) {
 							const moved = (el, initial) => el?.isConnected && Math.abs(el.scrollTop - initial) >= 5;
 							if (moved(this.root, this.rootY) || moved(this.inner, this.innerY)) return true;
-							// A center hit inside a frame may scroll its own document. Never replay it on the outer page.
-							if (this.frame) return moved(this.frameRoot, this.frameY) || acknowledged;
+							if (this.embeddedTargets?.some(t => moved(t.el, t.startY))) return true;
+							// A center hit inside an opaque, scrolling-capable, or chaining-blocked embedded target
+							// must not be replayed onto an outer container.
+							const canScrollInDir = t => t.el?.isConnected && (dy > 0
+								? t.el.scrollTop + t.el.clientHeight < t.el.scrollHeight - 2
+								: t.el.scrollTop > 2);
+							const blocksChaining = t => t.el?.isConnected && /^(contain|none)$/.test(t.overscroll || '');
+							if (this.embeddedOpaque || this.embeddedTargets?.some(t => canScrollInDir(t) || blocksChaining(t))) {
+								return acknowledged;
+							}
 							if (!this.root.isConnected || (this.inner && !this.inner.isConnected)) return false;
 							if (this.inner) {
 								this.inner.scrollBy({top: dy, behavior: 'instant'});

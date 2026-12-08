@@ -264,3 +264,18 @@ async def test_failed_capture_check_and_handback_have_the_same_two_attempts(tmp_
 	finally:
 		await agent.eventbus.stop(clear=True, timeout=3)
 		await e.aclose()
+
+
+@pytest.mark.parametrize('deferred', [False, True])
+async def test_screenshot_internal_type_error_is_propagated_once(monkeypatch, deferred):
+	monkeypatch.setattr(state, 'read_visible_text', AsyncMock(return_value=viewport()))
+	capture = AsyncMock(side_effect=TypeError('internal screenshot error'))
+	browser = Mock(agent_focus_target_id='tab', take_screenshot=capture, get_browser_state_summary=capture)
+	with pytest.raises(TypeError, match='internal screenshot error'):
+		if deferred:
+			summary = native_summary()
+			summary.jev_viewport = viewport()
+			await state.capture_deferred_screenshot(browser, summary, include_regions=True, screenshot_format='jpeg')
+		else:
+			await state.capture_aligned_state(browser, include_recent_events=False, screenshot_format='jpeg')
+	capture.assert_awaited_once()

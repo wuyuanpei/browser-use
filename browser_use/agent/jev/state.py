@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import colorsys
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -42,6 +43,18 @@ from browser_use.dom.views import EnhancedDOMTreeNode, NodeType, SerializedDOMSt
 
 logger = logging.getLogger(__name__)
 _MIN_CENTER_SCROLL_PX = 2
+
+
+def _supported_kwargs(method: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+	"""Keep optional browser arguments compatible with older method overrides."""
+	try:
+		parameters = inspect.signature(method).parameters
+	except (TypeError, ValueError):
+		return kwargs
+	if any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+		return kwargs
+	return {name: value for name, value in kwargs.items() if name in parameters}
+
 
 _VIEWPORT_TEXT_BODY = r"""((clip, limit = 50000, includeFrames = true) => {
 	const LIMIT = limit;
@@ -478,12 +491,7 @@ async def capture_aligned_state(
 			summary_kwargs['screenshot_format'] = screenshot_format
 			if screenshot_quality is not None:
 				summary_kwargs['screenshot_quality'] = screenshot_quality
-		try:
-			summary = await browser.get_browser_state_summary(**summary_kwargs)
-		except TypeError:
-			summary = await browser.get_browser_state_summary(
-				include_screenshot=include_screenshot, include_recent_events=include_recent_events
-			)
+		summary = await browser.get_browser_state_summary(**_supported_kwargs(browser.get_browser_state_summary, summary_kwargs))
 		after = await read(browser)
 		matches_url = not summary.url or summary.url == after['url']
 		summary.jev_alignment_drift = None
@@ -555,13 +563,8 @@ async def capture_deferred_screenshot(
 	before = await read_visible_text(browser, include_regions=include_regions)
 	if not _deferred_screenshot_aligned(viewport, before):
 		return None
-	if screenshot_format != 'png':
-		try:
-			image = await browser.take_screenshot(format=screenshot_format, quality=screenshot_quality)
-		except TypeError:
-			image = await browser.take_screenshot()
-	else:
-		image = await browser.take_screenshot()
+	screenshot_kwargs = {'format': screenshot_format, 'quality': screenshot_quality} if screenshot_format != 'png' else {}
+	image = await browser.take_screenshot(**_supported_kwargs(browser.take_screenshot, screenshot_kwargs))
 	after = await read_visible_text(browser, include_regions=include_regions)
 	if not _deferred_screenshot_aligned(viewport, after):
 		return None

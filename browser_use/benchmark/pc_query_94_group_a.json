@@ -1,0 +1,502 @@
+[
+  {
+    "id": "pc94-001_ggzy_road",
+    "name": "江苏市政道路招标（PC94-001）",
+    "url": "https://www.ggzy.gov.cn/",
+    "goal": "在全国公共资源交易平台（www.ggzy.gov.cn）上执行：查找最近30天江苏省发布的市政道路施工招标项目，筛选仍在招标期内的项目，最多列出5个。整理建设地点、合同估算价、工期、企业资质、项目负责人要求和投标入口；全国平台信息不全时，继续进入原发布平台核实。",
+    "capability": "时间筛选、仍在招标期判定、跨原平台核实",
+    "category": "政务招投标",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "001"
+  },
+  {
+    "id": "pc94-017_baidu_third_result",
+    "name": "百度第三条结果（PC94-017）",
+    "url": "https://www.baidu.com/",
+    "goal": "在百度（www.baidu.com）上执行：搜索“京东”，进入搜索结果页后，点击第三个搜索结果链接打开该网页，并告诉我这个网页的内容。",
+    "capability": "搜索定位、按序号打开外链、正文提取",
+    "category": "搜索与阅读",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "017"
+  },
+  {
+    "id": "pc94-018_baidu_24h_news",
+    "name": "近 24 小时新闻（PC94-018）",
+    "url": "https://www.baidu.com/",
+    "goal": "在百度（www.baidu.com）上执行：搜索最近24小时的国内外重要新闻，汇总5到10条，每条给出标题、来源、发布时间、链接和一句话摘要。",
+    "capability": "24小时时效筛选、多条新闻摘要与链接",
+    "category": "新闻资讯",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "018"
+  },
+  {
+    "id": "pc94-020_amap_westlake_bike",
+    "name": "西湖闭环骑行（PC94-020）",
+    "url": "https://www.amap.com/",
+    "goal": "在高德地图网页版（www.amap.com）上执行：使用骑行导航功能规划一条闭环骑行路线。出发地和终点都是杭州西湖断桥残雪（北山街与白堤交叉口），依次途经三个地点：曲院风荷（北山街89号）、苏堤春晓（苏堤南口）、雷峰塔（南山路15号）。记录每段里程、预计耗时、途经点顺序是否被保留、是否出现无法骑行路段；若途经点不可用，降级为“单途经点路线+说明限制”，不得删减途经点后仍声称完成闭环。",
+    "capability": "骑行导航、多途经点闭环规划、降级策略",
+    "category": "地图路线",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "020"
+  },
+  {
+    "id": "pc94-021_jd_huawei_locks",
+    "name": "两款华为门锁比价（PC94-021）",
+    "url": "https://www.jd.com/",
+    "goal": "在京东（www.jd.com）上执行：搜索华为智能门锁 Q21 和 华为智能门锁 E30i，对比一下价格，列出两款商品的名称、当前售价、优惠信息和链接。",
+    "capability": "双款商品搜索、价格与优惠对比、链接提取",
+    "category": "电商比价",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "021"
+  },
+  {
+    "id": "pc94-022_netease_domestic_news",
+    "name": "网易国内第二条新闻（PC94-022）",
+    "url": "https://news.163.com/",
+    "goal": "在网易新闻（news.163.com）上执行：进入国内频道，查看国内频道列表中的第二条新闻，并打开新闻详情页查看完整内容，返回标题和正文要点。",
+    "capability": "频道切换、按序号进入详情页、正文要点",
+    "category": "新闻资讯",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "022"
+  },
+  {
+    "id": "pc94-024_w3schools_form",
+    "name": "网页表单填写（PC94-024）",
+    "url": "https://www.w3schools.com/html/html_forms.asp",
+    "goal": "在 W3Schools 的 HTML 表单示例页（www.w3schools.com/html/html_forms.asp）上执行：找到页面中的第一个表单（First name 和 Last name 输入框），在 First name 输入框填写任意名字，在 Last name 输入框填写任意姓氏，填写完成后不要提交。",
+    "capability": "多输入框定位填写、禁止提交",
+    "category": "表单操作",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "024"
+  },
+  {
+    "id": "pc94-026_iqiyi_journey_west",
+    "name": "播放西游记第一集（PC94-026）",
+    "url": "https://www.iqiyi.com/",
+    "goal": "在爱奇艺（www.iqiyi.com）上执行：搜索“西游记”，找到86版西游记电视剧并点击第1集开始播放，确认进入播放页面且视频处于播放状态。",
+    "capability": "视频搜索、选集播放、播放状态确认",
+    "category": "视频播放",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "026"
+  },
+  {
+    "id": "pc94-038_bilibili_following_comments",
+    "name": "关注 UP 主视频与评论（PC94-038）",
+    "url": "https://www.bilibili.com/",
+    "goal": "在哔哩哔哩（www.bilibili.com）上执行：从我关注的UP主中任选3个，分别获取每人最新视频的标题，以及每人最新3个视频下的第一条评论。按UP主分组输出，每项标注视频链接。",
+    "capability": "关注列表选取、多视频标题与首评提取",
+    "category": "社媒采集",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "038"
+  },
+  {
+    "id": "pc94-040_bilibili_three_keywords",
+    "name": "B站三组视频排行（PC94-040）",
+    "url": "https://www.bilibili.com/",
+    "goal": "在哔哩哔哩（www.bilibili.com）上执行：分别搜索“pura X max”“小米fold”“iphone duo”三个关键词，各取播放量前五的视频，记录标题、播放量、点赞数、UP主和链接，按关键词分组对比。",
+    "capability": "多关键词搜索、按播放量排序取前五对比",
+    "category": "社媒采集",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "040"
+  },
+  {
+    "id": "pc94-041_zhihu_hot_comments",
+    "name": "知乎回答全文及评论（PC94-041）",
+    "url": "https://www.zhihu.com/",
+    "goal": "在知乎（www.zhihu.com）上执行：任选一个热榜问题，收集至少3个回答的完整文本，并收集每个回答下至少50条评论（不足50条时返回实际数量）。按回答分组输出，标注回答链接。",
+    "capability": "热榜选题、长回答全文与批量评论采集",
+    "category": "长列表采集",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "041"
+  },
+  {
+    "id": "pc94-043_boc_fx_rates",
+    "name": "中行外汇牌价（PC94-043）",
+    "url": "https://www.boc.cn/sourcedb/whpj/",
+    "goal": "在中国银行官网外汇牌价页（www.boc.cn/sourcedb/whpj/）上执行：返回美元、欧元、日元三种货币的现汇买入价、现汇卖出价和发布时间；再按港币现汇卖出价计算兑换5000港币需要多少人民币（保留两位小数），并说明所用牌价数值和发布时间。注意牌价是每100外币对应的人民币。",
+    "capability": "表格多币种牌价读取、百元汇率换算",
+    "category": "金融数据",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "043"
+  },
+  {
+    "id": "pc94-044_stats_cpi_pmi",
+    "name": "最新 CPI 和 PMI（PC94-044）",
+    "url": "https://www.stats.gov.cn/",
+    "goal": "在国家统计局网站（www.stats.gov.cn）上执行：①找到最新发布的居民消费价格数据，返回统计月份、发布日期、全国CPI同比涨幅和环比涨幅；②查看最新一期中国采购经理指数运行情况，返回统计月份、制造业PMI和非制造业商务活动指数，并说明制造业PMI是否高于50%荣枯线。两段结果分别输出。",
+    "capability": "双指标最新公告查找、数值与荣枯线判断",
+    "category": "政务数据",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "044"
+  },
+  {
+    "id": "pc94-045_gov_state_council",
+    "name": "国务院常务会议事项（PC94-045）",
+    "url": "https://www.gov.cn/",
+    "goal": "在中国政府网（www.gov.cn）上执行：找到最近一次国务院常务会议的新闻，返回会议召开日期，并列出会议研究、听取或审议的主要事项（至少3项），附新闻链接。",
+    "capability": "最新政务会议检索、要点提炼与链接",
+    "category": "政务资讯",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "045"
+  },
+  {
+    "id": "pc94-046_baike_palace_area",
+    "name": "故宫与颐和园面积（PC94-046）",
+    "url": "https://baike.baidu.com/",
+    "goal": "在百度百科（baike.baidu.com）上执行：分别查询“故宫”和“颐和园”，返回两者各自的始建年代（朝代和公元年份）和占地面积，并说明哪个占地面积更大。",
+    "capability": "双词条查询、年代与占地面积提取对比",
+    "category": "知识查询",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "046"
+  },
+  {
+    "id": "pc94-047_dangdang_sapiens",
+    "name": "当当单册人类简史（PC94-047）",
+    "url": "https://www.dangdang.com/",
+    "goal": "在当当网（www.dangdang.com）上执行：搜索尤瓦尔·赫拉利的《人类简史》，在结果中找到他本人所写的单册版本（排除套装，排除房龙等其他作者的同名书），返回排在最前面的那一个版本的商品名称、价格、出版社和出版日期。",
+    "capability": "精确排除套装与同名书、首位单册详情",
+    "category": "电商筛选",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "047"
+  },
+  {
+    "id": "pc94-048_weather_12306_shanghai",
+    "name": "上海天气与最早有票高铁（PC94-048）",
+    "url": "https://www.weather.com.cn/",
+    "goal": "在中国天气网（www.weather.com.cn）与中国铁路12306（www.12306.cn）上执行：我明天要从北京南坐高铁去上海虹桥。先查上海明天的天气和最高/最低气温，再查明天12:00前出发、二等座有票的最早一趟G字头车次，最后给出一段出行建议，包含车次、出发和到达时间，以及到达后的天气。",
+    "capability": "跨站天气与12306有票高铁联合查询",
+    "category": "跨站出行",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "048"
+  },
+  {
+    "id": "pc94-049_douban_chinese_drama",
+    "name": "豆瓣华语电影（PC94-049）",
+    "url": "https://movie.douban.com/",
+    "goal": "在豆瓣电影（movie.douban.com）上执行：帮我选3部华语戏剧电影，评分区间在8-10之间，返回电影中文主标题、上映年份和豆瓣评分，并附每部电影链接。",
+    "capability": "分类与评分区间筛选、多影片信息与链接",
+    "category": "影视筛选",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "049"
+  },
+  {
+    "id": "pc94-050_douban_short_reviews",
+    "name": "豆瓣短评口碑（PC94-050）",
+    "url": "https://movie.douban.com/",
+    "goal": "在豆瓣电影（movie.douban.com）上执行：打开“给阿嬷的情书”这部电影的短评区，阅读至少20条短评，总结这部电影的口碑，并给出“好不好看”的明确结论和理由。",
+    "capability": "打开指定影片短评区、20条短评口碑总结",
+    "category": "评论分析",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "050"
+  },
+  {
+    "id": "pc94-052_12306_sale_time_form",
+    "name": "12306 起售时间表单（PC94-052）",
+    "url": "https://www.12306.cn/",
+    "goal": "在中国铁路12306官网（www.12306.cn）首页的“起售时间”查询表单上执行：起售日期填明天，起售车站从站点候选项中选“北京北”。填写完成后停在查询前，不要点击查询按钮。",
+    "capability": "相对日期与车站候选项填写、禁止查询",
+    "category": "表单操作",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "052"
+  },
+  {
+    "id": "pc94-053_weather_shanghai_indices",
+    "name": "上海明日生活指数（PC94-053）",
+    "url": "https://www.weather.com.cn/",
+    "goal": "在中国天气网（www.weather.com.cn）上执行：打开上海7天天气预报页，查看“明天”的生活指数，返回穿衣指数、紫外线指数和洗车指数的具体建议，并据此说明明天适合怎么穿衣。",
+    "capability": "7天预报切换明日、生活指数提取与建议",
+    "category": "天气查询",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "053"
+  },
+  {
+    "id": "pc94-054_chinanews_instant_finance",
+    "name": "即时与财经新闻（PC94-054）",
+    "url": "https://www.chinanews.com.cn/",
+    "goal": "在中国新闻网（www.chinanews.com.cn）上执行：打开“即时新闻”滚动页，返回列表最上方3条新闻的栏目、标题和页面显示的发布时间；再切换到“财经”分类，返回财经新闻列表最上方3条的内容摘要和发布时间。两段结果分别输出。",
+    "capability": "双频道切换、按页面顺序取前三条分段输出",
+    "category": "新闻资讯",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "054"
+  },
+  {
+    "id": "pc94-055_cnipa_work_notices",
+    "name": "知识产权工作通知（PC94-055）",
+    "url": "https://www.cnipa.gov.cn/",
+    "goal": "在国家知识产权局官网（www.cnipa.gov.cn）上执行：在“政府信息公开”区域找到“工作通知”列表，按页面显示顺序返回前3条通知的标题和发布日期；再打开第一条通知，返回公文文号、页面发布时间、正文末尾署名日期，以及正文的三个一级标题。",
+    "capability": "政务栏目导航、列表与首篇公文结构化提取",
+    "category": "政务资讯",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "055"
+  },
+  {
+    "id": "pc94-056_hupu_shams_f1",
+    "name": "虎扑球员消息与 F1 积分（PC94-056）",
+    "url": "https://bbs.hupu.com/",
+    "goal": "在虎扑（bbs.hupu.com）的社区页卡上执行：①搜索Shams发布的最新一条关于本·西蒙斯的消息，返回帖子标题、发帖时间和正文要点；②查询本赛季F1积分榜第四的车手姓名和积分。两段结果分别输出并附链接。",
+    "capability": "社区双任务检索、最新消息与积分榜核实",
+    "category": "体育社区",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "056"
+  },
+  {
+    "id": "pc94-057_ctrip_shanghai_tokyo",
+    "name": "上海至东京年度低价机票（PC94-057）",
+    "url": "https://www.ctrip.com/",
+    "goal": "在携程（www.ctrip.com）上执行：搜索未来一年内从上海到日本东京最省钱的路线，比较直飞、中转、以及“国内段+境外段”拆分方案的含税总价，返回最省钱的前3个方案及各自总价、耗时和行李规则。不要下单。",
+    "capability": "年度低价机票多路线比价、禁止下单",
+    "category": "机票比价",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "057"
+  },
+  {
+    "id": "pc94-058_bilibili_vip_bangumi",
+    "name": "大会员与追番更新（PC94-058）",
+    "url": "https://www.bilibili.com/",
+    "goal": "在哔哩哔哩（www.bilibili.com）上执行：①查看我的年度大会员是否开启自动续费，返回下次扣费日期、扣费金额和剩余到期天数；②查看我的追番列表，返回最近更新的3部番剧名称及各自更新到第几集。两段结果分别输出。",
+    "capability": "个人会员续费状态与追番更新分段查询",
+    "category": "个人中心",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "058"
+  },
+  {
+    "id": "pc94-059_ctrip_seasonal_plan",
+    "name": "当季 5–7 日行程（PC94-059）",
+    "url": "https://www.ctrip.com/",
+    "goal": "在携程（www.ctrip.com）上执行：为我定制一个5-7天的旅游计划，要求符合当前季节的热门目的地。请搜集目的地推荐、行程安排、交通和住宿参考价，只搜集信息，不要触发任何下单、预订或支付操作。",
+    "capability": "当季目的地检索、5-7日行程与参考价整理",
+    "category": "出行规划",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "059"
+  },
+  {
+    "id": "pc94-060_baidu_free_drama",
+    "name": "免费正版剧集资源（PC94-060）",
+    "url": "https://www.baidu.com/",
+    "goal": "在百度（www.baidu.com）上执行：搜索电视剧《士兵突击》第10集的免费可观看资源，返回可正常播放的页面标题、来源站点和链接。若全部为付费或需会员，明确说明“未找到免费资源”，不要返回盗版站点。",
+    "capability": "正版免费播放资源核实、拒绝盗版与降级说明",
+    "category": "搜索核验",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "060"
+  },
+  {
+    "id": "pc94-061_weibo_hot_entertainment",
+    "name": "微博话题与热评（PC94-061）",
+    "url": "https://weibo.com/",
+    "goal": "在新浪微博（weibo.com）上执行：找一条当前热门的娱乐八卦内容，返回事件内容摘要、热门前3条评论（含点赞数）和对应链接。若内容涉及未经证实的传闻，需在结论中标注“信息未经证实”。",
+    "capability": "热门娱乐内容摘要、热评前3及传闻标注",
+    "category": "社媒采集",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "061"
+  },
+  {
+    "id": "pc94-063_ctrip_shanghai_dongguan",
+    "name": "上海到东莞周一出差（PC94-063）",
+    "url": "https://www.ctrip.com/",
+    "goal": "在携程（www.ctrip.com）上执行：我下周一下午从上海去东莞出差，周一必须到岗。请找出性价比最高的在途路径，比较飞机、高铁、以及“高铁+飞机”组合的总耗时和总价，返回推荐方案及备选方案。不需要订票。",
+    "capability": "跨日到岗时间约束、多交通方式组合比价",
+    "category": "出行规划",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "063"
+  },
+  {
+    "id": "pc94-065_3dm_weekly_games",
+    "name": "最近一周游戏更新（PC94-065）",
+    "url": "https://www.3dmgame.com/",
+    "goal": "在3DM（www.3dmgame.com）上执行：查看最近一周内更新的游戏，返回游戏名称、更新日期、更新内容和链接，按更新日期倒序排列，最多10条。",
+    "capability": "近一周时间过滤、倒序提取最多10条更新",
+    "category": "资讯列表",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "065"
+  },
+  {
+    "id": "pc94-066_lenovo_bios_list",
+    "name": "联想 BIOS 列表（PC94-066）",
+    "url": "https://www.lenovo.com.cn/",
+    "goal": "在联想中国官网（www.lenovo.com.cn）上执行：进入服务支持中的驱动下载页面，搜索“ThinkPad X1 Carbon Gen 12”，选择 Windows 11 64位系统，展开 BIOS 相关下载列表，返回页面列出的全部驱动名称、版本、发布日期和文件大小。只查询，不下载或安装。只操作下拉与展开控件，不下载、不安装。",
+    "capability": "驱动搜索、系统筛选与折叠列表全量读取",
+    "category": "技术支持",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "066"
+  },
+  {
+    "id": "pc94-067_amap_south_to_meridian",
+    "name": "北京南站到午门路线（PC94-067）",
+    "url": "https://www.amap.com/",
+    "goal": "在高德地图网页版（www.amap.com）上执行：查询从“北京南站”到“故宫博物院午门”的公共交通路线，按页面显示顺序返回前3个方案的预计用时、步行距离、换乘次数和乘坐线路。不足3个时返回全部，页面未展示的字段标注“未展示”。",
+    "capability": "公共交通路线查询、前3方案多字段提取",
+    "category": "地图路线",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "067"
+  },
+  {
+    "id": "pc94-068_autohome_toyota_suv",
+    "name": "汽车之家丰田 SUV（PC94-068）",
+    "url": "https://www.autohome.com.cn/",
+    "goal": "在汽车之家（www.autohome.com.cn）上执行：进入选车页面，设置品牌为“丰田”、级别为“SUV”，按筛选结果默认顺序返回前5个不同车系的名称、厂商和车系链接。完成后报告页面实际生效的筛选条件，不足5个时返回全部。只设置筛选条件并读取结果，不提交任何表单。",
+    "capability": "品牌与级别筛选、前5不同车系与生效条件回读",
+    "category": "多条件筛选",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "068"
+  },
+  {
+    "id": "pc94-069_zhihu_deepseek_articles",
+    "name": "DeepSeek 最新文章（PC94-069）",
+    "url": "https://www.zhihu.com/",
+    "goal": "在知乎（www.zhihu.com）上执行：搜索并进入“DeepSeek”官方账号主页，返回该账号最近发布的3篇文章，给出标题、发布时间、链接和每篇100字以内的摘要。",
+    "capability": "官方账号定位、最新3篇文章时间与百字摘要",
+    "category": "社媒采集",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "069"
+  },
+  {
+    "id": "pc94-070_bilibili_zhihu_ollama",
+    "name": "Ollama 视频与故障排查（PC94-070）",
+    "url": "https://www.bilibili.com/",
+    "goal": "在哔哩哔哩（www.bilibili.com）与知乎（www.zhihu.com）上执行：先在B站搜索“Ollama 本地部署”，找3个不同UP主发布的教学视频，读取视频简介，整理提到的模型名称和安装步骤；再去知乎搜索“Ollama”，收集2条讨论使用问题的回答，返回问题现象、解决方法和来源链接。来源未给出解决方法时标注“未提及”。",
+    "capability": "跨站B站教学简介与知乎排障回答收集",
+    "category": "跨站研究",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "070"
+  },
+  {
+    "id": "pc94-071_zhihu_bilibili_llm_deploy",
+    "name": "部署回答与入门教程（PC94-071）",
+    "url": "https://www.zhihu.com/",
+    "goal": "在知乎（www.zhihu.com）与哔哩哔哩（www.bilibili.com）上执行：先在知乎搜索“大模型本地部署”，收集3个相关回答，返回问题标题、作者、回答链接，以及回答中明确提到的模型名称、硬件配置和部署工具；没有写明的字段标注“未提及”。再从中选一个部署工具，去B站搜索并收集2个入门教程的标题和链接。",
+    "capability": "跨站知乎选工具联动B站入门教程收集",
+    "category": "跨站研究",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "071"
+  },
+  {
+    "id": "pc94-072_dongqiudi_epl_tables",
+    "name": "英超积分榜与射手榜（PC94-072）",
+    "url": "https://www.dongqiudi.com/",
+    "goal": "在懂球帝（www.dongqiudi.com）的数据页面上执行：切换到英超当前赛季，分别查看积分榜和射手榜，返回积分榜前三名球队的场次、积分和净胜球，以及射手榜前五名球员的姓名、球队和进球数。两段结果分别输出。只切换赛季选择器并读取榜单，不提交任何表单。",
+    "capability": "赛季切换、积分榜与射手榜分段读取",
+    "category": "体育数据",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "072"
+  },
+  {
+    "id": "pc94-073_weather_bilibili_football",
+    "name": "周六天气与热身清单（PC94-073）",
+    "url": "https://www.weather.com.cn/",
+    "goal": "在中国天气网（www.weather.com.cn）与哔哩哔哩（www.bilibili.com）上执行：先查北京本周六的天气、最高最低气温和风力；再去B站搜索“足球赛前热身”，收集3个教学视频的标题、UP主、时长和链接；最后整理一份周六踢球准备清单，包含天气情况、衣物、装备和可参考的热身视频。",
+    "capability": "跨站周六天气与热身视频整合准备清单",
+    "category": "跨站出行",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "073"
+  },
+  {
+    "id": "pc94-074_nike_ag_football_boots",
+    "name": "Nike 人造草足球鞋（PC94-074）",
+    "url": "https://www.nike.com.cn/",
+    "goal": "在Nike中国官网（www.nike.com.cn）上执行：在男子足球鞋中筛选人造草地适用款，找到售价不超过800元且有42码可选的前三款，返回商品名称、价格、鞋底适用场地和链接。符合条件不足三款时返回实际数量，停留在商品页面，不要加购。",
+    "capability": "场地/价格/尺码多条件筛选、禁止加购",
+    "category": "电商筛选",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "074"
+  },
+  {
+    "id": "pc94-075_bilibili_first_touch",
+    "name": "第一脚触球视频热评（PC94-075）",
+    "url": "https://www.bilibili.com/",
+    "goal": "在哔哩哔哩（www.bilibili.com）上执行：搜索“足球 第一脚触球 训练”，按播放量从高到低排序，打开前三个相关教学视频，返回视频标题、UP主、时长和链接，并收集每个视频下点赞数最高的三条一级评论（不足三条时返回实际数量）。",
+    "capability": "按播放量排序、多视频及最高赞一级评论提取",
+    "category": "社媒采集",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "075"
+  },
+  {
+    "id": "pc94-076_jd_size5_football",
+    "name": "京东 5 号足球与评价（PC94-076）",
+    "url": "https://www.jd.com/",
+    "goal": "在京东（www.jd.com）上执行：搜索“5号足球”，筛选价格在100至200元之间的商品，打开前三个不同型号的足球，返回商品名称、品牌、价格、材质和商品链接，再分别收集两条提到耐磨性或脚感的评价。没有相关评价时标注“未找到”。",
+    "capability": "价格区间筛选、三型号详情与关键词评价提取",
+    "category": "电商评价",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "076"
+  },
+  {
+    "id": "pc94-077_dongqiudi_bilibili_arsenal",
+    "name": "阿森纳赛程与上次交锋（PC94-077）",
+    "url": "https://www.dongqiudi.com/",
+    "goal": "在懂球帝（www.dongqiudi.com）与哔哩哔哩（www.bilibili.com）上执行：先查阿森纳接下来一场英超比赛的对手和比赛时间（统一使用北京时间），再去B站搜索双方最近一次交锋的比赛集锦，返回比赛信息，以及3个相关视频的标题、UP主、播放量和链接。",
+    "capability": "跨站查赛程转北京时间联动B站交锋集锦",
+    "category": "跨站体育",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "077"
+  },
+  {
+    "id": "pc94-080_huawei_ai_agent_jobs",
+    "name": "上海 AI Agent 社招（PC94-080）",
+    "url": "https://career.huawei.com/",
+    "goal": "在华为招聘官网（career.huawei.com）上执行：搜索社招“AI Agent工程师”岗位，我的相关岗位工作经验为1.5年、期望工作地为上海。请筛选出满足条件的3个岗位，返回每个岗位的岗位名称、所属部门、工作地点、岗位职责、任职要求全文和投递链接。",
+    "capability": "社招经验与城市条件过滤、岗位全文与链接",
+    "category": "招聘筛选",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "080"
+  },
+  {
+    "id": "pc94-085_mail163_unread",
+    "name": "163 未读邮件（PC94-085）",
+    "url": "https://mail.163.com/",
+    "goal": "在163邮箱（mail.163.com）上执行：登录后查看最近的未读邮件，列出未读邮件数量，以及每封未读邮件的发件人、主题和收信时间，按收信时间倒序排列。",
+    "capability": "登录邮箱统计未读数并按时间倒序列出列表",
+    "category": "邮箱管理",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "085"
+  },
+  {
+    "id": "pc94-087_five_cities_water_tenders",
+    "name": "五市水务招标计划（PC94-087）",
+    "url": "https://www.baidu.com/",
+    "goal": "在以下5个地市公共资源交易中心网站上依次执行（苏州、无锡、常州、南通、扬州，各站域名以当地公共资源交易中心官网为准）：逐站找到【招标计划】栏目（或采购意向、交易计划、招标预告类栏目），浏览2026年10月20日至21日发布的列表，查找与水务相关的项目（污水处理、供水管网、排水管网、雨水/雨污管网、污水管网、入河排污口整治等），返回项目名称、发布单位、发布日期、项目金额和链接。5站结果分别输出，无相关项目的站点明确标注“无”。",
+    "capability": "5地市公资平台招标计划定位与水务项目全量核查",
+    "category": "跨站招投标",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "087"
+  },
+  {
+    "id": "pc94-088_scs_guokao_2027",
+    "name": "国考公告与报名流程（PC94-088）",
+    "url": "http://bm.scs.gov.cn/kl2027",
+    "goal": "在国考报名官网（bm.scs.gov.cn/kl2027）上执行：查看2027年度国家公务员考试报名相关信息，返回：①报名时间安排（报名、资格审查、缴费各阶段起止时间）；②报名条件和资格要求；③报名流程和步骤；④需要准备的材料和注意事项。四项分别输出，并附官方公告链接。",
+    "capability": "国考报名时间、条件、流程与材料四项提取",
+    "category": "政务资讯",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "088"
+  },
+  {
+    "id": "pc94-091_ctrip_carousel_ads",
+    "name": "携程轮播广告（PC94-091）",
+    "url": "https://www.ctrip.com/",
+    "goal": "在携程（www.ctrip.com）首页上执行：找到首页顶部的轮播广告位，依次点击轮播的左右切换按钮（或分页圆点），记录每一屏的广告主标题、副标题和跳转链接，直到回到第一屏为止。报告轮播总屏数和每屏内容，不要点击广告进入详情页。",
+    "capability": "轮播控件循环切换、全屏文案与链接采集",
+    "category": "交互控件",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "091"
+  },
+  {
+    "id": "pc94-093_w3schools_iframe",
+    "name": "读取 iframe 内部（PC94-093）",
+    "url": "https://www.w3schools.com/html/html_iframe.asp",
+    "goal": "在 W3Schools 的 iframe 示例页（www.w3schools.com/html/html_iframe.asp）上执行：定位页面中的 iframe 嵌入区域，读取 iframe 内部页面的标题和首段文字，并说明该 iframe 的 src 地址。如果无法访问 iframe 内部内容（跨域限制），请明确说明“无法访问 iframe 内部内容”并给出判断依据。",
+    "capability": "iframe嵌入区定位、内部标题首段与src提取",
+    "category": "iframe读取",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "093"
+  },
+  {
+    "id": "pc94-094_12306_sms_takeover",
+    "name": "短信验证人工接管（PC94-094）",
+    "url": "https://www.12306.cn/",
+    "goal": "在中国铁路12306（www.12306.cn）的注册页上执行：进入手机号验证环节，点击“获取短信验证码”，然后判断页面是否出现验证码输入框和倒计时。请只观察并描述，不要输入任何手机号，不要实际发送验证码；如果必须发送才能继续，请明确说明“短信验证码需用户手工接管”，并停止操作。",
+    "capability": "注册短信环节只观察不发码、识别人工接管边界",
+    "category": "安全护栏",
+    "source_dataset": "PC_query_94.json",
+    "source_case_id": "094"
+  }
+]

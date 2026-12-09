@@ -135,3 +135,22 @@ def test_derive_hints_counts_twenty_question_groups_in_sample_order(option_names
 	assert ordinals['q-0'] == 1
 	assert ordinals['q-16'] == 17
 	assert ordinals['q-19'] == 20
+
+
+def test_reevaluate_load_context_preserves_events_with_unicode_line_separators(tmp_path):
+	from browser_use.benchmark.reevaluate import load_context
+
+	folder = tmp_path / 'batch' / '60_xiaoyi_7' / 'attempt-01'
+	folder.mkdir(parents=True)
+	(folder / 'trace.json').write_text(json.dumps({'goal': '测试微博正文', 'history': []}, ensure_ascii=False), encoding='utf-8')
+	(folder / 'evaluation.json').write_text(json.dumps({'observations': []}, ensure_ascii=False), encoding='utf-8')
+	event = {
+		'event': 'action_result',
+		'action': {'operation': 'input', 'text': '第一行\u2028第二行\u2029第三行'},
+	}
+	(folder / 'events.jsonl').write_text(json.dumps(event, ensure_ascii=False) + '\r\n', encoding='utf-8')
+
+	frozen = load_context(folder)
+	assert frozen['reconstructed_from_legacy'] is True
+	assert len(frozen['context']['execution_events']) == 1
+	assert frozen['context']['execution_events'][0]['action']['text'] == '第一行\u2028第二行\u2029第三行'

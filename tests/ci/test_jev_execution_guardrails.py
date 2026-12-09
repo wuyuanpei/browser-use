@@ -851,16 +851,37 @@ async def test_dispatch_click_name_guards_cleared_iframe_title_svg_title_and_pla
 		httpserver,
 		[
 			{'operation': 'CLICK', 'target': '保存草稿'},
+			{'operation': 'CLICK', 'target': '保存草稿'},
 			{'operation': 'CLICK', 'target': '搜索关键词'},
 			{'operation': 'CLICK', 'target': 'Message editor (iframe body)'},
 			{'operation': 'CLICK', 'target': '保存设置'},
 		],
 	)
 	try:
-		# 1. Unchanged <svg><title> button must NOT false-discard.
+		# 1. Unchanged <svg><title> button must read the exact live name and NOT false-discard.
 		assert (await routed(agent, execute=False)).model_output is not None
+		svg_target = executor._record_target
+		routed_obs = executor._routed_observation
+		assert svg_target is not None and svg_target.index is not None and routed_obs is not None
+		svg_node = routed_obs.dom_state.selector_map[svg_target.index]
+		assert (
+			await state.live_click_name(
+				jev_browser,
+				svg_node,
+				prefer_title=(svg_target.name_source == 'title'),
+				name_source=svg_target.name_source,
+			)
+			== '保存草稿'
+		)
 		assert await executor.on_dispatch(agent) is None
 		await executor.on_executed(agent, [ActionResult()])
+
+		# 1b. Mutating <svg><title> before dispatch MUST be blocked.
+		assert (await routed(agent, execute=False)).model_output is not None
+		await browser_eval(jev_browser, "document.querySelector('#svg-btn svg title').textContent = '删除草稿'")
+		svg_blocked = await executor.on_dispatch(agent)
+		assert svg_blocked is not None and svg_blocked.error and svg_blocked.error.startswith('The click target text changed')
+		await browser_eval(jev_browser, "document.querySelector('#svg-btn svg title').textContent = '保存草稿'")
 
 		# 2. Dynamically cleared placeholder on <input> must NOT false-discard.
 		assert (await routed(agent, execute=False)).model_output is not None
@@ -879,5 +900,110 @@ async def test_dispatch_click_name_guards_cleared_iframe_title_svg_title_and_pla
 		await browser_eval(jev_browser, "document.getElementById('title-btn').removeAttribute('title')")
 		blocked2 = await executor.on_dispatch(agent)
 		assert blocked2 is not None and blocked2.error and blocked2.error.startswith('The click target text changed')
+	finally:
+		await close_driver(agent)
+
+
+async def test_dispatch_allows_custom_combobox_text_source_while_blocking_mutations(jev_browser, httpserver, tmp_path):
+	import json
+
+	img = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body=f"""
+		<style>
+			.multiselect {{ width: 192px; min-height: 34px; border: 1px solid #ccc; cursor: pointer; position: relative; }}
+			.multiselect__input {{ width: 0px; height: 20px; position: absolute; padding: 0px; border: 0; }}
+			.arrow-icon {{ display: inline-block; width: 16px; height: 16px; }}
+		</style>
+		<div id="weibo-year" tabindex="-1" class="multiselect" role="combobox" aria-expanded="false" aria-owns="listbox-null"
+			onclick="this.setAttribute('aria-expanded','true'); document.getElementById('year-list').style.display='block';">
+			<div class="multiselect__select"></div>
+			<div class="multiselect__tags">
+				<input type="text" placeholder="请选择" aria-label="-searchbox" class="multiselect__input" />
+				<span id="year-label" class="multiselect__placeholder">请选择</span>
+			</div>
+			<div id="year-list" class="multiselect__content-wrapper" style="display: none;">
+				<ul><li><span>1999</span></li></ul>
+			</div>
+		</div>
+		<div id="custom-ind" tabindex="-1" class="multiselect" role="combobox" aria-expanded="false" style="margin-top: 80px" onclick="void 0">
+			<div class="multiselect__tags">
+				<span id="ind-label">媒体/公关</span>
+				<span class="arrow-icon" aria-label="展开下拉"></span>
+				<img src="{img}" alt="行业图标" width="16" height="16" />
+				<div><span>深层忽略文本</span></div>
+			</div>
+		</div>
+		<button id="ax-btn" type="button" style="margin-top: 40px"><span>提交</span><span id="ax-badge" role="img" aria-label="草稿"></span></button>
+		""",
+	)
+	FakeJev(
+		httpserver,
+		[
+			{'operation': 'CLICK', 'target': '请选择'},
+			{'operation': 'CLICK', 'target': '媒体/公关'},
+			{'operation': 'CLICK', 'target': '请选择'},
+			{'operation': 'CLICK', 'target': '媒体/公关'},
+			{'operation': 'CLICK', 'target': '提交 草稿'},
+		],
+	)
+	try:
+		# 1. Exact Weibo vue-multiselect combobox (nested 0px <input aria-label="-searchbox">) must pass and open.
+		out1 = await routed(agent, execute=False)
+		assert out1.model_output is not None
+		t1 = executor._record_target
+		obs1 = executor._routed_observation
+		assert t1 is not None and t1.index is not None and obs1 is not None
+		assert t1.role == 'combobox' and t1.name == '请选择' and t1.name_source == 'text'
+		node1 = obs1.dom_state.selector_map[t1.index]
+		assert await state.live_click_name(jev_browser, node1) == '请选择'
+		assert await state.live_click_name(jev_browser, node1, name_source=t1.name_source) == '请选择'
+		agent.state.last_model_output = out1.model_output
+		await agent._execute_actions()
+		assert await browser_eval(jev_browser, "document.getElementById('weibo-year').getAttribute('aria-expanded')") == 'true'
+		assert await browser_eval(jev_browser, "getComputedStyle(document.getElementById('year-list')).display") == 'block'
+
+		# 2. Custom combobox with visible descendant aria-label, img alt, and depth-4 text must match describe_name().
+		assert (await routed(agent, execute=False)).model_output is not None
+		t2 = executor._record_target
+		obs2 = executor._routed_observation
+		assert t2 is not None and t2.index is not None and obs2 is not None
+		assert t2.role == 'combobox' and t2.name == '媒体/公关' and t2.name_source == 'text'
+		node2 = obs2.dom_state.selector_map[t2.index]
+		assert await state.live_click_name(jev_browser, node2, name_source=t2.name_source) == '媒体/公关'
+		assert await executor.on_dispatch(agent) is None
+		await executor.on_executed(agent, [ActionResult()])
+
+		# 3. Genuine text mutation on a text-sourced combobox MUST still be blocked and emit click_name_drift.
+		assert (await routed(agent, execute=False)).model_output is not None
+		await browser_eval(jev_browser, "document.getElementById('year-label').textContent = '删除账号'")
+		blocked_text = await executor.on_dispatch(agent)
+		assert blocked_text is not None and blocked_text.error and blocked_text.error.startswith('The click target text changed')
+		drift_events = [
+			json.loads(line)
+			for line in executor.trace.path.read_text(encoding='utf-8').splitlines()
+			if json.loads(line).get('event') == 'click_name_drift'
+		]
+		assert drift_events and drift_events[-1]['name_source'] == 'text'
+		assert drift_events[-1]['expected'] == '请选择' and drift_events[-1]['live'] == '删除账号'
+
+		# 4. Adding a direct title attribute on a previously text-sourced container MUST be caught.
+		assert (await routed(agent, execute=False)).model_output is not None
+		await browser_eval(jev_browser, "document.getElementById('custom-ind').setAttribute('title', '删除确认')")
+		blocked_title = await executor.on_dispatch(agent)
+		assert (
+			blocked_title is not None and blocked_title.error and blocked_title.error.startswith('The click target text changed')
+		)
+
+		# 5. Negative guard on ax_name button: mutating a non-input descendant aria-label MUST still be blocked.
+		assert (await routed(agent, execute=False)).model_output is not None
+		t5 = executor._record_target
+		assert t5 is not None and t5.name_source == 'ax_name'
+		await browser_eval(jev_browser, "document.getElementById('ax-badge').setAttribute('aria-label', '立即发布')")
+		blocked_ax = await executor.on_dispatch(agent)
+		assert blocked_ax is not None and blocked_ax.error and blocked_ax.error.startswith('The click target text changed')
 	finally:
 		await close_driver(agent)

@@ -898,7 +898,13 @@ def _clean_label(value: str | None, limit: int = 120) -> str:
 	return ' '.join(cleaned.split())[:limit]
 
 
-async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode, *, prefer_title: bool = False) -> str | None:
+async def live_click_name(
+	browser: BrowserSession,
+	node: EnhancedDOMTreeNode,
+	*,
+	prefer_title: bool = False,
+	name_source: str | None = None,
+) -> str | None:
 	"""Read the click target's current label without treating editable content as a label."""
 	if node.tag_name in {'html', 'body'} and (
 		_states(node).get('editable')
@@ -921,7 +927,7 @@ async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode, *,
 	raw = await _read_node_value(
 		browser,
 		node,
-		r"""function(preferTitle) {
+		r"""function(preferTitle, nameSource) {
 			if (!this.isConnected) return null;
 			const clean = v => (typeof v === 'string' ? v.replace(/\p{Co}/gu, '').replace(/\s+/g, ' ').trim() : '');
 			if (preferTitle) {
@@ -947,6 +953,26 @@ async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode, *,
 			if (isInputButton && (alt || clean(this.value))) return alt || clean(this.value);
 			if (this.tagName === 'IMG' && alt) return alt;
 
+			if (nameSource === 'text') {
+				// describe_name() only reached 'text' when own attributes were empty; surface newly added direct attrs first.
+				if (hint) return hint;
+				if (alt) return alt;
+				// Mirror EnhancedDOMTreeNode.get_all_children_text(max_depth=3) (light-DOM childNodes, node depth <= 3)
+				// so static non-AX containers (e.g. vue-multiselect div[role="combobox"] with nested <input aria-label>)
+				// match describe_name() instead of pulling descendant aria-label, img alt, or depth>=4 text.
+				const textParts = [];
+				const collectText = (n, depth) => {
+					if (depth > 3) return;
+					if (n.nodeType === 3) {
+						if (n.nodeValue) textParts.push(n.nodeValue);
+					} else if (n.nodeType === 1) {
+						for (const child of n.childNodes) collectText(child, depth + 1);
+					}
+				};
+				collectText(this, 0);
+				return clean(textParts.join(' '));
+			}
+
 			const words = [];
 			const seen = new Set();
 			const visit = (el, depth) => {
@@ -958,7 +984,7 @@ async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode, *,
 				const style = getComputedStyle(el);
 				if (style.display === 'none') return;
 				const visible = style.visibility !== 'hidden' && style.visibility !== 'collapse';
-				if (el !== this) {
+				if (el !== this && !['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
 					const ariaLabel = clean(el.getAttribute?.('aria-label'));
 					if (visible && ariaLabel) {
 						words.push(ariaLabel);
@@ -998,7 +1024,7 @@ async def live_click_name(browser: BrowserSession, node: EnhancedDOMTreeNode, *,
 			if (!this.closest('[aria-hidden="true"]')) visit(this, 0);
 			return clean(words.join(' ')) || hint || alt;
 		}""",
-		arguments=[{'value': prefer_title}],
+		arguments=[{'value': prefer_title}, {'value': name_source or ''}],
 	)
 	return _clean_label(raw, 200) if raw is not None else None
 

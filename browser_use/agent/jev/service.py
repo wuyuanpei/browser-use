@@ -2179,7 +2179,12 @@ class JevExecutor:
 				summary = self._routed_observation
 				node = summary.dom_state.selector_map.get(target.index) if summary else None
 				if node is not None:
-					live = await state.live_click_name(agent.browser_session, node, prefer_title=(target.name_source == 'title'))
+					live = await state.live_click_name(
+						agent.browser_session,
+						node,
+						prefer_title=(target.name_source == 'title'),
+						name_source=target.name_source,
+					)
 					if live is not None:
 						expected_name = target.name
 						live_name = live
@@ -2203,6 +2208,19 @@ class JevExecutor:
 							else:
 								changed = _live_name_changed(expected_name, live_name, role=target.role)
 						if changed:
+							secrets = collect_sensitive_data_values(self.agent.sensitive_data or {})
+							drift: dict[str, Any] = {
+								'run_id': record.run_id,
+								'target_key': target.key,
+								'role': target.role,
+								'name_source': target.name_source,
+								'expected_len': len(expected_name),
+								'live_len': len(live_name),
+							}
+							if not secrets:
+								drift['expected'] = expected_name[:120]
+								drift['live'] = live_name[:120]
+							self.trace.write('click_name_drift', self.step, **drift)
 							record.status = 'discarded'
 							record.error = 'The click target text changed before dispatch. Observe the page again.'
 							self._emit_result()

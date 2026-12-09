@@ -10,8 +10,9 @@ import re
 import secrets
 from contextlib import suppress
 from pathlib import Path
+from posixpath import normpath
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import websockets
 from websockets.protocol import State
@@ -56,6 +57,17 @@ def _read_loopback_endpoint(active_port: Path) -> str:
 	return f'ws://127.0.0.1:{port}{path}'
 
 
+def _is_local_benchmark_page(parsed, fixture_origin: str) -> bool:
+	if f'{parsed.scheme}://{parsed.netloc}' != fixture_origin:
+		return False
+	if parsed.path == '/fixture.html':
+		return True
+	if parsed.path.startswith('/mirrors/'):
+		decoded = unquote(parsed.path)
+		return '\\' not in decoded and '..' not in decoded.split('/') and normpath(decoded).startswith('/mirrors/')
+	return False
+
+
 def _require_web_url(url: str, fixture_origin: str) -> None:
 	if url in ('about:blank', ''):
 		return
@@ -66,7 +78,7 @@ def _require_web_url(url: str, fixture_origin: str) -> None:
 			is_private = host == 'localhost' or host.endswith('.localhost') or host.isdecimal()
 			with suppress(ValueError):
 				is_private = is_private or not ipaddress.ip_address(host).is_global
-			if not is_private or (f'{parsed.scheme}://{parsed.netloc}' == fixture_origin and parsed.path == '/fixture.html'):
+			if not is_private or _is_local_benchmark_page(parsed, fixture_origin):
 				return
 	except ValueError:
 		pass
@@ -84,6 +96,12 @@ class _OwnedClient(TimeoutWrappedCDPClient):
 		self.context_id: str | None = None
 		self._closing_case = False
 		self.fixture_upload_dir: Path | None = None
+		self.fixture_files: frozenset[Path] = frozenset()
+
+	def allows_fixture_path(self, path: Path) -> bool:
+		if self.fixture_files:
+			return path in self.fixture_files
+		return self.fixture_upload_dir is not None and path.is_relative_to(self.fixture_upload_dir)
 
 	async def start(self) -> None:
 		logger = logging.getLogger(__name__ + '.transport')
@@ -248,16 +266,20 @@ class _OwnedClient(TimeoutWrappedCDPClient):
 			raise ChromeScopeViolation('附着模式不读取浏览器凭据。')
 		if method == 'DOM.setFileInputFiles':
 			files = params.get('files')
-			if self.fixture_upload_dir is None or not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+			if (
+				(not self.fixture_files and self.fixture_upload_dir is None)
+				or not isinstance(files, list)
+				or not all(isinstance(f, str) for f in files)
+			):
 				raise ChromeScopeViolation('附着模式只允许上传已配置的测试目录内的文件。')
 			requested = [Path(file) for file in files]
-			if any(not path.is_absolute() or not path.is_relative_to(self.fixture_upload_dir) for path in requested):
+			if any(not path.is_absolute() or not self.allows_fixture_path(path) for path in requested):
 				raise ChromeScopeViolation('附着模式只允许上传已配置的测试目录内的文件。')
 			try:
 				paths = [path.resolve(strict=True) for path in requested]
 			except (OSError, ValueError, RuntimeError):
 				raise ChromeScopeViolation('无法解析测试上传文件。') from None
-			if any(not path.is_file() or not path.is_relative_to(self.fixture_upload_dir) for path in paths):
+			if any(not path.is_file() or not self.allows_fixture_path(path) for path in paths):
 				raise ChromeScopeViolation('附着模式只允许上传已配置的测试目录内的文件。')
 			params = {**params, 'files': [str(path) for path in paths]}
 		if method == 'Page.handleJavaScriptDialog':
@@ -395,10 +417,14 @@ class ChromeAttachment:
 		return [
 			name
 			for name in _EXCLUDED_TOOLS
-			if name != 'upload_file' or self._client is None or self._client.fixture_upload_dir is None
+			if name != 'upload_file'
+			or self._client is None
+			or (self._client.fixture_upload_dir is None and not self._client.fixture_files)
 		]
 
 	def upload_fixtures(self) -> list[str]:
+		if self._client and self._client.fixture_files:
+			return sorted(str(path) for path in self._client.fixture_files)
 		root = self._client.fixture_upload_dir if self._client else None
 		if root is None:
 			return []
@@ -467,13 +493,15 @@ class ChromeAttachment:
 				raise
 			raise BrowserUnavailable('Chrome 未获批准或测试页验证失败。') from None
 
-	async def begin_case(self, *, allow_fixture_upload: bool = False) -> BrowserSession:
+	async def begin_case(self, *, allow_fixture_upload: bool = False, fixture_files: list[str] | None = None) -> BrowserSession:
 		self.check_connection()
 		assert self._client is not None and self._browser is not None
 		if self._client.pages:
 			raise BrowserUnavailable('上一测试的 Chrome 标签尚未清理。请重新连接后再运行。')
 		try:
-			if allow_fixture_upload and (configured := os.getenv('BROWSER_USE_POC_ALLOW_UPLOAD_DIR', '').strip()):
+			if fixture_files and allow_fixture_upload:
+				self._client.fixture_files = frozenset(Path(file).resolve(strict=True) for file in fixture_files)
+			elif allow_fixture_upload and (configured := os.getenv('BROWSER_USE_POC_ALLOW_UPLOAD_DIR', '').strip()):
 				with suppress(OSError, ValueError, RuntimeError):
 					root = Path(configured).resolve(strict=True)
 					if root.is_dir() and root != root.parent:
@@ -497,6 +525,7 @@ class ChromeAttachment:
 		try:
 			if self._client is not None:
 				self._client.fixture_upload_dir = None
+				self._client.fixture_files = frozenset()
 				await self._client.close_case()
 		finally:
 			if self._browser is not None and self._browser.session_manager is not None:

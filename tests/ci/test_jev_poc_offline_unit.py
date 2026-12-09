@@ -248,6 +248,36 @@ async def test_attached_upload_is_limited_to_resolved_fixture_files(tmp_path):
 	client._request.assert_awaited_once_with('DOM.setFileInputFiles', params, 'session')
 
 
+async def test_attached_case_uses_declared_file_then_restores_configured_directory(tmp_path, monkeypatch):
+	client = _OwnedClient('ws://127.0.0.1', 'http://127.0.0.1:8824')
+	client.check_connection = Mock()
+	client.new_page = AsyncMock(return_value='target')
+	client.close_case = AsyncMock()
+	client.page_info = AsyncMock(return_value={'url': 'https://example.org/'})
+	client._request = AsyncMock()
+	attachment = object.__new__(ChromeAttachment)
+	attachment._client = client
+	attachment._browser = Mock(get_or_create_cdp_session=AsyncMock(), event_bus=Mock(dispatch=AsyncMock()), session_manager=None)
+	attachment.check_connection = Mock()
+	declared = tmp_path / 'eval.txt'
+	sibling = tmp_path / 'other.txt'
+	declared.write_text('fixture', encoding='utf-8')
+	sibling.touch()
+	monkeypatch.setenv('BROWSER_USE_POC_ALLOW_UPLOAD_DIR', str(tmp_path))
+	await attachment.begin_case(allow_fixture_upload=True, fixture_files=[str(declared)])
+	assert 'upload_file' not in attachment.excluded_tools
+	assert attachment.upload_fixtures() == [str(declared)]
+	client.sessions['session'] = 'target'
+	await client.send_raw('DOM.setFileInputFiles', {'files': [str(declared)]}, 'session')
+	with pytest.raises(ChromeScopeViolation):
+		await client.send_raw('DOM.setFileInputFiles', {'files': [str(sibling)]}, 'session')
+	await attachment.finish_case()
+	assert 'upload_file' in attachment.excluded_tools and not attachment.upload_fixtures()
+	await attachment.begin_case(allow_fixture_upload=True)
+	assert set(attachment.upload_fixtures()) == {str(declared), str(sibling)}
+	await attachment.finish_case()
+
+
 async def test_poc_preserves_planner_result_if_answer_helper_fails(tmp_path):
 	reason = 'The saved evidence meets the requirements.'
 	result = ActionResult(is_done=True, success=True, extracted_content=reason)

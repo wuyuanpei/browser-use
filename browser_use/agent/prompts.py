@@ -382,7 +382,10 @@ Available tabs:
 
 		if self.available_file_paths:
 			available_file_paths_text = '\n'.join(self.available_file_paths)
-			agent_state += f'<available_file_paths>{available_file_paths_text}\nUse with absolute paths</available_file_paths>\n'
+			agent_state += (
+				f'<available_file_paths>{available_file_paths_text}\nUse with absolute paths. To attach one, call upload_file '
+				'with the index of the upload control and the absolute path.</available_file_paths>\n'
+			)
 		return agent_state
 
 	def _get_user_request_description(self) -> str:

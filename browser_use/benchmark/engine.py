@@ -15,7 +15,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from uuid import uuid4
@@ -241,7 +241,7 @@ class _BoundBrowser:
 						'kind': 'created',
 						'target_id': tab.target_id,
 						'url': tab.url,
-						'browser_event_at': datetime.now(timezone.utc).isoformat(),
+						'browser_event_at': datetime.now(UTC).isoformat(),
 						'timestamp_source': 'first_observed',
 					}
 				)
@@ -355,7 +355,7 @@ class _BoundBrowser:
 			raise PageObservationUnavailable(
 				'Browser observation timed out', self.bound.target_id if self.bound else None
 			) from error
-		page.update(target_id=target, document_id=document_key(page)[1], observed_at=datetime.now(timezone.utc).isoformat())
+		page.update(target_id=target, document_id=document_key(page)[1], observed_at=datetime.now(UTC).isoformat())
 		page['dom_fingerprint'] = page['fingerprint'] = fingerprint(page)
 		return page
 
@@ -671,8 +671,12 @@ class BrowserUseRun:
 			budget = None if self._deadline is None else self._deadline - time.monotonic()
 			if budget is not None and budget <= 0:
 				raise RunCancelled('timeout')
+			bundle_updates: dict[str, Any] = {}
+			if settings.jev_latency_bundle == 'phase1':
+				bundle_updates = JevSettings.latency_optimized_updates()
 			jev_config['jev'] = JevSettings.model_validate(
 				{
+					**bundle_updates,
 					'mode': settings.execution_mode,
 					'record_candidate_diagnostics': settings.record_candidate_diagnostics,
 					'checks': {'confidence': settings.confidence_check},

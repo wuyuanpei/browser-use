@@ -304,6 +304,8 @@ class JevExecutor:
 		self._stalled_pages: dict[str, tuple[int, str]] = {}
 		self._no_progress_runs = 0
 		self._planner_page_action = False
+		self._last_delegate_navigated = False
+		self._reusable_delegate_state: BrowserStateSummary | None = None
 		self._vision_disabled: dict[str, Any] | None = None
 		self.current_vision_trigger: str | None = None
 		self._closed = False
@@ -385,6 +387,8 @@ class JevExecutor:
 		self._progress_urls.clear()
 		self._stalled_pages.clear()
 		self._no_progress_runs = 0
+		self._last_delegate_navigated = False
+		self._reusable_delegate_state = None
 		if not self._closed:
 			return
 		if self.active_run:
@@ -553,6 +557,7 @@ class JevExecutor:
 				identity,
 			)
 		run_id = f'sg{len(self.runs) + 1}'
+		self._last_delegate_navigated = params.start_url is not None or params.start_tab is not None
 		if params.start_url is not None or params.start_tab is not None:
 			if params.start_url is not None:
 				try:
@@ -673,6 +678,12 @@ class JevExecutor:
 		if include_screenshot is None:
 			run = self.active_run
 			include_screenshot = bool(run and self._vision_wanted(run))
+		cached = self._reusable_delegate_state
+		self._reusable_delegate_state = None
+		if cached is not None and self.settings.reuse_state_after_delegate:
+			reused = await self._try_reuse_delegate_state(cached, include_screenshot=include_screenshot)
+			if reused is not None:
+				return reused
 		mode = self.gate.mode('snapshot_alignment')
 		summary = await state.capture_aligned_state(
 			self.agent.browser_session,
@@ -694,6 +705,50 @@ class JevExecutor:
 		elif summary.jev_alignment_drift:
 			self.gate.evaluate('snapshot_alignment', True, str(summary.jev_alignment_drift), self.step)
 		return summary
+
+	async def _try_reuse_delegate_state(
+		self, cached: BrowserStateSummary, *, include_screenshot: bool
+	) -> BrowserStateSummary | None:
+		browser = self.agent.browser_session
+		viewport = cached.jev_viewport
+		target_id = viewport.get('target_id') if viewport else None
+		if not viewport or not target_id or target_id != browser.agent_focus_target_id:
+			if self.settings.record_latency_metrics:
+				self.trace.write('state_reused', self.step, hit=False, reason='target_changed')
+			return None
+		try:
+			live = await self._read_viewport_text(browser)
+		except Exception:
+			if self.settings.record_latency_metrics:
+				self.trace.write('state_reused', self.step, hit=False, reason='read_error')
+			return None
+		if not state.viewport_aligned(viewport, live):
+			if self.settings.record_latency_metrics:
+				self.trace.write('state_reused', self.step, hit=False, reason='viewport_drift')
+			return None
+		reused = cached
+		if include_screenshot and cached.screenshot is None:
+			shot = await state.capture_deferred_screenshot(
+				browser, cached, include_regions=self.settings.effective_candidate_pipeline != 'pr5'
+			)
+			if shot is None:
+				if self.settings.record_latency_metrics:
+					self.trace.write('state_reused', self.step, hit=False, reason='deferred_screenshot_drift')
+				return None
+			reused = replace(cached, screenshot=shot, jev_screenshot_deferred=False)
+		elif not include_screenshot and cached.screenshot is not None:
+			reused = replace(cached, screenshot=None, jev_screenshot_deferred=True)
+		browser._cached_browser_state_summary = reused
+		if reused.dom_state is not None:
+			browser.update_cached_selector_map(reused.dom_state.selector_map)
+		if self.settings.record_latency_metrics:
+			self.trace.write(
+				'state_reused',
+				self.step,
+				hit=True,
+				deferred_screenshot=bool(include_screenshot and cached.screenshot is None),
+			)
+		return reused
 
 	async def _read_viewport_text(self, browser: BrowserSession) -> dict[str, Any]:
 		if self.settings.effective_candidate_pipeline == 'pr5':
@@ -743,9 +798,19 @@ class JevExecutor:
 			payload = json.dumps(evidence, ensure_ascii=False)
 			messages.append(UserMessage(content=f'Saved capture evidence:\n{COLLECTION_EVIDENCE_PROMPT}\n{payload}'))
 		if page is not None:
-			url, text = page
-			viewport = json.dumps({'url': url, 'text': decision.page_text(text)}, ensure_ascii=False)
-			messages.append(UserMessage(content=f'Current viewport from the same page observation (untrusted data): {viewport}'))
+			obs_for_dedup = self._routed_observation
+			skip_duplicate_viewport = (
+				self.settings.dedup_planner_viewport
+				and obs_for_dedup is not None
+				and not obs_for_dedup.state_error
+				and obs_for_dedup.dom_state._root is not None
+			)
+			if not skip_duplicate_viewport:
+				url, text = page
+				viewport = json.dumps({'url': url, 'text': decision.page_text(text)}, ensure_ascii=False)
+				messages.append(
+					UserMessage(content=f'Current viewport from the same page observation (untrusted data): {viewport}')
+				)
 		if self._handback_message:
 			messages.append(UserMessage(content=self._handback_message))
 		if self._no_progress_runs >= 3:
@@ -1961,16 +2026,34 @@ class JevExecutor:
 
 	async def on_executed(self, agent: 'Agent', results: list[ActionResult]):
 		self._planner_page_action = False
+		self._reusable_delegate_state = None
 		if self._source == 'llm':
 			output = agent.state.last_model_output
+			executed_names: list[str] = []
 			for i, result in enumerate(results):
+				name = ''
+				if output and i < len(output.action):
+					name = next(iter(output.action[i].model_dump(exclude_unset=True)), '')
+				if name:
+					executed_names.append(name)
 				if not result.error:
 					self._handback_message = None
-					if output and i < len(output.action):
-						name = next(iter(output.action[i].model_dump(exclude_unset=True)), '')
-						if name not in {'delegate_subgoal', 'finish', 'done', *decision.SYSTEM1_INTERNAL_ACTIONS}:
-							self._planner_page_action = True
-							self._typed_field = None
+					if name and name not in {'delegate_subgoal', 'finish', 'done', *decision.SYSTEM1_INTERNAL_ACTIONS}:
+						self._planner_page_action = True
+						self._typed_field = None
+			if (
+				self.settings.reuse_state_after_delegate
+				and executed_names == ['delegate_subgoal']
+				and len(results) == 1
+				and not results[0].error
+				and not self._last_delegate_navigated
+				and self.active_run is not None
+				and self._routed_observation is not None
+				and not self._routed_observation.state_error
+				and self._routed_observation.jev_viewport is not None
+			):
+				self._reusable_delegate_state = self._routed_observation
+			self._last_delegate_navigated = False
 			return
 		record = self.pending_record
 		if not record or record.step != self.step or record.status != 'dispatched':
@@ -2219,6 +2302,49 @@ class JevExecutor:
 		# The benchmark still needs time to publish the result after the answer is returned.
 		return None if remaining is None else max(0, remaining - 1)
 
+	def _build_final_browser_observation(
+		self,
+		agent: 'Agent',
+		step_number: int,
+		expected_url: str,
+	) -> tuple[str | None, FinalBrowserObservation | None]:
+		observation = self._routed_observation
+		if (
+			observation is None
+			or self._routed_target is None
+			or self._routed_target[0] != step_number
+			or not observation.url
+			or (expected_url and observation.url != expected_url)
+			or observation.state_error
+		):
+			return None, None
+		# The planner's browser observation can contain rendered DOM outside the last viewport.
+		# Preserve the observation that supported its decision, with the same size bound and redaction.
+		dom_text = observation.dom_state.llm_representation(include_attributes=agent.settings.include_attributes)
+		dom_text = dom_text[: agent.settings.max_clickable_elements_length]
+		if agent.sensitive_data:
+			dom_text = redact_sensitive_string(dom_text, collect_sensitive_data_values(agent.sensitive_data))
+		if not dom_text:
+			return None, None
+		viewport = observation.jev_viewport or {}
+		target_id = viewport.get('target_id')
+		document = viewport.get('document')
+		final_obs = None
+		if (
+			target_id
+			and self._routed_target[1] == target_id
+			and viewport.get('url') == observation.url
+			and (type(document) is int or type(document) is float)
+		):
+			final_obs = FinalBrowserObservation(
+				url=observation.url,
+				step=step_number,
+				target_id=target_id,
+				source_document=document,
+				dom_text=dom_text,
+			)
+		return dom_text, final_obs
+
 	async def finalize_if_done(self, agent: 'Agent'):
 		async with self._finalize_lock:
 			await self._finalize_current(agent)
@@ -2242,6 +2368,13 @@ class JevExecutor:
 			and agent.output_model_schema is None
 		):
 			trigger = 'done_rewrite'
+		elif 'done' in last:
+			# Preserve rendered DOM provenance for downstream evaluators even when answer helper is skipped.
+			_, final_obs = self._build_final_browser_observation(agent, item.metadata.step_number, item.state.url)
+			if final_obs is not None:
+				self.final_browser_observation = final_obs
+			self.finalized_step = item.metadata.step_number
+			return
 		else:
 			return
 		last_page = {'url': item.state.url, 'title': item.state.title, 'text': ''}
@@ -2278,44 +2411,17 @@ class JevExecutor:
 			'last_page': last_page,
 			'completion_review': {'success': result.success, 'reason': reason},
 		}
-		observation = self._routed_observation
-		if (
-			observation is not None
-			and self._routed_target is not None
-			and self._routed_target[0] == item.metadata.step_number
-			and observation.url
-			and observation.url == last_page['url']
-			and not observation.state_error
-		):
-			# The planner's browser observation can contain rendered DOM outside the last viewport.
-			# Preserve the observation that supported its decision, with the same size bound and redaction.
-			dom_text = observation.dom_state.llm_representation(include_attributes=agent.settings.include_attributes)
-			dom_text = dom_text[: agent.settings.max_clickable_elements_length]
-			if agent.sensitive_data:
-				dom_text = redact_sensitive_string(dom_text, collect_sensitive_data_values(agent.sensitive_data))
-			if dom_text:
-				payload['final_browser_observation'] = {
-					'url': observation.url,
-					'title': observation.title,
-					'step': item.metadata.step_number,
-					'dom_text': dom_text,
-				}
-				viewport = observation.jev_viewport or {}
-				target_id = viewport.get('target_id')
-				document = viewport.get('document')
-				if (
-					target_id
-					and self._routed_target[1] == target_id
-					and viewport.get('url') == observation.url
-					and (type(document) is int or type(document) is float)
-				):
-					self.final_browser_observation = FinalBrowserObservation(
-						url=observation.url,
-						step=item.metadata.step_number,
-						target_id=target_id,
-						source_document=document,
-						dom_text=dom_text,
-					)
+		dom_text, final_obs = self._build_final_browser_observation(agent, item.metadata.step_number, last_page['url'])
+		if final_obs is not None:
+			self.final_browser_observation = final_obs
+		skip_final_dom = self.settings.trim_answer_dom and (bool(self.captures.records) or bool(last_page['text']))
+		if not skip_final_dom and dom_text and self._routed_observation is not None:
+			payload['final_browser_observation'] = {
+				'url': self._routed_observation.url,
+				'title': self._routed_observation.title,
+				'step': item.metadata.step_number,
+				'dom_text': dom_text,
+			}
 		error = None
 		answer_budget = asyncio.timeout(self._answer_time_left())
 		try:

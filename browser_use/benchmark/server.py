@@ -22,6 +22,7 @@ from .engine import MAX_STEPS, BrowserUnavailable, BrowserUseRun, RunCancelled
 from .models import (
 	DEBUG_PROFILE,
 	DEFAULT_RUN_TIMEOUT_SECONDS,
+	JEV_LATENCY_BUNDLE_ENV,
 	JEV_PROBABILITY_ENV,
 	PROVIDER,
 	load_environment,
@@ -376,6 +377,12 @@ def main():
 			help=f'Jev {field.replace("_", " ")} (0 disables this floor).',
 		)
 	parser.add_argument(
+		'--jev-latency-bundle',
+		choices=('off', 'phase1'),
+		default=None,
+		help='Enable Jev Phase 1 latency/token optimization preset (off or phase1).',
+	)
+	parser.add_argument(
 		'--chrome-active-port-file',
 		type=Path,
 		help='Use DevToolsActivePort from an already running local Chrome instead of launching a browser.',
@@ -389,6 +396,8 @@ def main():
 			if not 0 <= value <= 1:
 				parser.error(f'--jev-{field.replace("_", "-")} must be between 0 and 1')
 			os.environ[env] = str(value)
+	if args.jev_latency_bundle is not None:
+		os.environ[JEV_LATENCY_BUNDLE_ENV] = args.jev_latency_bundle
 	load_environment()
 	default_profile = os.getenv('BROWSER_USE_BENCHMARK_PROFILE_ENV')
 	profile_paths = args.profile_env or ([Path(default_profile)] if default_profile else [])

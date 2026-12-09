@@ -120,6 +120,7 @@ class MessageManager:
 		sample_images: list[ContentPartTextParam | ContentPartImageParam] | None = None,
 		llm_screenshot_size: tuple[int, int] | None = None,
 		max_clickable_elements_length: int = 40000,
+		include_image_src: bool = True,
 	):
 		self.task = task
 		# A fresh state per instance: a mutable default (MessageManagerState()) would be
@@ -142,6 +143,7 @@ class MessageManager:
 
 		# Store settings as direct attributes instead of in a settings object
 		self.include_attributes = include_attributes or []
+		self.include_image_src = include_image_src
 		self.sensitive_data = sensitive_data
 		self.last_input_messages = []
 		self.last_state_message_text: str | None = None
@@ -499,6 +501,7 @@ class MessageManager:
 			llm_screenshot_size=self.llm_screenshot_size,
 			unavailable_skills_info=unavailable_skills_info,
 			plan_description=plan_description,
+			include_image_src=self.include_image_src,
 		).get_user_message(effective_use_vision)
 
 		# Store state message text for history

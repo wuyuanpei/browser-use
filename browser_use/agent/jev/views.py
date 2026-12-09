@@ -137,6 +137,29 @@ class JevSettings(JevModel):
 	verify_typed_text: bool = True
 	checks: Annotated[JevChecks, BeforeValidator(_parse_checks)] = Field(default_factory=JevChecks)
 	risky_action_labels: list[str] | None = None
+	# latency & token optimization switches (all default-off for backward compatibility)
+	reuse_state_after_delegate: bool = False
+	prune_planner_dom_attributes: bool = False
+	dedup_planner_viewport: bool = False
+	compact_planner_output: bool = False
+	planner_max_tokens: int | None = Field(default=None, gt=0, le=32768)
+	trim_answer_dom: bool = False
+	record_latency_metrics: bool = False
+
+	@classmethod
+	def latency_optimized_updates(cls) -> dict[str, Any]:
+		"""Return recommended Phase 1 flag overrides for Jev latency & token optimization."""
+		return {
+			'reuse_state_after_delegate': True,
+			'prune_planner_dom_attributes': True,
+			'dedup_planner_viewport': True,
+			'compact_planner_output': True,
+			'planner_max_tokens': 2048,
+			# Keep final_browser_observation in answer LLM payload when answer runs so below-the-fold
+			# rendered DOM facts remain verifiable alongside viewport-only captures/last_page.
+			'trim_answer_dom': False,
+			'record_latency_metrics': True,
+		}
 
 	@property
 	def effective_candidate_pipeline(self) -> EffectiveCandidatePipeline:

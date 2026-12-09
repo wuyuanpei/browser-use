@@ -8,6 +8,7 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from copy import copy
+from dataclasses import is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 from urllib.parse import urlparse
@@ -71,7 +72,7 @@ from browser_use.browser.events import _get_timeout
 from browser_use.browser.session import DEFAULT_BROWSER_PROFILE
 from browser_use.browser.views import BrowserStateSummary
 from browser_use.config import CONFIG
-from browser_use.dom.views import DOMInteractedElement, MatchLevel
+from browser_use.dom.views import DEFAULT_INCLUDE_ATTRIBUTES, DOMInteractedElement, MatchLevel
 from browser_use.filesystem.file_system import FileSystem
 from browser_use.observability import observe, observe_debug
 from browser_use.telemetry.service import ProductTelemetry
@@ -430,6 +431,14 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			enable_planning = False
 			if active_jev.mode == 'isolated':
 				max_actions_per_step = 1
+			if active_jev.planner_max_tokens is not None and getattr(self.llm, 'max_tokens', False) is None:
+				patched_ainvoke = getattr(self.llm, '__dict__', {}).get('ainvoke')
+				if is_dataclass(self.llm) and not isinstance(self.llm, type):
+					self.llm = cast(BaseChatModel, replace(self.llm, max_tokens=active_jev.planner_max_tokens))
+				elif isinstance(self.llm, BaseModel):
+					self.llm = cast(BaseChatModel, self.llm.model_copy(update={'max_tokens': active_jev.planner_max_tokens}))
+				if patched_ainvoke is not None:
+					object.__setattr__(self.llm, 'ainvoke', patched_ainvoke)
 			self._log_jev_settings(active_jev, max_actions_per_step)
 
 		self.settings = AgentSettings(
@@ -551,6 +560,13 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		# Initialize message manager with state
 		# Initial system prompt with all actions - will be updated during each step
+		planner_include_attributes = self.settings.include_attributes
+		planner_include_image_src = True
+		if active_jev is not None and active_jev.prune_planner_dom_attributes:
+			base_attrs = self.settings.include_attributes or DEFAULT_INCLUDE_ATTRIBUTES
+			planner_include_attributes = [attr for attr in base_attrs if attr != 'id']
+			planner_include_image_src = False
+
 		self._message_manager = MessageManager(
 			task=self.task,
 			system_message=SystemPrompt(
@@ -564,12 +580,13 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				model_name=self.llm.model,
 				jev_mode=active_jev.mode if active_jev is not None and active_jev.mode != 'off' else None,
 				jev_screenshot_policy=active_jev.screenshot_policy if active_jev is not None else 'off',
+				jev_compact_output=bool(active_jev is not None and active_jev.compact_planner_output),
 			).get_system_message(),
 			file_system=self.file_system,
 			state=self.state.message_manager_state,
 			use_thinking=self.settings.use_thinking,
 			# Settings that were previously in MessageManagerSettings
-			include_attributes=self.settings.include_attributes,
+			include_attributes=planner_include_attributes,
 			sensitive_data=sensitive_data,
 			max_history_items=self.settings.max_history_items,
 			vision_detail_level=self.settings.vision_detail_level,
@@ -578,6 +595,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			sample_images=self.sample_images,
 			llm_screenshot_size=llm_screenshot_size,
 			max_clickable_elements_length=self.settings.max_clickable_elements_length,
+			include_image_src=planner_include_image_src,
 		)
 
 		if self.sensitive_data:
@@ -834,6 +852,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			return AgentOutput.type_with_custom_actions(actions)
 		return AgentOutput.type_with_custom_actions_no_thinking(actions)
 
+	def _planner_output_model_for_actions(self, actions: type[ActionModel]) -> type[AgentOutput]:
+		if (
+			not self.settings.flash_mode
+			and self.settings.use_thinking
+			and self._jev is not None
+			and self._jev.settings.compact_planner_output
+		):
+			return AgentOutput.type_with_custom_actions_compact_thinking(actions)
+		return self._output_model_for_actions(actions)
+
 	def _setup_action_models(self) -> None:
 		self._build_action_models(page_url=None)
 
@@ -852,15 +880,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			planner_actions = ['delegate_subgoal', 'finish']
 			if self.available_file_paths and 'upload_file' in self.tools.registry.registry.actions:
 				planner_actions.append('upload_file')
-			self.PlannerDoneAgentOutput = self._output_model_for_actions(
+			self.PlannerDoneAgentOutput = self._planner_output_model_for_actions(
 				create_model(include_actions=['finish'], page_url=page_url)
 			)
 		else:
-			planner_actions = [
-				name for name in self.tools.registry.registry.actions if name not in {'finish', *SYSTEM1_INTERNAL_ACTIONS}
-			]
-			self.PlannerDoneAgentOutput = self.DoneAgentOutput
-		self.PlannerAgentOutput = self._output_model_for_actions(create_model(include_actions=planner_actions, page_url=page_url))
+			excluded = {'finish', *SYSTEM1_INTERNAL_ACTIONS}
+			planner_actions = [name for name in self.tools.registry.registry.actions if name not in excluded]
+			self.PlannerDoneAgentOutput = self._planner_output_model_for_actions(self.DoneActionModel)
+		self.PlannerAgentOutput = self._planner_output_model_for_actions(
+			create_model(include_actions=planner_actions, page_url=page_url)
+		)
 
 	def _planner_output_format(self) -> type[AgentOutput]:
 		if self._jev is None:

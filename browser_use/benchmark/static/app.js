@@ -85,6 +85,7 @@ const baselineGroups = {
   failed: { label: '失败用例', action: '复测失败用例组', help: '包含指定重点排查及最近一次未通过的用例。' },
   simple: { label: '简单用例', action: '复测简单用例组', help: '包含 case 01–10 及本地静态网页基线用例。' },
   'site-issue': { label: '网页问题', action: '复测网页问题组', help: '目标网站自身存在异常或功能缺陷的用例。' },
+  new: { label: '新增用例组', action: '复测新增用例组', help: 'PC_query_94 可直接运行 A 组（50 题，对标 Ultron wz-1124）。' },
 };
 let baselineGroup = 'success', baselineSearch = '';
 try {
@@ -707,11 +708,13 @@ function baselineGroupTasks(group = baselineGroup) {
   const failed = new Set(baseline.confirmed_success?.failed_task_ids || []);
   const simple = new Set(baseline.confirmed_success?.simple_task_ids || []);
   const siteIssue = new Set(baseline.confirmed_success?.site_issue_task_ids || []);
+  const added = new Set(baseline.confirmed_success?.new_task_ids || []);
   return baseline.tasks.filter(task => {
     const taskGroup = confirmed.has(task.id) ? 'success'
       : partial.has(task.id) ? 'partial'
       : simple.has(task.id) ? 'simple'
       : siteIssue.has(task.id) ? 'site-issue'
+      : added.has(task.id) ? 'new'
       : failed.has(task.id) ? 'failed'
       : 'failed';
     return taskGroup === group;
@@ -721,6 +724,7 @@ function visibleBaselineTasks() {
   const query = baselineSearch.trim().toLowerCase().replace(/^case\s*/, '');
   return baselineGroupTasks().filter(task => !query || (/^\d{1,3}$/.test(query)
     ? task.id.split('_', 1)[0] === query.padStart(2, '0')
+      || task.source_case_id === query.padStart(3, '0')
     : `${task.id} ${task.name} ${task.capability || ''}`.toLowerCase().includes(query)));
 }
 function selectBaselineGroup(group) {

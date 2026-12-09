@@ -1428,3 +1428,52 @@ def test_cancelled_planner_retry_keeps_earlier_raw_reply_and_usage(httpserver, h
 	finally:
 		release_retry.set()
 		run.close()
+
+
+def test_pc_query_94_group_a_registered_under_new_task_group(tmp_path, monkeypatch):
+	from browser_use.benchmark import server
+	from browser_use.benchmark.baseline import CONFIRMED_SUCCESS
+	from browser_use.benchmark.chrome_attachment import _require_web_url
+	from browser_use.benchmark.tasks import PC_QUERY_94_GROUP_A_TASK_IDS, PC_QUERY_94_GROUP_A_TASKS, task_catalog
+
+	assert len(PC_QUERY_94_GROUP_A_TASKS) == 50
+	assert len(PC_QUERY_94_GROUP_A_TASK_IDS) == 50
+	catalog = task_catalog(server.ORIGIN)
+	by_id = {task['id']: task for task in catalog}
+	assert len(by_id) == len(catalog)
+
+	new_ids = CONFIRMED_SUCCESS['new_task_ids']
+	assert len(new_ids) == 50
+	assert set(new_ids) == PC_QUERY_94_GROUP_A_TASK_IDS
+	existing_groups = (
+		set(CONFIRMED_SUCCESS['task_ids'])
+		| set(CONFIRMED_SUCCESS['partial_task_ids'])
+		| set(CONFIRMED_SUCCESS['failed_task_ids'])
+		| set(CONFIRMED_SUCCESS['simple_task_ids'])
+		| set(CONFIRMED_SUCCESS['site_issue_task_ids'])
+	)
+	assert PC_QUERY_94_GROUP_A_TASK_IDS.isdisjoint(existing_groups)
+	for task_id in new_ids:
+		task = by_id[task_id]
+		assert task['source_dataset'] == 'PC_query_94.json'
+		assert task['goal'].strip()
+		_require_web_url(task['url'], server.ORIGIN)
+
+	static_dir = Path(server.__file__).with_name('static')
+	index_html = (static_dir / 'index.html').read_text(encoding='utf-8')
+	app_js = (static_dir / 'app.js').read_text(encoding='utf-8')
+	assert 'id="baseline-group-new"' in index_html and '新增用例组' in index_html
+	assert "label: '新增用例组'" in app_js and 'new_task_ids' in app_js
+
+	for name in ('PLANNER_API_KEY', 'TEXT_MODEL_API_KEY', 'TYPESAFE_API_KEY'):
+		monkeypatch.setenv(name, 'local-test-key')
+	manager = BaselineManager(tmp_path, server.ORIGIN)
+	monkeypatch.setattr(manager, 'work', lambda *_: None)
+	monkeypatch.setattr(server, 'BASELINE', manager)
+	monkeypatch.setattr(server, 'CHROME', None)
+	monkeypatch.setattr(server, 'AGENT', None)
+	batch = server.command(
+		'baseline/start',
+		{'task_ids': new_ids[:3], 'execution_mode': 'isolated', 'system1_provider': 'jev'},
+	)['batch']
+	assert [row['task_id'] for row in batch['attempts']] == new_ids[:3]

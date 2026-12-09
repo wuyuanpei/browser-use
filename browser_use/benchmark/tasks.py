@@ -12,6 +12,8 @@ from .observation import document_key, fingerprint
 VERSION = '2026-11-26.1'
 XIAOYI_TASKS = json.loads(Path(__file__).with_name('xiaoyi_selected_20.json').read_text(encoding='utf-8'))
 XIAOYI_TASK_IDS = frozenset(task['id'] for task in XIAOYI_TASKS)
+PC_QUERY_94_GROUP_A_TASKS = json.loads(Path(__file__).with_name('pc_query_94_group_a.json').read_text(encoding='utf-8'))
+PC_QUERY_94_GROUP_A_TASK_IDS = frozenset(task['id'] for task in PC_QUERY_94_GROUP_A_TASKS)
 ARTICLE_GOAL = 'Open the article about using finite choices to control browser agents.'
 TASKS = [
 	{
@@ -171,6 +173,7 @@ TASKS.extend(
 		},
 	]
 )
+TASKS.extend(PC_QUERY_94_GROUP_A_TASKS)
 PROBE = Path(__file__).with_name('baseline_probe.js').read_text(encoding='utf-8')
 INSPECT_PAGE = (
 	'(() => { const page=window.__benchmarkObserver?.readState?.(); const facts=' + PROBE + '; return {page,facts}; })()'

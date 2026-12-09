@@ -125,7 +125,7 @@ def trailing_action(folder, history, hashes):
 		return None
 	started = None
 	completed = set()
-	for line in read_input(events, hashes).decode('utf-8-sig').splitlines():
+	for line in read_input(events, hashes).decode('utf-8-sig').split('\n'):
 		if not line.strip():
 			continue
 		event = json.loads(line)

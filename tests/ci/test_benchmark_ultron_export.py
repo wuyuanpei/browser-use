@@ -587,3 +587,27 @@ def test_upload_file_preserves_full_path_for_judging(tmp_path):
 	ultron_export.main(['--attempts', str(attempts), '--eval-file', upload_path, '--out', str(out)])
 	trace_md = (out / '5_23' / 'trace.md').read_text(encoding='utf-8')
 	assert json.dumps({'path': upload_path}, ensure_ascii=False) in trace_md
+
+
+def test_trailing_action_handles_unicode_line_separators_in_events_jsonl(tmp_path):
+	folder = tmp_path / 'unicode_sep'
+	folder.mkdir()
+	finish = {
+		'kind': 'finish',
+		'operation': 'finish',
+		'model_call_id': 7,
+		'native_action': {'finish': {'success': True, 'reason': '段落一\u2028段落二\u2029完成'}},
+		'source_url': 'https://weibo.com/',
+		'step': 2,
+	}
+	raw_events = (
+		json.dumps({'event': 'action_started', 'action': finish}, ensure_ascii=False)
+		+ '\r\n'
+		+ json.dumps({'event': 'action_result', 'action': finish}, ensure_ascii=False)
+		+ '\n'
+	)
+	(folder / 'events.jsonl').write_text(raw_events, encoding='utf-8')
+	hashes: dict[str, str] = {}
+	trailing = ultron_export.trailing_action(folder, [], hashes)
+	assert trailing == (finish, True)
+	assert 'events.jsonl' in hashes

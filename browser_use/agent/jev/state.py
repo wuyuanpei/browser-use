@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import colorsys
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -42,6 +43,18 @@ from browser_use.dom.views import EnhancedDOMTreeNode, NodeType, SerializedDOMSt
 
 logger = logging.getLogger(__name__)
 _MIN_CENTER_SCROLL_PX = 2
+
+
+def _supported_kwargs(method: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+	"""Keep optional browser arguments compatible with older method overrides."""
+	try:
+		parameters = inspect.signature(method).parameters
+	except (TypeError, ValueError):
+		return kwargs
+	if any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+		return kwargs
+	return {name: value for name, value in kwargs.items() if name in parameters}
+
 
 _VIEWPORT_TEXT_BODY = r"""((clip, limit = 50000, includeFrames = true) => {
 	const LIMIT = limit;
@@ -462,15 +475,23 @@ async def capture_aligned_state(
 	include_regions: bool = True,
 	include_screenshot: bool = True,
 	alignment_mode: CheckMode = 'enforce',
+	screenshot_format: Literal['png', 'jpeg'] = 'png',
+	screenshot_quality: int | None = None,
 ) -> BrowserStateSummary:
 	"""Bracket the native DOM capture with viewport reads to catch navigation and delayed content."""
 	read = read_visible_text if include_regions else partial(read_visible_text, include_regions=False)
 	before = await read(browser)
 	rejected: list[dict[str, Any]] = []
 	for attempt in range(1, 3):
-		summary = await browser.get_browser_state_summary(
-			include_screenshot=include_screenshot, include_recent_events=include_recent_events
-		)
+		summary_kwargs: dict[str, Any] = {
+			'include_screenshot': include_screenshot,
+			'include_recent_events': include_recent_events,
+		}
+		if include_screenshot and screenshot_format != 'png':
+			summary_kwargs['screenshot_format'] = screenshot_format
+			if screenshot_quality is not None:
+				summary_kwargs['screenshot_quality'] = screenshot_quality
+		summary = await browser.get_browser_state_summary(**_supported_kwargs(browser.get_browser_state_summary, summary_kwargs))
 		after = await read(browser)
 		matches_url = not summary.url or summary.url == after['url']
 		summary.jev_alignment_drift = None
@@ -527,7 +548,12 @@ def _deferred_screenshot_aligned(viewport: dict[str, Any], sample: dict[str, Any
 
 
 async def capture_deferred_screenshot(
-	browser: BrowserSession, summary: BrowserStateSummary, *, include_regions: bool
+	browser: BrowserSession,
+	summary: BrowserStateSummary,
+	*,
+	include_regions: bool,
+	screenshot_format: Literal['png', 'jpeg'] = 'png',
+	screenshot_quality: int | None = None,
 ) -> str | None:
 	viewport = summary.jev_viewport
 	if viewport is None or summary.state_error or not viewport.get('target_id'):
@@ -537,7 +563,8 @@ async def capture_deferred_screenshot(
 	before = await read_visible_text(browser, include_regions=include_regions)
 	if not _deferred_screenshot_aligned(viewport, before):
 		return None
-	image = await browser.take_screenshot()
+	screenshot_kwargs = {'format': screenshot_format, 'quality': screenshot_quality} if screenshot_format != 'png' else {}
+	image = await browser.take_screenshot(**_supported_kwargs(browser.take_screenshot, screenshot_kwargs))
 	after = await read_visible_text(browser, include_regions=include_regions)
 	if not _deferred_screenshot_aligned(viewport, after):
 		return None
@@ -2732,7 +2759,33 @@ async def _text_with_iframe_editors(
 	return text[:VISIBLE_TEXT_LIMIT]
 
 
+async def _read_can_go_back(browser_session: BrowserSession) -> bool:
+	try:
+		cdp = await browser_session.get_or_create_cdp_session()
+		history = await cdp.cdp_client.send.Page.getNavigationHistory(session_id=cdp.session_id)
+		current = history['currentIndex']
+		return current > 0 and rules.http_url(history['entries'][current - 1]['url'])
+	except Exception as exc:
+		logger.debug('Could not read navigation history: %s', exc)
+		return False
+
+
 async def observe(browser_session: BrowserSession, summary: BrowserStateSummary, settings: JevSettings, step: int) -> Observation:
+	go_back_task = asyncio.create_task(_read_can_go_back(browser_session))
+	try:
+		return await _observe_body(browser_session, summary, settings, step, go_back_task)
+	finally:
+		if not go_back_task.done():
+			go_back_task.cancel()
+
+
+async def _observe_body(
+	browser_session: BrowserSession,
+	summary: BrowserStateSummary,
+	settings: JevSettings,
+	step: int,
+	go_back_task: asyncio.Task[bool],
+) -> Observation:
 	pipeline = settings.effective_candidate_pipeline
 	rendered = summary.jev_viewport
 	if rendered is None:
@@ -2919,14 +2972,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 					key=key, kind='tab', role='tab', name=tab.title[:120] or tab.url[:120], href=tab.url[:200], tab_id=tab_id
 				)
 			)
-	go_back = False
-	try:
-		cdp = await browser_session.get_or_create_cdp_session()
-		history = await cdp.cdp_client.send.Page.getNavigationHistory(session_id=cdp.session_id)
-		current = history['currentIndex']
-		go_back = current > 0 and rules.http_url(history['entries'][current - 1]['url'])
-	except Exception as exc:
-		logger.debug('Could not read navigation history: %s', exc)
+	go_back = await go_back_task
 	obs = Observation(
 		step=step,
 		url=page_url,

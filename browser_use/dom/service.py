@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 # Note: iframe limits are now configurable via BrowserProfile.max_iframes and BrowserProfile.max_iframe_depth
 
 _MAX_JS_CLICK_LISTENER_ELEMENTS = 150
-_DESCRIBE_NODE_BATCH_SIZE = 20
+_DESCRIBE_NODE_BATCH_SIZE = 10
 _MIN_CROSS_ORIGIN_IFRAME_EDGE = 10
 
 
@@ -399,64 +399,12 @@ class DomService:
 
 		return {'nodes': merged_nodes}
 
-	async def _get_all_trees(self, target_id: TargetID) -> TargetAllTrees:
-		cdp_session = await self.browser_session.get_or_create_cdp_session(target_id=target_id, focus=False)
-
-		# Wait for the page to be ready first
-		try:
-			ready_state = await cdp_session.cdp_client.send.Runtime.evaluate(
-				params={'expression': 'document.readyState'}, session_id=cdp_session.session_id
-			)
-		except Exception as e:
-			pass  # Page might not be ready yet
-		# DEBUG: Log before capturing snapshot
-		self.logger.debug(f'🔍 DEBUG: Capturing DOM snapshot for target {target_id}')
-
-		# Get actual scroll positions for all iframes before capturing snapshot
-		start_iframe_scroll = time.time()
-		iframe_scroll_positions = {}
-		try:
-			scroll_result = await cdp_session.cdp_client.send.Runtime.evaluate(
-				params={
-					'expression': """
-					(() => {
-						const scrollData = {};
-						const iframes = document.querySelectorAll('iframe');
-						iframes.forEach((iframe, index) => {
-							try {
-								const doc = iframe.contentDocument || iframe.contentWindow.document;
-								if (doc) {
-									scrollData[index] = {
-										scrollTop: doc.documentElement.scrollTop || doc.body.scrollTop || 0,
-										scrollLeft: doc.documentElement.scrollLeft || doc.body.scrollLeft || 0
-									};
-								}
-							} catch (e) {
-								// Cross-origin iframe, can't access
-							}
-						});
-						return scrollData;
-					})()
-					""",
-					'returnByValue': True,
-				},
-				session_id=cdp_session.session_id,
-			)
-			if scroll_result and 'result' in scroll_result and 'value' in scroll_result['result']:
-				iframe_scroll_positions = scroll_result['result']['value']
-				for idx, scroll_data in iframe_scroll_positions.items():
-					self.logger.debug(
-						f'🔍 DEBUG: Iframe {idx} actual scroll position - scrollTop={scroll_data.get("scrollTop", 0)}, scrollLeft={scroll_data.get("scrollLeft", 0)}'
-					)
-		except Exception as e:
-			self.logger.debug(f'Failed to get iframe scroll positions: {e}')
-		iframe_scroll_ms = (time.time() - start_iframe_scroll) * 1000
-
-		# Supplement native DOM and accessibility controls with visible SPA click targets.
-		start_js_listener_detection = time.time()
+	async def _detect_js_click_listeners(self, cdp_session) -> tuple[set[int], float]:
+		"""Supplement native DOM and accessibility controls with visible SPA click targets (non-fatal)."""
+		start = time.time()
 		js_click_listener_backend_ids: set[int] = set()
+		result_object_id: str | None = None
 		try:
-			# Step 1: Run JS to find elements with click listeners and return them by reference
 			js_listener_result = await cdp_session.cdp_client.send.Runtime.evaluate(
 				params={
 					'expression': """
@@ -515,7 +463,6 @@ class DomService:
 
 			result_object_id = js_listener_result.get('result', {}).get('objectId')
 			if result_object_id:
-				# Step 2: Get array properties to access each element
 				array_props = await cdp_session.cdp_client.send.Runtime.getProperties(
 					params={
 						'objectId': result_object_id,
@@ -524,10 +471,8 @@ class DomService:
 					session_id=cdp_session.session_id,
 				)
 
-				# Step 3: For each element, get its backend node ID via DOM.describeNode
 				element_object_ids: list[str] = []
 				for prop in array_props.get('result', []):
-					# Array indices are numeric property names
 					prop_name = prop.get('name', '') if isinstance(prop, dict) else ''
 					if isinstance(prop_name, str) and prop_name.isdigit():
 						prop_value = prop.get('value', {}) if isinstance(prop, dict) else {}
@@ -546,16 +491,16 @@ class DomService:
 					except Exception:
 						return None
 
-				# Keep concurrency bounded. Each describeNode call can trigger target/session
-				# bookkeeping, so even a few dozen simultaneous calls can starve screenshots
-				# and the other CDP requests needed to build browser state.
 				backend_ids: list[int | None] = []
 				for batch_start in range(0, len(element_object_ids), _DESCRIBE_NODE_BATCH_SIZE):
 					batch = element_object_ids[batch_start : batch_start + _DESCRIBE_NODE_BATCH_SIZE]
 					backend_ids.extend(await asyncio.gather(*[get_backend_node_id(object_id) for object_id in batch]))
 				js_click_listener_backend_ids = {bid for bid in backend_ids if bid is not None}
-
-				# Release the array object to avoid memory leaks
+				self.logger.debug(f'Detected {len(js_click_listener_backend_ids)} elements with JS click listeners')
+		except Exception as e:
+			self.logger.debug(f'Failed to detect JS event listeners: {e}')
+		finally:
+			if result_object_id:
 				try:
 					await cdp_session.cdp_client.send.Runtime.releaseObject(
 						params={'objectId': result_object_id},
@@ -563,11 +508,53 @@ class DomService:
 					)
 				except Exception:
 					pass  # Best effort cleanup
+		return js_click_listener_backend_ids, (time.time() - start) * 1000
 
-				self.logger.debug(f'Detected {len(js_click_listener_backend_ids)} elements with JS click listeners')
-		except Exception as e:
-			self.logger.debug(f'Failed to detect JS event listeners: {e}')
-		js_listener_detection_ms = (time.time() - start_js_listener_detection) * 1000
+	async def _get_all_trees(self, target_id: TargetID) -> TargetAllTrees:
+		cdp_session = await self.browser_session.get_or_create_cdp_session(target_id=target_id, focus=False)
+
+		# DEBUG: Log before capturing snapshot
+		self.logger.debug(f'🔍 DEBUG: Capturing DOM snapshot for target {target_id}')
+
+		# Iframe scroll positions are diagnostic-only; skip CDP round-trip unless DEBUG logging is enabled.
+		iframe_scroll_ms = 0.0
+		if self.logger.isEnabledFor(logging.DEBUG):
+			start_iframe_scroll = time.time()
+			try:
+				scroll_result = await cdp_session.cdp_client.send.Runtime.evaluate(
+					params={
+						'expression': """
+						(() => {
+							const scrollData = {};
+							const iframes = document.querySelectorAll('iframe');
+							iframes.forEach((iframe, index) => {
+								try {
+									const doc = iframe.contentDocument || iframe.contentWindow.document;
+									if (doc) {
+										scrollData[index] = {
+											scrollTop: doc.documentElement.scrollTop || doc.body.scrollTop || 0,
+											scrollLeft: doc.documentElement.scrollLeft || doc.body.scrollLeft || 0
+										};
+									}
+								} catch (e) {
+									// Cross-origin iframe, can't access
+								}
+							});
+							return scrollData;
+						})()
+						""",
+						'returnByValue': True,
+					},
+					session_id=cdp_session.session_id,
+				)
+				if scroll_result and 'result' in scroll_result and 'value' in scroll_result['result']:
+					for idx, scroll_data in scroll_result['result']['value'].items():
+						self.logger.debug(
+							f'🔍 DEBUG: Iframe {idx} actual scroll position - scrollTop={scroll_data.get("scrollTop", 0)}, scrollLeft={scroll_data.get("scrollLeft", 0)}'
+						)
+			except Exception as e:
+				self.logger.debug(f'Failed to get iframe scroll positions: {e}')
+			iframe_scroll_ms = (time.time() - start_iframe_scroll) * 1000
 
 		# Define CDP request factories to avoid duplication
 		def create_snapshot_request():
@@ -589,12 +576,15 @@ class DomService:
 
 		start_cdp_calls = time.time()
 
-		# Create initial tasks
+		# Create initial tasks (js_listeners runs concurrently and is non-fatal on timeout/error)
 		tasks = {
 			'snapshot': create_task_with_error_handling(create_snapshot_request(), name='get_snapshot'),
 			'dom_tree': create_task_with_error_handling(create_dom_tree_request(), name='get_dom_tree'),
 			'ax_tree': create_task_with_error_handling(self._get_ax_tree_for_all_frames(target_id), name='get_ax_tree'),
 			'device_pixel_ratio': create_task_with_error_handling(self._get_viewport_ratio(target_id), name='get_viewport_ratio'),
+			'js_listeners': create_task_with_error_handling(
+				self._detect_js_click_listeners(cdp_session), name='get_js_listeners'
+			),
 		}
 
 		# Wait for all tasks with timeout
@@ -643,12 +633,16 @@ class DomService:
 					self.logger.warning(f'CDP request {key} failed with exception: {e}')
 					if key == 'ax_tree':
 						results[key] = {'nodes': []}
+					elif key == 'js_listeners':
+						results[key] = (set(), 0.0)
 					else:
 						failed.append(key)
 			else:
 				self.logger.warning(f'CDP request {key} timed out')
 				if key == 'ax_tree':
 					results[key] = {'nodes': []}
+				elif key == 'js_listeners':
+					results[key] = (set(), 0.0)
 				else:
 					failed.append(key)
 
@@ -660,6 +654,7 @@ class DomService:
 		dom_tree = results['dom_tree']
 		ax_tree = results['ax_tree']
 		device_pixel_ratio = results['device_pixel_ratio']
+		js_click_listener_backend_ids, js_listener_detection_ms = results['js_listeners']
 		end_cdp_calls = time.time()
 		cdp_calls_ms = (end_cdp_calls - start_cdp_calls) * 1000
 

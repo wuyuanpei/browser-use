@@ -408,7 +408,7 @@ class SubgoalRun(JevModel):
 	vision_decisions: int = 0
 	vision: bool = False
 	vision_at_start: bool = Field(default_factory=lambda data: data['vision'])
-	vision_source: Literal['policy', 'planner', 'carryover', 'auto'] | None = None
+	vision_source: Literal['policy', 'planner'] | None = None
 	vision_reason: str | None = None
 	review_delegation: bool = False
 	screenshot_declared: bool | None = None

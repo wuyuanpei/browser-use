@@ -510,3 +510,176 @@ def test_progress_state_key_tracks_editor_format_and_current_color_while_masking
 		_obs(editor_format='bold="12:01"')
 	)
 	assert state.progress_state_key(_obs(color='red')) != state.progress_state_key(_obs(color='blue'))
+
+
+async def test_smart_omitted_screenshot_stays_text_only_and_resets_rich_text_on_hash_route(tmp_path, monkeypatch):
+	from unittest.mock import AsyncMock
+
+	from browser_use import Agent
+	from browser_use.agent.jev import service
+	from browser_use.agent.jev.views import Handback
+	from browser_use.browser import BrowserSession
+	from tests.ci.conftest import create_mock_llm
+
+	assert service._rich_text_url_key('HTTPS://EXAMPLE.ORG/editor#/draft/1') == 'https://example.org/editor#/draft/1'
+	assert service._rich_text_url_key('https://example.org/editor#/draft/1') != service._rich_text_url_key(
+		'https://example.org/editor#/draft/2'
+	)
+
+	current_url = {'value': 'https://example.org/editor#/draft/1'}
+	monkeypatch.setattr(BrowserSession, 'get_current_page_url', AsyncMock(side_effect=lambda: current_url['value']))
+	monkeypatch.setattr(BrowserSession, 'cdp_client', property(lambda _session: None))
+
+	agent = Agent(
+		task='Edit rich-text drafts',
+		llm=create_mock_llm(),
+		jev=JevSettings(
+			jev_api_key='test-only',
+			trace_path=tmp_path / 'trace.jsonl',
+			screenshot_policy='smart',
+		),
+		use_judge=False,
+		use_vision=False,
+		enable_signal_handler=False,
+		file_system_path=str(tmp_path / 'agent'),
+	)
+	executor = agent._jev
+	assert executor is not None
+	try:
+		res1 = await agent.tools.registry.execute_action(
+			'delegate_subgoal',
+			{
+				'objective': '编辑草稿一正文',
+				'completion': '草稿一正文已写入',
+				'reason': '首阶段需识别富文本工具栏',
+				'screenshot_required': True,
+				'screenshot_reason': 'Identify unlabeled toolbar icons.',
+			},
+			browser_session=agent.browser_session,
+		)
+		assert not res1.error
+		run1 = executor.runs[-1]
+		assert run1.vision is True and run1.vision_source == 'planner'
+
+		ed_node = _make_node('div', node_id=501, attrs={'contenteditable': 'true'}, rect=(10, 50, 300, 120))
+		icon_cands = [
+			Candidate(
+				key=str(600 + i),
+				kind='element',
+				index=600 + i,
+				role='button',
+				name='',
+				context={'unlabeled': 'icon'},
+			)
+			for i in range(3)
+		]
+		executor._last_rich_text_field = service._TypedField(('t1', 1.0, current_url['value']), ed_node)
+		executor._last_rich_text_format = 'bold="Draft1"'
+		executor.last_observation = Observation(
+			step=1,
+			url=current_url['value'],
+			title='Draft 1',
+			scroll={'y': 0},
+			visible_text='Draft 1',
+			links=[],
+			candidates={
+				'TYPE_TEXT': [
+					Candidate(key='501', kind='element', index=501, role='textbox', name='正文', editable=True, rich_text=True)
+				],
+				'CLICK': icon_cands,
+			},
+			tabs=[],
+			can_go_back=False,
+			is_pdf=False,
+			state_error=None,
+			fingerprint='draft1',
+		)
+		run1.status = 'handed_back'
+		run1.handback = Handback(reason='step_done', detail='done', step=1, fingerprint='draft1')
+
+		# Same hash route with omitted screenshot_required: must stay text-only (no carryover) while keeping draft state.
+		res2 = await agent.tools.registry.execute_action(
+			'delegate_subgoal',
+			{
+				'objective': '给草稿一追加落款',
+				'completion': '落款已追加',
+				'reason': '继续在当前草稿追加文字',
+			},
+			browser_session=agent.browser_session,
+		)
+		assert not res2.error
+		run2 = executor.runs[-1]
+		assert run2.vision is False and run2.vision_source is None
+		assert executor._last_rich_text_field is not None
+		assert executor._last_rich_text_format == 'bold="Draft1"'
+
+		run2.status = 'handed_back'
+		run2.handback = Handback(reason='step_done', detail='done', step=2, fingerprint='draft1b')
+
+		# Switching SPA hash route (#/draft/1 -> #/draft/2): must stay text-only AND reset prior draft's rich-text cache.
+		current_url['value'] = 'https://example.org/editor#/draft/2'
+		res3 = await agent.tools.registry.execute_action(
+			'delegate_subgoal',
+			{
+				'objective': '查看草稿二正文',
+				'completion': '已读取草稿二内容',
+				'reason': '切换到另一份草稿',
+			},
+			browser_session=agent.browser_session,
+		)
+		assert not res3.error
+		run3 = executor.runs[-1]
+		assert run3.vision is False and run3.vision_source is None
+		assert executor._last_rich_text_field is None
+		assert executor._last_rich_text_format is None
+	finally:
+		await agent.eventbus.stop(clear=True, timeout=3)
+		await executor.aclose()
+
+
+@pytest.mark.parametrize(
+	('replacement', 'dom_values', 'should_succeed'),
+	[
+		('第一行\n第二行', ['第一行 第二行', '第一行 第二行'], False),
+		('第一行\n第二行', ['第一行第二行', '第一行第二行'], False),
+		('第一行\n第二行', ['第一行第二行', '第一行\n\n第二行\n'], True),
+		('a b\nc d', ['\u200ba\xa0b\nc d', 'a\xa0b\n\nc  d'], True),
+		('', ['\u200b', '\n'], True),
+		('   ', ['', ''], False),
+	],
+	ids=[
+		'newline-collapsed-to-space-rejected',
+		'newline-dropped-rejected',
+		'paragraph-block-newlines-accepted',
+		'zwsp-and-nbsp-within-lines-accepted',
+		'empty-clear-with-empty-paragraph-accepted',
+		'whitespace-only-cleared-to-empty-rejected',
+	],
+)
+async def test_replace_rich_text_preserves_line_breaks_and_rejects_collapsed_lines(replacement, dom_values, should_succeed):
+	from unittest.mock import AsyncMock
+
+	from browser_use.browser import BrowserSession
+	from browser_use.browser.views import BrowserError
+	from browser_use.browser.watchdogs.default_action_watchdog import DefaultActionWatchdog
+
+	send = SimpleNamespace(
+		Input=SimpleNamespace(dispatchKeyEvent=AsyncMock(), insertText=AsyncMock()),
+		Runtime=SimpleNamespace(
+			callFunctionOn=AsyncMock(
+				side_effect=[
+					{'result': {'value': 8}},
+					{'result': {'value': dom_values}},
+				]
+			)
+		),
+	)
+	cdp = SimpleNamespace(cdp_client=SimpleNamespace(send=send), session_id='sid')
+	browser = BrowserSession()
+	watchdog = DefaultActionWatchdog(browser_session=browser, event_bus=browser.event_bus)
+
+	if should_succeed:
+		assert await watchdog._replace_rich_text('obj-1', cdp, replacement, 2) == 8
+	else:
+		with pytest.raises(BrowserError, match='complete replacement text'):
+			await watchdog._replace_rich_text('obj-1', cdp, replacement, 2)

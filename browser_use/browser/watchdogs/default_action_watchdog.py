@@ -2279,14 +2279,21 @@ class DefaultActionWatchdog(BaseWatchdog):
 		)
 		values = after.get('result', {}).get('value', [])
 
-		# Chromium may encode typed spaces as nonbreaking spaces or insert block newlines in multi-paragraph editors.
-		def _norm_ws(value: str) -> str:
-			return ' '.join(re.sub(r'[\u200b-\u200d\ufeff]', '', value.replace('\xa0', ' ')).split())
+		# Chromium may encode typed spaces as nonbreaking spaces or insert block newlines in multi-paragraph editors,
+		# but must not silently collapse requested line breaks into spaces.
+		def _norm_lines(value: str) -> list[str]:
+			cleaned = re.sub(r'[\u200b-\u200d\ufeff]', '', value.replace('\r\n', '\n').replace('\r', '\n').replace('\xa0', ' '))
+			return [line for raw in cleaned.split('\n') if (line := re.sub(r'[ \t]+', ' ', raw).strip())]
 
-		expected = text.replace('\r\n', '\n').replace('\xa0', ' ')
-		expected_norm = _norm_ws(expected)
+		expected = text.replace('\r\n', '\n').replace('\r', '\n').replace('\xa0', ' ')
+		expected_lines = _norm_lines(expected)
+		allow_line_match = bool(expected_lines) or expected == ''
 		if not any(
-			isinstance(value, str) and (value.replace('\xa0', ' ') == expected or _norm_ws(value) == expected_norm)
+			isinstance(value, str)
+			and (
+				value.replace('\r\n', '\n').replace('\r', '\n').replace('\xa0', ' ') == expected
+				or (allow_line_match and _norm_lines(value) == expected_lines)
+			)
 			for value in values
 		):
 			raise BrowserError('The editable target did not keep the complete replacement text.')

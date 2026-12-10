@@ -15,7 +15,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from browser_use.agent.jev import decision, diagnostics, pruning, rules, scroll_regions, state
@@ -135,6 +135,11 @@ def _can_check_scroll_content(effect: ScrollEffect, before: Observation, after: 
 	):
 		return False
 	return True
+
+
+def _rich_text_url_key(url: str) -> str:
+	parts = urlsplit(url)
+	return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, parts.query, parts.fragment))
 
 
 @dataclass
@@ -620,27 +625,11 @@ class JevExecutor:
 		smart = params if policy == 'smart' and isinstance(params, DelegateSubgoalParamsSmart) else None
 		declared = smart.screenshot_required if smart else None
 		reason = smart.screenshot_reason if smart else None
-		source: Literal['policy', 'planner', 'carryover', 'auto'] | None = None
+		source: Literal['policy', 'planner'] | None = None
 		if policy == 'always':
 			source = 'policy'
 		elif declared is True:
 			source = 'planner'
-		elif (
-			policy == 'smart'
-			and declared is None
-			and self._vision_disabled is None
-			and previous is not None
-			and previous.vision
-			and params.start_url is None
-			and params.start_tab is None
-			and self.last_observation is not None
-			and any(c.rich_text for c in self.last_observation.candidates.get('TYPE_TEXT', ()))
-			and (
-				self._last_rich_text_field is not None
-				or sum(1 for c in self.last_observation.candidates.get('CLICK', ()) if c.context.get('unlabeled') == 'icon') >= 3
-			)
-		):
-			source = 'carryover'
 		if (
 			previous
 			and previous.handback
@@ -709,8 +698,6 @@ class JevExecutor:
 			if error:
 				return ActionResult(error=error)
 		url = await browser_session.get_current_page_url()
-		if source == 'carryover' and previous is not None and rules.document_key(previous.start_url) != rules.document_key(url):
-			source = None
 		run = SubgoalRun(
 			id=run_id,
 			params=params,
@@ -731,7 +718,17 @@ class JevExecutor:
 		self.runs.append(run)
 		self._last_candidate_limit_omitted = 0
 		self._selected_field = None
-		if previous is None or rules.document_key(previous.start_url) != rules.document_key(url):
+		prev_rt_url = (
+			self._last_rich_text_field.document[2]
+			if self._last_rich_text_field is not None
+			else (previous.start_url if previous is not None else None)
+		)
+		if (
+			previous is None
+			or params.start_tab is not None
+			or prev_rt_url is None
+			or _rich_text_url_key(prev_rt_url) != _rich_text_url_key(url)
+		):
 			self._last_rich_text_format = None
 			self._last_rich_text_field = None
 		previous_reason = previous.handback.reason if previous and previous.handback else None
@@ -831,6 +828,7 @@ class JevExecutor:
 			captured = state.captured_document(self._routed_observation) if self._routed_observation is not None else None
 			same_rt_doc = (
 				state.same_document_instance(rt_field.document, captured)
+				and _rich_text_url_key(rt_field.document[2]) == _rich_text_url_key(captured[2])
 				if captured is not None
 				else await state.same_live_document(self.agent.browser_session, rt_field.document)
 			)
@@ -2007,7 +2005,11 @@ class JevExecutor:
 		preferred_rt: tuple[str, int] | None = None
 		if self._last_rich_text_field is not None:
 			captured_doc = state.captured_document(browser_state_summary)
-			if captured_doc is not None and state.same_document_instance(self._last_rich_text_field.document, captured_doc):
+			if (
+				captured_doc is not None
+				and state.same_document_instance(self._last_rich_text_field.document, captured_doc)
+				and _rich_text_url_key(self._last_rich_text_field.document[2]) == _rich_text_url_key(captured_doc[2])
+			):
 				preferred_rt = (
 					self._last_rich_text_field.node.target_id,
 					self._last_rich_text_field.node.backend_node_id,

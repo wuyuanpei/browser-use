@@ -1477,3 +1477,55 @@ async def test_snapshot_js_skips_malformed_anchor_href(httpserver: HTTPServer, t
 		assert urls == ['https://example.com/ok']
 	finally:
 		await session.kill()
+
+
+async def test_snapshot_js_icon_markup_and_nearby_description_avoid_treewalker_callbacks(httpserver: HTTPServer, tmp_path: Path):
+	from browser_use.benchmark.engine import READ_STATE, _BoundBrowser
+	from browser_use.browser import BrowserProfile, BrowserSession
+
+	snapshot_src = Path(READ_STATE_PATH := Path(__file__).parents[2] / 'browser_use' / 'benchmark' / 'snapshot.js').read_text(
+		encoding='utf-8'
+	)
+	assert READ_STATE_PATH.is_file()
+	assert 'acceptNode(' not in snapshot_src
+
+	httpserver.expect_request('/favicon.ico').respond_with_data('', status=204)
+	httpserver.expect_request('/icons-and-nearby').respond_with_data(
+		'<!doctype html><html><body>'
+		'<section>'
+		'<div>'
+		'<div id="star-card" role="button" tabindex="0" style="display:flex;align-items:center;gap:40px;padding:12px;width:320px">'
+		'<svg width="16" height="16" viewBox="0 0 16 16" aria-label="star-icon"><path d="M0 0h16v16z"/></svg>'
+		'<span>Star card</span>'
+		'<button type="button" style="margin-left:auto"><svg width="16" height="16" viewBox="0 0 16 16" aria-label="nested-icon"><path d="M0 0h8v8z"/></svg></button>'
+		'</div>'
+		'</div>'
+		'<div>'
+		'<span>Price note</span>'
+		'<span hidden>Hidden text</span>'
+		'<script>window.__ignored = 1;</script>'
+		'<button id="plain-btn" type="button" style="width:24px;height:24px"></button>'
+		'</div>'
+		'</section>'
+		'</body></html>',
+		content_type='text/html; charset=utf-8',
+	)
+	session = BrowserSession(browser_profile=BrowserProfile(headless=True, user_data_dir=str(tmp_path / 'profile')))
+	await session.start()
+	try:
+		await session.navigate_to(httpserver.url_for('/icons-and-nearby'))
+		cdp = await session.get_or_create_cdp_session()
+		raw = await cdp.cdp_client.send.Runtime.evaluate(
+			params={'expression': READ_STATE, 'returnByValue': True, 'awaitPromise': True},
+			session_id=cdp.session_id,
+		)
+		page = _BoundBrowser._evaluation_value(dict(raw))
+		assert isinstance(page, dict)
+		actions = page['actions']
+		star_action = next(a for a in actions if 'star-icon' in (a.get('label') or ''))
+		assert 'nested-icon' not in (star_action.get('label') or '')
+		plain_action = next(a for a in actions if 'Price note' in (a.get('label') or ''))
+		assert 'Hidden text' not in (plain_action.get('label') or '')
+		assert '__ignored' not in (plain_action.get('label') or '')
+	finally:
+		await session.kill()

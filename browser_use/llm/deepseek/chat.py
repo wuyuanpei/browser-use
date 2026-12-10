@@ -227,12 +227,15 @@ class ChatDeepSeek(BaseChatModel):
 				msg = resp.choices[0].message
 				if not msg.tool_calls:
 					content = msg.content if isinstance(msg.content, str) else ''
-					if output_format is not None and content.strip():
-						salvaged = self._salvage_json_output(content, output_format)
-						if salvaged is not None:
-							return ChatInvokeCompletion(completion=salvaged, usage=self._get_usage(resp))
+					if output_format is not None:
+						if content.strip():
+							salvaged = self._salvage_json_output(content, output_format)
+							if salvaged is not None:
+								return ChatInvokeCompletion(completion=salvaged, usage=self._get_usage(resp))
 						raise ModelOutputFormatError(
-							'Expected tool_calls in response but got text content',
+							'Expected tool_calls in response but got text content'
+							if content.strip()
+							else 'Expected tool_calls in response but got none',
 							model=self.name,
 							raw_text=content,
 							finish_reason=getattr(resp.choices[0], 'finish_reason', None),

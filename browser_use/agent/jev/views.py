@@ -278,6 +278,9 @@ class ScrollObservation(JevModel):
 	center_y: float | None = None
 	center_embedded: bool = False
 	center_embedded_opaque: bool = False
+	center_embedded_scrollable: bool = False
+	center_embedded_can_scroll_down: bool = False
+	center_embedded_can_scroll_up: bool = False
 	page_suppressed: bool = False
 	# Selector index -> (target, frame, backend node, scrollTop).
 	indexed: dict[int, tuple[str, str | None, int, float]] = Field(default_factory=dict)
@@ -396,6 +399,7 @@ class SubgoalRun(JevModel):
 	start_site: str | None  # registrable_domain(start_url), None for non-http pages
 	actions: list[ActionRecord] = Field(default_factory=list)
 	start_lines: list[str] | None = Field(default=None, exclude=True)
+	start_editor_format: str | None = Field(default=None, exclude=True)
 	new_text: list[str] = Field(default_factory=list)
 	applied: bool = False  # any applied action in this run
 	no_effect_streak: int = 0
@@ -514,6 +518,8 @@ class Observation(JevModel):
 	is_pdf: bool
 	state_error: str | None
 	unselectable_options: int = 0  # options left out because no unique select_dropdown text exists (D30)
+	editor_format: str | None = Field(default=None, exclude=True)
+	editor_format_node: tuple[str, int] | None = Field(default=None, exclude=True)
 	fingerprint: str  # 5.9
 
 

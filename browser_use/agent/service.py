@@ -8,7 +8,7 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from copy import copy
-from dataclasses import is_dataclass, replace
+from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 from urllib.parse import urlparse
@@ -432,13 +432,48 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			if active_jev.mode == 'isolated':
 				max_actions_per_step = 1
 			if active_jev.planner_max_tokens is not None and getattr(self.llm, 'max_tokens', False) is None:
-				patched_ainvoke = getattr(self.llm, '__dict__', {}).get('ainvoke')
-				if is_dataclass(self.llm) and not isinstance(self.llm, type):
-					self.llm = cast(BaseChatModel, replace(self.llm, max_tokens=active_jev.planner_max_tokens))
-				elif isinstance(self.llm, BaseModel):
-					self.llm = cast(BaseChatModel, self.llm.model_copy(update={'max_tokens': active_jev.planner_max_tokens}))
-				if patched_ainvoke is not None:
-					object.__setattr__(self.llm, 'ainvoke', patched_ainvoke)
+				caller_llm = self.llm
+				cap = active_jev.planner_max_tokens
+				caller_dict = getattr(caller_llm, '__dict__', {})
+				patched_ainvoke = caller_dict.get('ainvoke')
+				cloned: BaseChatModel | None = None
+				declared_fields: set[str] = set()
+				if is_dataclass(caller_llm) and not isinstance(caller_llm, type):
+					cloned = cast(BaseChatModel, replace(caller_llm, max_tokens=cap))
+					declared_fields = {f.name for f in fields(caller_llm)}
+				elif isinstance(caller_llm, BaseModel):
+					cloned = cast(BaseChatModel, caller_llm.model_copy(update={'max_tokens': cap}))
+					declared_fields = set(type(caller_llm).model_fields.keys())
+				if cloned is not None:
+					for attr_name, attr_val in caller_dict.items():
+						if attr_name in ('max_tokens', 'ainvoke') or attr_name in declared_fields:
+							continue
+						object.__setattr__(cloned, attr_name, attr_val)
+					if patched_ainvoke is not None:
+
+						async def _capped_ainvoke(
+							*args: Any,
+							_caller: Any = caller_llm,
+							_patched: Any = patched_ainvoke,
+							_cap: int = cap,
+							**kwargs: Any,
+						) -> Any:
+							prev_max_tokens = getattr(_caller, 'max_tokens', None)
+							changed = prev_max_tokens is None
+							if changed:
+								object.__setattr__(_caller, 'max_tokens', _cap)
+							try:
+								return await _patched(*args, **kwargs)
+							finally:
+								if changed and getattr(_caller, 'max_tokens', None) == _cap:
+									object.__setattr__(_caller, 'max_tokens', prev_max_tokens)
+
+						object.__setattr__(cloned, 'ainvoke', _capped_ainvoke)
+					self.llm = cloned
+					if page_extraction_llm is caller_llm:
+						page_extraction_llm = cloned
+					if judge_llm is caller_llm:
+						judge_llm = cloned
 			self._log_jev_settings(active_jev, max_actions_per_step)
 
 		self.settings = AgentSettings(
@@ -474,7 +509,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		# Token cost service
 		self.token_cost_service = TokenCost(include_cost=calculate_cost, pricing_url=pricing_url)
-		self.token_cost_service.register_llm(llm)
+		self.token_cost_service.register_llm(self.llm)
 		self.token_cost_service.register_llm(page_extraction_llm)
 		self.token_cost_service.register_llm(judge_llm)
 		if self.settings.message_compaction and self.settings.message_compaction.compaction_llm:
@@ -563,7 +598,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		planner_include_attributes = self.settings.include_attributes
 		planner_include_image_src = True
 		if active_jev is not None and active_jev.prune_planner_dom_attributes:
-			base_attrs = self.settings.include_attributes or DEFAULT_INCLUDE_ATTRIBUTES
+			base_attrs = (
+				DEFAULT_INCLUDE_ATTRIBUTES if self.settings.include_attributes is None else self.settings.include_attributes
+			)
 			planner_include_attributes = [attr for attr in base_attrs if attr != 'id']
 			planner_include_image_src = False
 
@@ -580,7 +617,12 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				model_name=self.llm.model,
 				jev_mode=active_jev.mode if active_jev is not None and active_jev.mode != 'off' else None,
 				jev_screenshot_policy=active_jev.screenshot_policy if active_jev is not None else 'off',
-				jev_compact_output=bool(active_jev is not None and active_jev.compact_planner_output),
+				jev_compact_output=bool(
+					not self.settings.flash_mode
+					and self.settings.use_thinking
+					and active_jev is not None
+					and active_jev.compact_planner_output
+				),
 			).get_system_message(),
 			file_system=self.file_system,
 			state=self.state.message_manager_state,

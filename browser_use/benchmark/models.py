@@ -260,7 +260,7 @@ def runtime_settings(
 		raise ValueError('jev_latency_bundle must be off or phase1')
 	latency_bundle = cast(JevLatencyBundle, raw_bundle)
 	try:
-		default_max_tokens = '2048' if latency_bundle != 'off' else '4096'
+		default_max_tokens = '2048' if (jev is not None and latency_bundle != 'off') else '4096'
 		max_tokens = int(os.getenv('PLANNER_MAX_TOKENS') or default_max_tokens)
 		if max_tokens <= 0:
 			raise ValueError()

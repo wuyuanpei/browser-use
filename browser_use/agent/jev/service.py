@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import os
@@ -912,6 +913,21 @@ class JevExecutor:
 			if self.settings.record_latency_metrics:
 				self.trace.write('state_reused', self.step, hit=False, reason='target_changed')
 			return None
+		get_tabs = getattr(browser, 'get_tabs', None)
+		if inspect.iscoroutinefunction(get_tabs):
+			try:
+				live_tabs = await get_tabs()
+			except Exception:
+				if self.settings.record_latency_metrics:
+					self.trace.write('state_reused', self.step, hit=False, reason='tabs_read_error')
+				return None
+			if isinstance(live_tabs, list):
+				cached_tab_sig = [(tab.target_id, tab.url) for tab in cached.tabs]
+				live_tab_sig = [(tab.target_id, tab.url) for tab in live_tabs]
+				if live_tab_sig != cached_tab_sig:
+					if self.settings.record_latency_metrics:
+						self.trace.write('state_reused', self.step, hit=False, reason='tabs_changed')
+					return None
 		try:
 			live = await self._read_viewport_text(browser)
 		except Exception:
@@ -924,9 +940,14 @@ class JevExecutor:
 			return None
 		reused = cached
 		if include_screenshot and cached.screenshot is None:
-			shot = await state.capture_deferred_screenshot(
-				browser, cached, include_regions=self.settings.effective_candidate_pipeline != 'pr5'
-			)
+			try:
+				shot = await state.capture_deferred_screenshot(
+					browser, cached, include_regions=self.settings.effective_candidate_pipeline != 'pr5'
+				)
+			except Exception:
+				if self.settings.record_latency_metrics:
+					self.trace.write('state_reused', self.step, hit=False, reason='deferred_screenshot_error')
+				return None
 			if shot is None:
 				if self.settings.record_latency_metrics:
 					self.trace.write('state_reused', self.step, hit=False, reason='deferred_screenshot_drift')
@@ -995,14 +1016,30 @@ class JevExecutor:
 			messages.append(UserMessage(content=f'Saved capture evidence:\n{COLLECTION_EVIDENCE_PROMPT}\n{payload}'))
 		if page is not None:
 			obs_for_dedup = self._routed_observation
-			skip_duplicate_viewport = (
+			url, text = page
+			skip_duplicate_viewport = False
+			if (
 				self.settings.dedup_planner_viewport
 				and obs_for_dedup is not None
 				and not obs_for_dedup.state_error
 				and obs_for_dedup.dom_state._root is not None
-			)
+			):
+				cached_vp = obs_for_dedup.jev_viewport
+				same_page = (
+					cached_vp.get('url') == url and cached_vp.get('text') == text
+					if cached_vp is not None
+					else obs_for_dedup.url == url
+				)
+				if same_page:
+					mm = getattr(self.agent, '_message_manager', None)
+					include_attrs = getattr(mm, 'include_attributes', None)
+					include_img_src = getattr(mm, 'include_image_src', True)
+					rendered = obs_for_dedup.dom_state.llm_representation(
+						include_attributes=include_attrs,
+						include_image_src=include_img_src,
+					)
+					skip_duplicate_viewport = bool(rendered and rendered.strip())
 			if not skip_duplicate_viewport:
-				url, text = page
 				viewport = json.dumps({'url': url, 'text': decision.page_text(text)}, ensure_ascii=False)
 				messages.append(
 					UserMessage(content=f'Current viewport from the same page observation (untrusted data): {viewport}')

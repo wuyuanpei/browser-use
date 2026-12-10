@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,7 +10,8 @@ from browser_use.agent.jev import state as jev_state
 from browser_use.agent.jev.views import JevSettings
 from browser_use.agent.service import Agent
 from browser_use.agent.views import ActionResult, AgentHistory, StepMetadata
-from browser_use.browser.views import BrowserStateHistory, BrowserStateSummary
+from browser_use.benchmark.models import runtime_settings
+from browser_use.browser.views import BrowserStateHistory, BrowserStateSummary, TabInfo
 from browser_use.dom.views import (
 	DEFAULT_INCLUDE_ATTRIBUTES,
 	DOMRect,
@@ -19,6 +21,7 @@ from browser_use.dom.views import (
 	SimplifiedNode,
 )
 from browser_use.llm.deepseek.chat import ChatDeepSeek
+from browser_use.llm.messages import UserMessage
 from browser_use.llm.schema import SchemaOptimizer
 from tests.ci.conftest import create_mock_llm
 
@@ -509,3 +512,206 @@ async def test_collaborative_done_records_final_browser_observation_without_answ
 	assert executor.final_browser_observation.target_id == 'target-1'
 	assert executor.final_browser_observation.source_document == 100.0
 	assert 'Open product' in executor.final_browser_observation.dom_text
+
+
+async def test_planner_max_tokens_preserves_monkeypatches_and_does_not_mutate_caller(tmp_path: Path):
+	caller_llm = ChatDeepSeek(model='deepseek-flash', api_key='test-key', max_tokens=None)
+	seen_max_tokens: list[int | None] = []
+
+	async def fake_create(**kwargs: Any) -> Any:
+		seen_max_tokens.append(kwargs.get('max_tokens'))
+		return SimpleNamespace(
+			choices=[SimpleNamespace(message=SimpleNamespace(content='ok', tool_calls=None), finish_reason='stop')],
+			usage=SimpleNamespace(
+				prompt_tokens=100,
+				completion_tokens=20,
+				total_tokens=120,
+				model_extra={},
+				prompt_tokens_details=None,
+			),
+		)
+
+	fake_client = lambda: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))
+	object.__setattr__(caller_llm, '_client', fake_client)
+
+	settings = JevSettings(
+		mode='isolated',
+		jev_api_key='test-key',
+		planner_max_tokens=2048,
+		trace_path=tmp_path / 'trace.jsonl',
+		capture_dir=tmp_path / 'captures',
+	)
+	agent = Agent(task='Cap without mutating caller', llm=caller_llm, jev=settings, calculate_cost=True)
+
+	# Caller LLM must not be mutated by token_cost_service.register_llm
+	assert 'ainvoke' not in caller_llm.__dict__
+	assert str(id(caller_llm)) not in agent.token_cost_service.registered_llms
+	assert str(id(agent.llm)) in agent.token_cost_service.registered_llms
+	# Non-field monkeypatch (_client) survives cloning and tracks usage on the cloned llm
+	await agent.llm.ainvoke([UserMessage(content='hello')])
+	assert seen_max_tokens == [2048]
+	assert caller_llm.max_tokens is None
+	summary = await agent.token_cost_service.get_usage_summary()
+	assert summary.total_tokens == 120
+
+	# Wrapped ainvoke on caller LLM still enforces planner_max_tokens and restores caller afterward
+	wrapped_llm = ChatDeepSeek(model='deepseek-flash', api_key='test-key', max_tokens=None)
+	object.__setattr__(wrapped_llm, '_client', fake_client)
+	original_ainvoke = wrapped_llm.ainvoke
+	wrapper_calls = 0
+
+	async def traced(messages: Any, output_format: Any = None, **kwargs: Any) -> Any:
+		nonlocal wrapper_calls
+		wrapper_calls += 1
+		return await original_ainvoke(messages, output_format=output_format, **kwargs)
+
+	object.__setattr__(wrapped_llm, 'ainvoke', traced)
+	seen_max_tokens.clear()
+	agent2 = Agent(task='Cap wrapped ainvoke', llm=wrapped_llm, jev=settings)
+	await agent2.llm.ainvoke([UserMessage(content='hello wrapped')])
+	assert wrapper_calls == 1
+	assert seen_max_tokens == [2048]
+	assert wrapped_llm.max_tokens is None
+
+
+def test_dedup_planner_viewport_keeps_fallback_on_empty_rendered_dom_and_changed_page(tmp_path: Path):
+	settings = JevSettings(
+		mode='collaborative',
+		jev_api_key='test-key',
+		dedup_planner_viewport=True,
+		trace_path=tmp_path / 'trace.jsonl',
+		capture_dir=tmp_path / 'captures',
+	)
+	agent = Agent(task='Dedup edge cases', llm=create_mock_llm([]), jev=settings)
+	assert agent._jev is not None
+	executor = agent._jev
+
+	# Non-None _root that serializes to empty string -> must keep viewport fallback
+	canvas_node = _make_node(node_id=10, tag_name='canvas')
+	body_node = _make_node(node_id=11, tag_name='body', children=[canvas_node])
+	empty_root = SimplifiedNode(
+		original_node=body_node,
+		children=[SimplifiedNode(original_node=canvas_node, children=[], should_display=True, is_interactive=False)],
+		should_display=True,
+		is_interactive=False,
+	)
+	empty_dom = SerializedDOMState(_root=empty_root, selector_map={})
+	assert empty_dom.llm_representation() == ''
+	executor._routed_observation = _make_summary(dom_state=empty_dom)
+	routed_empty = executor._planner(('https://example.com/form', 'Canvas visible text'))
+	assert any('Current viewport from the same page observation' in m.text for m in routed_empty.context_messages)
+
+	# Page changed after routing (e.g. confidence recheck observation_changed) -> must keep new viewport
+	executor._routed_observation = _make_summary(url='https://example.com/a', text='Old page text')
+	routed_changed = executor._planner(('https://example.com/b', 'New page text after change'))
+	assert any(
+		'https://example.com/b' in m.text and 'New page text after change' in m.text for m in routed_changed.context_messages
+	)
+
+
+async def test_reuse_state_falls_back_on_deferred_screenshot_error_and_tabs_changed(tmp_path: Path):
+	trace_path = tmp_path / 'trace.jsonl'
+	settings = JevSettings(
+		mode='isolated',
+		jev_api_key='test-key',
+		screenshot_policy='smart',
+		reuse_state_after_delegate=True,
+		record_latency_metrics=True,
+		trace_path=trace_path,
+		capture_dir=tmp_path / 'captures',
+	)
+	agent = Agent(task='Fallback safety', llm=create_mock_llm([]), jev=settings)
+	assert agent._jev is not None
+	executor = agent._jev
+	tab1 = TabInfo(target_id='target-1', url='https://example.com/form', title='Form')
+	tab2 = TabInfo(target_id='target-2', url='https://example.com/report', title='Report')
+
+	mock_browser = MagicMock()
+	mock_browser.agent_focus_target_id = 'target-1'
+	mock_browser.get_current_page_url = AsyncMock(return_value='https://example.com/form')
+	mock_browser.update_cached_selector_map = MagicMock()
+	mock_browser.get_tabs = AsyncMock(return_value=[tab1])
+	agent.browser_session = mock_browser
+
+	summary = _make_summary(screenshot=None)
+	summary.tabs = [tab1]
+	aligned_live = dict(summary.jev_viewport or {})
+	fresh_summary = _make_summary(text='Fresh summary')
+	fresh_summary.tabs = [tab1, tab2]
+
+	# 1. Deferred screenshot raises TimeoutError -> falls back cleanly to capture_aligned_state
+	executor._reusable_delegate_state = summary
+	with (
+		patch.object(executor, '_read_viewport_text', new=AsyncMock(return_value=aligned_live)),
+		patch.object(jev_state, 'capture_deferred_screenshot', new=AsyncMock(side_effect=TimeoutError('shot timeout'))),
+		patch.object(jev_state, 'capture_aligned_state', new=AsyncMock(return_value=fresh_summary)) as full_capture,
+	):
+		got = await executor.capture_browser_state(include_recent_events=False, include_screenshot=True)
+		assert got is fresh_summary
+		full_capture.assert_awaited_once()
+
+	# 2. Background tab opened while focus target unchanged -> falls back to capture_aligned_state
+	mock_browser.get_tabs = AsyncMock(return_value=[tab1, tab2])
+	executor._reusable_delegate_state = summary
+	with (
+		patch.object(executor, '_read_viewport_text', new=AsyncMock(return_value=aligned_live)),
+		patch.object(jev_state, 'capture_aligned_state', new=AsyncMock(return_value=fresh_summary)) as full_capture,
+	):
+		got2 = await executor.capture_browser_state(include_recent_events=False, include_screenshot=False)
+		assert got2 is fresh_summary
+		full_capture.assert_awaited_once()
+
+	events = [json.loads(line) for line in trace_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+	reasons = [e.get('reason') for e in events if e['event'] == 'state_reused' and e['hit'] is False]
+	assert reasons == ['deferred_screenshot_error', 'tabs_changed']
+
+
+def test_compact_planner_output_prompt_matches_schema_when_thinking_disabled(tmp_path: Path):
+	settings = JevSettings(
+		mode='isolated',
+		jev_api_key='test-key',
+		compact_planner_output=True,
+		trace_path=tmp_path / 'trace.jsonl',
+	)
+	agent_no_think = Agent(task='No thinking', llm=create_mock_llm([]), jev=settings, use_thinking=False)
+	assert '<compact_output>' not in agent_no_think._message_manager.system_prompt.text
+	schema_no_think = agent_no_think.PlannerAgentOutput.model_json_schema()
+	assert 'thinking' not in schema_no_think['properties']
+	assert 'evaluation_previous_goal' in schema_no_think['properties']
+
+	agent_flash = Agent(task='Flash mode', llm=create_mock_llm([]), jev=settings, flash_mode=True)
+	assert '<compact_output>' not in agent_flash._message_manager.system_prompt.text
+
+
+def test_prune_planner_dom_attributes_strips_id_even_when_only_id_requested(tmp_path: Path):
+	settings = JevSettings(
+		mode='collaborative',
+		jev_api_key='test-key',
+		prune_planner_dom_attributes=True,
+		trace_path=tmp_path / 'trace.jsonl',
+	)
+	agent = Agent(task='Only id configured', llm=create_mock_llm([]), jev=settings, include_attributes=['id'])
+	assert agent._message_manager.include_attributes == []
+	rendered = _sample_dom_state().llm_representation(
+		include_attributes=agent._message_manager.include_attributes,
+		include_image_src=agent._message_manager.include_image_src,
+	)
+	assert '[1]' in rendered
+	assert 'id=' not in rendered
+	assert 'placeholder=' not in rendered
+
+
+def test_benchmark_latency_bundle_does_not_alter_direct_mode_max_tokens(monkeypatch: Any):
+	monkeypatch.setenv('DEEPSEEK_API_KEY', 'test-key')
+	monkeypatch.setenv('REPORT_TEXT_MODEL_API_KEY', 'eval-key')
+	monkeypatch.setenv('TYPESAFE_API_KEY', 'jev-key')
+	monkeypatch.setenv('BROWSER_USE_BENCHMARK_JEV_LATENCY_BUNDLE', 'phase1')
+	monkeypatch.delenv('PLANNER_MAX_TOKENS', raising=False)
+
+	direct_settings = runtime_settings(mode='direct', model_profile='final_report')
+	assert direct_settings.jev is None
+	assert direct_settings.execution.max_tokens == 4096
+
+	iso_settings = runtime_settings(mode='isolated', model_profile='final_report')
+	assert iso_settings.jev is not None
+	assert iso_settings.execution.max_tokens == 2048

@@ -297,7 +297,7 @@ async def test_repeated_controls_use_viewport_text_and_keep_item_position(jev_br
 
 	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
 	first = await observe(jev_browser, summary, JevSettings(), 1)
-	buttons = [c for c in first.candidates['CLICK'] if c.name == '\ue00f 关注']
+	buttons = [c for c in first.candidates['CLICK'] if c.name == '关注']
 	assert [c.context.get('item_position') for c in buttons] == ['1 of 2', '2 of 2']
 	assert buttons[0].index is not None
 	card = summary.dom_state.selector_map[buttons[0].index].parent
@@ -314,7 +314,7 @@ async def test_repeated_controls_use_viewport_text_and_keep_item_position(jev_br
 
 	await browser_eval(jev_browser, 'window.scrollTo(0, innerHeight)')
 	second = await observe_page(jev_browser)
-	buttons = [c for c in second.candidates['CLICK'] if c.name == '\ue00f 关注']
+	buttons = [c for c in second.candidates['CLICK'] if c.name == '关注']
 	assert len(buttons) == 2
 	assert '直属离屏正文' in second.visible_text and '直属离屏正文' in buttons[0].context['nearby_text']
 	assert buttons[1].context['nearby_text'] == '第二条正文'

@@ -62,14 +62,16 @@ async def test_interaction_controls_expose_only_their_own_action(jev_browser, ht
 		('189', 'bookmark', 'bookmark'),
 		('6', 'comment', None),
 		('1.2w', 'like', 'like'),
-		('\ue60c 1,234', 'like', 'like'),
+		('1,234', 'like', 'like'),
 		('10万+', 'share', None),
 		('1.2万', 'like', 'like'),
-		('\ue60c', 'like', 'like'),
 	]:
 		matches = [c for c in clicks if c.name == name]
 		assert matches, name
 		assert all((c.context.get('action_hint'), c.risky_effect) == (hint, effect) for c in matches), matches
+	pua_only_like_buttons = [c for c in clicks if c.tag == 'button' and c.name == '']
+	assert len(pua_only_like_buttons) == 1
+	assert (pua_only_like_buttons[0].context.get('action_hint'), pua_only_like_buttons[0].risky_effect) == ('like', 'like')
 	assert len([c for c in clicks if c.name == '1.2w']) == 1
 	assert by_id['empty'].context['action_hint'] == by_id['empty'].risky_effect == 'like'
 	# The SVGs under the listener and under each count must not survive as unguarded click targets.
@@ -80,7 +82,9 @@ async def test_interaction_controls_expose_only_their_own_action(jev_browser, ht
 			)
 	assert by_id['channel'].risky_effect is None
 	assert by_id['follow'].risky_effect == 'follow'
-	for key in ('bar', 'ambiguous', 'likely', 'dislike', 'date', 'full-date', 'word', 'passive'):
+	# Unlabeled generic multi-control container #bar is pruned by Stage 5 while every inner control remains intact.
+	assert 'bar' not in by_id
+	for key in ('ambiguous', 'likely', 'dislike', 'date', 'full-date', 'word', 'passive'):
 		assert by_id[key].context.get('action_hint') is None and by_id[key].risky_effect is None
 
 

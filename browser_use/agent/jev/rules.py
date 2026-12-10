@@ -27,6 +27,7 @@ _EFFECT_LABELS = {
 	'booking': ('确认预订', '预订', 'confirm booking', 'book now', 'reserve'),
 }
 _SETTING_NAME = re.compile(r'(?:(?:启用|开启|停用|禁用).+功能|(?:enable|disable) .+)')
+_DELETE_NON_DESTRUCTIVE = re.compile(r'^删除线(?:$|[\s(\[（【:：\-_/·•a-zA-Z]|样式|格式|效果|快捷|按钮)')
 SEND_EFFECTS = frozenset({'send', 'publish', 'share'})
 SOCIAL_TOGGLES = frozenset({'like', 'bookmark', 'follow'})
 _SITE_FAMILIES = (
@@ -123,29 +124,30 @@ def risky_effect(
 ) -> str | None:
 	if role in {'link', 'tab', 'navigation'}:
 		return None
+	if role not in {'button', 'menuitem', 'switch'}:
+		return action_hint if (not in_nav and action_hint in SOCIAL_TOGGLES) else None
+	normalized = re.sub(r'^[\s+＋]+', '', strip_icon_glyphs(name)).strip().casefold()
+	if normalized:
+		for effect, labels in _EFFECT_LABELS.items():
+			for label in sorted(labels, key=len, reverse=True):
+				if normalized.startswith(label):
+					if effect == 'delete' and _DELETE_NON_DESTRUCTIVE.match(normalized):
+						break
+					remainder = normalized[len(label) :]
+					if (
+						not remainder
+						or (not label.isascii() and effect != 'follow')
+						or remainder[0].isspace()
+						or unicodedata.category(remainder[0]).startswith('P')
+						or (effect == 'follow' and unicodedata.category(remainder[0]).startswith('S'))
+					):
+						return None if in_nav and effect in SOCIAL_TOGGLES else effect
+		if _SETTING_NAME.fullmatch(normalized):
+			return 'account_setting'
+		if extra_labels and any(normalized == label.strip().casefold() for label in extra_labels):
+			return 'custom'
 	if not in_nav and action_hint in SOCIAL_TOGGLES:
 		return action_hint
-	if role not in {'button', 'menuitem', 'switch'}:
-		return None
-	normalized = re.sub(r'^[\s+＋]+', '', strip_icon_glyphs(name)).strip().casefold()
-	if not normalized:
-		return None
-	for effect, labels in _EFFECT_LABELS.items():
-		for label in labels:
-			if normalized.startswith(label):
-				remainder = normalized[len(label) :]
-				if (
-					not remainder
-					or (not label.isascii() and effect != 'follow')
-					or remainder[0].isspace()
-					or unicodedata.category(remainder[0]).startswith('P')
-					or (effect == 'follow' and unicodedata.category(remainder[0]).startswith('S'))
-				):
-					return None if in_nav and effect in SOCIAL_TOGGLES else effect
-	if _SETTING_NAME.fullmatch(normalized):
-		return 'account_setting'
-	if extra_labels and any(normalized == label.strip().casefold() for label in extra_labels):
-		return 'custom'
 	return None
 
 

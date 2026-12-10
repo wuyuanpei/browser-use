@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import re
+import unicodedata
 from base64 import b64encode
 from collections import Counter, defaultdict
 from collections.abc import Iterator
@@ -36,8 +37,8 @@ from browser_use.agent.jev.views import (
 )
 from browser_use.browser.session import BrowserSession
 from browser_use.browser.views import BrowserStateSummary
-from browser_use.dom.serializer.clickable_elements import single_hidden_check_descendant
-from browser_use.dom.views import EnhancedDOMTreeNode, SerializedDOMState
+from browser_use.dom.serializer.clickable_elements import _is_hidden_check_input, single_hidden_check_descendant
+from browser_use.dom.views import EnhancedDOMTreeNode, NodeType, SerializedDOMState
 
 logger = logging.getLogger(__name__)
 _MIN_CENTER_SCROLL_PX = 2
@@ -925,6 +926,14 @@ def _short(value: str | None, limit: int) -> str:
 	return ' '.join((value or '').split())[:limit]
 
 
+def _clean_label(value: str | None, limit: int = 120) -> str:
+	"""Strip Private Use Area iconfont glyphs (e.g. \\ue630) before normalizing a control label."""
+	if not value:
+		return ''
+	cleaned = ''.join(ch for ch in value if unicodedata.category(ch) != 'Co')
+	return ' '.join(cleaned.split())[:limit]
+
+
 def _role(node: EnhancedDOMTreeNode) -> str:
 	role = node.ax_node.role if node.ax_node else None
 	if role and role not in {'none', 'generic'}:
@@ -951,10 +960,52 @@ _PROXY_SKIP_TAGS = frozenset(
 _PROXY_SKIP_ROLES = frozenset({'menuitem', 'option', 'treeitem', 'listitem', 'row', 'button', 'link', 'textbox', 'combobox'})
 
 
-def _hidden_control_target(node: EnhancedDOMTreeNode) -> EnhancedDOMTreeNode | None:
+def _hidden_for_targets(selector_map: dict[int, EnhancedDOMTreeNode]) -> dict[int, EnhancedDOMTreeNode]:
+	"""Map visible <label for="X"> nodes in selector_map to their hidden native radio/checkbox <input id="X">."""
+	labels = [node for node in selector_map.values() if node.tag_name == 'label' and node.attributes.get('for')]
+	if not labels:
+		return {}
+	by_root: dict[int, dict[str, EnhancedDOMTreeNode]] = {}
+	result: dict[int, EnhancedDOMTreeNode] = {}
+	for label in labels:
+		root = label
+		while root.parent is not None:
+			if root.node_type == NodeType.DOCUMENT_FRAGMENT_NODE and root.shadow_root_type is not None:
+				break
+			if root.node_type == NodeType.DOCUMENT_NODE:
+				break
+			if root.parent.tag_name in {'iframe', 'frame'}:
+				break
+			root = root.parent
+		inputs_by_id = by_root.get(id(root))
+		if inputs_by_id is None:
+			inputs_by_id = {}
+			stack = list(reversed(root.children))
+			while stack:
+				curr = stack.pop()
+				if (
+					curr.node_type == NodeType.DOCUMENT_NODE
+					or (curr.node_type == NodeType.DOCUMENT_FRAGMENT_NODE and curr.shadow_root_type is not None)
+					or curr.tag_name in {'iframe', 'frame'}
+				):
+					continue
+				if curr.tag_name == 'input' and (input_id := curr.attributes.get('id')) and _is_hidden_check_input(curr):
+					inputs_by_id.setdefault(input_id, curr)
+				stack.extend(reversed(curr.children))
+			by_root[id(root)] = inputs_by_id
+		if (target := inputs_by_id.get(label.attributes['for'])) is not None:
+			result[id(label)] = target
+	return result
+
+
+def _hidden_control_target(
+	node: EnhancedDOMTreeNode, for_targets: dict[int, EnhancedDOMTreeNode] | None = None
+) -> EnhancedDOMTreeNode | None:
 	"""Bind a visible <label> or visual checkbox box to its single hidden native checkbox/radio input."""
 	if node.tag_name in _PROXY_SKIP_TAGS or node.attributes.get('role') in _PROXY_SKIP_ROLES:
 		return None
+	if for_targets and (target := for_targets.get(id(node))) is not None:
+		return target
 	if target := single_hidden_check_descendant(node):
 		return target
 	# Custom UI kits often put <span class="...__inner"> beside the hidden <input> inside a <label>.
@@ -1000,7 +1051,7 @@ def _field_hint(node: EnhancedDOMTreeNode, name: str, placeholder: str | None) -
 	return hint
 
 
-def describe_name(node: EnhancedDOMTreeNode) -> tuple[str, str]:
+def describe_name(node: EnhancedDOMTreeNode, for_targets: dict[int, EnhancedDOMTreeNode] | None = None) -> tuple[str, str]:
 	attrs = node.attributes
 	for source, value in (
 		('ax_name', node.ax_node.name if node.ax_node else None),
@@ -1009,14 +1060,14 @@ def describe_name(node: EnhancedDOMTreeNode) -> tuple[str, str]:
 		('title', attrs.get('title')),
 		('alt', attrs.get('alt')),
 	):
-		if value and value.strip():
-			return _short(value, 120), source
-	if node.tag_name == 'input' and _role(node) == 'button' and attrs.get('value'):
-		return _short(attrs['value'], 120), 'value'
-	if text := _short(node.get_all_children_text(max_depth=3), 120):
+		if cleaned := _clean_label(value, 120):
+			return cleaned, source
+	if node.tag_name == 'input' and _role(node) == 'button' and (cleaned := _clean_label(attrs.get('value'), 120)):
+		return cleaned, 'value'
+	if text := _clean_label(node.get_all_children_text(max_depth=3), 120):
 		return text, 'text'
 	role = _role(node)
-	if role not in {'checkbox', 'radio'} and (proxy := _hidden_control_target(node)) is not None:
+	if role not in {'checkbox', 'radio'} and (proxy := _hidden_control_target(node, for_targets)) is not None:
 		role = _role(proxy)
 	if role in {'checkbox', 'radio'}:
 		for row in _option_rows(node):
@@ -1025,8 +1076,8 @@ def describe_name(node: EnhancedDOMTreeNode) -> tuple[str, str]:
 	return '', 'text'
 
 
-def _name(node: EnhancedDOMTreeNode) -> str:
-	return describe_name(node)[0]
+def _name(node: EnhancedDOMTreeNode, for_targets: dict[int, EnhancedDOMTreeNode] | None = None) -> str:
+	return describe_name(node, for_targets)[0]
 
 
 def _states(node: EnhancedDOMTreeNode) -> dict[str, bool]:
@@ -1137,9 +1188,10 @@ def _context(node: EnhancedDOMTreeNode) -> tuple[dict[str, str], str | None, str
 def _scope_text(
 	scope: EnhancedDOMTreeNode,
 	*,
-	exclude: EnhancedDOMTreeNode,
+	exclude: EnhancedDOMTreeNode | None = None,
 	skip_controls: bool = False,
 	viewport: tuple[int, int] | None = None,
+	skip_nodes: set[int] | None = None,
 ) -> str:
 	parts = []
 	length = 0
@@ -1151,10 +1203,14 @@ def _scope_text(
 			break
 		node = pending.pop()
 		rect = node.absolute_position
-		# BU also marks boxless wrappers (e.g. display: contents) as invisible.
-		boxless_wrapper = clip and rect is None and bool(node.children)
+		# BU also marks boxless wrappers (e.g. display: contents) as invisible;
+		# traverse them unless CSS explicitly hides the element.
+		styles = node.snapshot_node.computed_styles if node.snapshot_node else None
+		hidden_style = bool(styles and (styles.get('display') == 'none' or styles.get('visibility') in {'hidden', 'collapse'}))
+		boxless_wrapper = node.tag_name != '#text' and rect is None and bool(node.children) and not hidden_style
 		if (
-			node is exclude
+			(exclude is not None and node is exclude)
+			or (skip_nodes is not None and node is not scope and id(node) in skip_nodes)
 			or (node.is_visible is False and not boxless_wrapper)
 			or 'hidden' in node.attributes
 			or node.attributes.get('aria-hidden') == 'true'
@@ -1216,6 +1272,75 @@ def _form_row_label(node: EnhancedDOMTreeNode) -> str:
 	return ''
 
 
+_SEMANTIC_ICON_DATA_ATTRS = (
+	'data-tooltip',
+	'title',
+	'data-action',
+	'data-cmd',
+	'data-icon',
+	'data-icon-name',
+	'data-lucide',
+	'data-e2e',
+	'data-testid',
+	'data-name',
+)
+_ICON_PREFIX_CLASS_RE = re.compile(
+	r'^(?:[A-Z]{2,5}--|woo-font--|el-icon-|anticon-|ant-icon-|lucide-|fa-|bi-|ri-|mdi-|ti-|ql-|cke_button__|tox-|edui-for-|w-e-icon-|nui-ico-|ico-|icon-|i-)([A-Za-z][A-Za-z0-9_-]{1,30})$'
+)
+_SAFE_ICON_ACTION_STEMS = re.compile(
+	r'(?:barchart|poll|vote|hash|topic|emo(?:ji)?|image|photo|video|camera|close|search|like|heart|star|'
+	r'collect|bookmark|share|comment|chat|edit|pencil|delete|trash|plus|add|minus|bold|italic|underline|'
+	r'strike|color|forecolor|backcolor|hilite|highlight|font|size|align|indent|outdent|quote|heading|'
+	r'bullet|number|clear|eraser|format|list|link|table|upload|download|send|setting|gear|menu|more|'
+	r'arrow|caret|chevron|check|calendar|clock|bell|mail|user|profile|filter|sort|refresh|undo|redo|insert)',
+	re.IGNORECASE,
+)
+
+
+def _extract_semantic_icon_hint(node: EnhancedDOMTreeNode, descendants: list[EnhancedDOMTreeNode]) -> str:
+	for attr in _SEMANTIC_ICON_DATA_ATTRS:
+		if val := _short(node.attributes.get(attr), 40):
+			return val
+	for child in descendants:
+		if child.tag_name == 'title':
+			if title_text := _short(child.get_all_children_text(max_depth=1), 40):
+				return title_text
+		if child.tag_name == 'use':
+			href = child.attributes.get('href') or child.attributes.get('xlink:href') or ''
+			if symbol := href.lstrip('#').removeprefix('icon-').strip():
+				return _short(symbol, 40)
+	cls_blob = ' '.join(part for elem in (node, *descendants[:4]) if (part := elem.attributes.get('class', ''))).lower()
+	if any(token in cls_blob for token in ('split-btn-right', 'dropdown-trigger', 'down-icon', 'arrow-down', 'caret')):
+		return 'dropdown'
+	for elem in (node, *descendants[:4]):
+		if elem is not node and elem.tag_name not in {'svg', 'i', 'span', 'use'}:
+			continue
+		for token in elem.attributes.get('class', '').split():
+			m = _ICON_PREFIX_CLASS_RE.match(token)
+			if not m:
+				continue
+			stem = re.sub(r'(?:Fill|Line|Outline|Solid)?\d{1,2}$', '', m.group(1)).strip('-_')
+			if len(stem) >= 2 and _SAFE_ICON_ACTION_STEMS.search(stem):
+				return _short(stem, 40)
+	return ''
+
+
+def _has_icon_indicator(node: EnhancedDOMTreeNode, descendants: list[EnhancedDOMTreeNode]) -> bool:
+	if any(child.tag_name == 'svg' for child in descendants):
+		return True
+	if any(node.attributes.get(attr) for attr in _SEMANTIC_ICON_DATA_ATTRS):
+		return True
+	# Recognize iconfont buttons whose visible text was purely PUA glyphs stripped by _clean_label.
+	raw_text = node.get_all_children_text(max_depth=2)
+	if raw_text and any(unicodedata.category(ch) == 'Co' for ch in raw_text):
+		return True
+	return any(
+		child.tag_name in {'i', 'span'}
+		and any(_ICON_PREFIX_CLASS_RE.match(tok) for tok in child.attributes.get('class', '').split())
+		for child in descendants[:4]
+	)
+
+
 def _describe_unlabeled_icons(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
 	scopes: dict[int, list[Candidate]] = defaultdict(list)
 	for field in clicks:
@@ -1234,37 +1359,28 @@ def _describe_unlabeled_icons(clicks: list[Candidate], nodes: dict[int, Enhanced
 		)
 		if scope is not None:
 			scopes[id(scope)].append(field)
+	scoped_keys: set[str] = set()
 	for group in scopes.values():
 		for ordinal, field in enumerate(group, 1):
 			if field.name or field.index is None:
 				continue
 			node = nodes[field.index]
 			descendants = list(_descendants(node))
-			if any(child.tag_name == 'svg' for child in descendants):
+			if _has_icon_indicator(node, descendants):
 				field.context['unlabeled'] = 'icon'
 				field.context['item_position'] = f'{ordinal} of {len(group)}'
-				hint = _short(node.attributes.get('data-tooltip') or node.attributes.get('title'), 40)
-				if not hint:
-					for child in descendants:
-						if child.tag_name == 'title':
-							if title_text := _short(child.get_all_children_text(max_depth=1), 40):
-								hint = title_text
-								break
-						if child.tag_name == 'use':
-							href = child.attributes.get('href') or child.attributes.get('xlink:href') or ''
-							if symbol := href.lstrip('#').removeprefix('icon-').strip():
-								hint = _short(symbol, 40)
-								break
-				if not hint:
-					cls_blob = ' '.join(
-						part for elem in (node, *descendants[:4]) if (part := elem.attributes.get('class', ''))
-					).lower()
-					if any(
-						token in cls_blob for token in ('split-btn-right', 'dropdown-trigger', 'down-icon', 'arrow-down', 'caret')
-					):
-						hint = 'dropdown'
-				if hint:
+				if hint := _extract_semantic_icon_hint(node, descendants):
 					field.context['icon_hint'] = hint
+				scoped_keys.add(field.key)
+	for field in clicks:
+		if field.key in scoped_keys or field.name or field.index is None or field.editable:
+			continue
+		node = nodes[field.index]
+		descendants = list(_descendants(node))
+		if _has_icon_indicator(node, descendants):
+			field.context['unlabeled'] = 'icon'
+			if hint := _extract_semantic_icon_hint(node, descendants):
+				field.context['icon_hint'] = hint
 
 
 _TOOLBAR_ACTIVE_TOKENS = frozenset({'active', 'is-active', 'ql-active', 'btn-active', 'pressed', 'is-pressed'})
@@ -1495,8 +1611,10 @@ def same_click_surface(first: EnhancedDOMTreeNode, second: EnhancedDOMTreeNode) 
 	return False
 
 
-_GENERIC_CONTAINER_TAGS = frozenset({'div', 'span', 'section', 'main', 'article', 'form', 'header', 'footer', 'nav', 'aside'})
-_GENERIC_CONTAINER_ROLES = frozenset({'div', 'span', 'generic', 'none', 'presentation', 'group', 'region', 'toolbar'})
+_GENERIC_CONTAINER_TAGS = frozenset(
+	{'div', 'span', 'section', 'main', 'article', 'form', 'header', 'footer', 'nav', 'aside', 'ul', 'ol'}
+)
+_GENERIC_CONTAINER_ROLES = frozenset({'div', 'span', 'generic', 'none', 'presentation', 'group', 'region', 'toolbar', 'list'})
 
 _ACTION_WORDS = {
 	'like': {'like', 'liked', 'praise', 'upvote'},
@@ -1574,10 +1692,28 @@ def _clipped_area(outer: dict[str, int], inner: dict[str, int]) -> int:
 	return max(0, x2 - x1) * max(0, y2 - y1)
 
 
+def _has_own_media(node: EnhancedDOMTreeNode, exclude_ids: set[int]) -> bool:
+	stack = [child for child in node.children if id(child) not in exclude_ids]
+	seen = 0
+	while stack and seen < 60:
+		cur = stack.pop()
+		seen += 1
+		if cur.tag_name in {'img', 'video', 'canvas'}:
+			rect = cur.absolute_position
+			if rect and rect.width >= 48 and rect.height >= 48:
+				return True
+			continue
+		for child in cur.children:
+			if id(child) not in exclude_ids:
+				stack.append(child)
+	return False
+
+
 def _drop_click_wrappers(
 	clicks: list[Candidate],
 	nodes: dict[int, EnhancedDOMTreeNode],
 	viewport: tuple[int, int] | None = None,
+	for_targets: dict[int, EnhancedDOMTreeNode] | None = None,
 ) -> list[Candidate]:
 	# Nested layout elements can describe the same click several times. Keep the inner
 	# surface only when the outer candidate's click point is already inside it.
@@ -1645,31 +1781,39 @@ def _drop_click_wrappers(
 			if not _has_only_layout_attributes(parent):
 				break
 			parent = parent.parent
-	hinted_owners = {nid: c for nid, c in indexed.items() if c.context.get('action_hint')}
+	risky_or_hinted_owners = {nid: c for nid, c in indexed.items() if c.context.get('action_hint') or c.risky_effect}
 	# The same click can be offered on the icon, any retained count, and the listener that owns them.
 	# Stop at the nearest independent control so neighboring/nested actions keep their own effect.
-	for child in clicks if hinted_owners else ():
+	for child in clicks if risky_or_hinted_owners else ():
 		if child.index is None or child.key in removed:
 			continue
 		node = nodes[child.index]
-		icon = not child.name and node.tag_name in {'svg', 'path', 'i', 'img'}
-		if not (icon or (node.tag_name == 'span' and child.name)) or _owns_click(node):
+		icon = not child.name and (
+			node.tag_name in {'svg', 'path', 'i', 'img'}
+			or (node.tag_name in {'span', 'em'} and _has_only_layout_attributes(node))
+		)
+		if not (icon or (node.tag_name in {'span', 'em', 'div'} and child.name)) or _owns_click(node):
 			continue
 		parent = next((p for p in _control_ancestors(node) if _owns_click(p)), None)
-		owner = hinted_owners.get(id(parent))
+		owner = risky_or_hinted_owners.get(id(parent))
 		if not parent or not owner or not _covers_click(parent, node):
 			continue
 		if icon:
 			removed.add(child.key)
-		elif child.name == owner.name:
-			child.context['action_hint'] = owner.context['action_hint']
-			child.risky_effect = owner.risky_effect
+		elif child.name == owner.name or (owner.name and child.name in owner.name):
+			if hint := owner.context.get('action_hint'):
+				child.context['action_hint'] = hint
+			if owner.risky_effect and not child.risky_effect:
+				child.risky_effect = owner.risky_effect
 	# Collapse duplicate visible proxies bound to the same hidden native checkbox/radio input.
 	proxy_groups: dict[int, list[Candidate]] = defaultdict(list)
 	for candidate in clicks:
 		if candidate.key in removed or candidate.index is None:
 			continue
-		if candidate.role in {'checkbox', 'radio'} and (proxy := _hidden_control_target(nodes[candidate.index])) is not None:
+		if (
+			candidate.role in {'checkbox', 'radio'}
+			and (proxy := _hidden_control_target(nodes[candidate.index], for_targets)) is not None
+		):
 			proxy_groups[id(proxy)].append(candidate)
 	for group in proxy_groups.values():
 		if len(group) < 2:
@@ -1750,10 +1894,18 @@ def _drop_click_wrappers(
 				c = unlabeled_ids[node_id]
 				n = nodes[c.index] if c.index is not None else None
 				area = (c.rect['w'] * c.rect['h']) if c.rect else 10**9
+				semantic_control = bool(
+					n
+					and (
+						(n.tag_name == 'a' and n.attributes.get('href'))
+						or n.tag_name == 'button'
+						or n.attributes.get('role') in {'button', 'link', 'menuitem'}
+					)
+				)
 				return (
 					bool(c.risky_effect),
+					semantic_control,
 					bool(n and n.has_js_click_listener),
-					bool(n and (n.tag_name in {'button', 'a'} or n.attributes.get('role') in {'button', 'link', 'menuitem'})),
 					bool(n and n.snapshot_node and n.snapshot_node.is_clickable),
 					bool(n and n.tag_name not in {'svg', 'img', 'image', 'path'}),
 					-area,
@@ -1782,6 +1934,7 @@ def _drop_click_wrappers(
 		if (
 			container.editable
 			or container.risky_effect
+			or container.context.get('action_hint')
 			or container.is_submit
 			or container.rect is None
 			or container.index is None
@@ -1796,13 +1949,56 @@ def _drop_click_wrappers(
 		c_area = container.rect['w'] * container.rect['h']
 		if c_area <= 0:
 			continue
-		has_explicit_label = bool(node.attributes.get('aria-label') or node.attributes.get('aria-labelledby'))
+		has_explicit_label = bool(
+			node.attributes.get('aria-label')
+			or node.attributes.get('aria-labelledby')
+			or node.attributes.get('title')
+			or node.attributes.get('data-tooltip')
+		)
 		oversized = (
 			not has_explicit_label and vw > 0 and vh > 0 and container.rect['w'] >= 0.6 * vw and container.rect['h'] >= 0.45 * vh
 		)
-		covered = sum(_clipped_area(container.rect, k.rect) for k in kids if k.rect is not None)
-		center_in_child = any(_covers_click(nodes[k.index], node) for k in kids if k.index is not None)
-		if oversized or (not container.name and covered >= 0.85 * c_area and center_in_child):
+		kid_ids = {id(nodes[k.index]) for k in kids if k.index is not None}
+		container_clickable = node.has_js_click_listener or bool(node.snapshot_node and node.snapshot_node.is_clickable)
+		control_kid_ids = {
+			id(nodes[k.index])
+			for k in kids
+			if k.index is not None
+			and (
+				(
+					nodes[k.index].has_js_click_listener
+					and not (
+						nodes[k.index].tag_name == 'span'
+						and not _has_click_handler(nodes[k.index])
+						and _has_only_layout_attributes(nodes[k.index])
+					)
+				)
+				or nodes[k.index].tag_name in {'button', 'input', 'select', 'textarea', 'a'}
+				or nodes[k.index].attributes.get('role') in {'button', 'link', 'menuitem', 'option', 'tab', 'checkbox', 'radio'}
+				or (not container_clickable and (snap := nodes[k.index].snapshot_node) is not None and bool(snap.is_clickable))
+			)
+		}
+		has_own_text = bool(_scope_text(node, exclude=None, skip_controls=True, skip_nodes=control_kid_ids))
+		has_own_media = node.has_js_click_listener and _has_own_media(node, kid_ids)
+		# Protect clickable cards (e.g. <section onclick="open()"><img/><a/><button/></section>):
+		# if the container carries its own JS click listener AND its own media surface, only drop it
+		# when clickable descendants tightly partition >=85% of its area and cover its center.
+		tight_partition = True
+		if has_own_media:
+			cx = container.rect['x'] + container.rect['w'] / 2
+			cy = container.rect['y'] + container.rect['h'] / 2
+			center_covered = any(
+				k.rect is not None
+				and k.rect['x'] <= cx <= k.rect['x'] + k.rect['w']
+				and k.rect['y'] <= cy <= k.rect['y'] + k.rect['h']
+				for k in kids
+			)
+			covered_area = sum(_clipped_area(container.rect, k.rect) for k in kids if k.rect is not None)
+			tight_partition = center_covered and covered_area >= 0.85 * c_area
+		unlabeled_delegated = (
+			not has_explicit_label and not container.states and (not container.name or not has_own_text) and tight_partition
+		)
+		if oversized or unlabeled_delegated:
 			removed.add(container.key)
 	return [candidate for candidate in clicks if candidate.key not in removed]
 
@@ -2022,9 +2218,17 @@ def _viewport_rect(node: EnhancedDOMTreeNode, width: int, height: int) -> dict[s
 	return {'x': left, 'y': top, 'w': right - left, 'h': bottom - top}
 
 
-def _element(index: int, node: EnhancedDOMTreeNode, url: str, settings: JevSettings, width: int, height: int) -> Candidate:
+def _element(
+	index: int,
+	node: EnhancedDOMTreeNode,
+	url: str,
+	settings: JevSettings,
+	width: int,
+	height: int,
+	for_targets: dict[int, EnhancedDOMTreeNode] | None = None,
+) -> Candidate:
 	attrs, tag, role, states = node.attributes, node.tag_name, _role(node), _states(node)
-	if role not in {'checkbox', 'radio'} and (proxy := _hidden_control_target(node)) is not None:
+	if role not in {'checkbox', 'radio'} and (proxy := _hidden_control_target(node, for_targets)) is not None:
 		role = _role(proxy)
 		for state_key, state_val in _states(proxy).items():
 			if state_key in {'checked', 'indeterminate', 'disabled', 'required'}:
@@ -2047,7 +2251,7 @@ def _element(index: int, node: EnhancedDOMTreeNode, url: str, settings: JevSetti
 		href = urljoin(url, attrs['href']) if attrs.get('href') else None
 	except ValueError:
 		href = None
-	name = _name(node)
+	name = _name(node, for_targets)
 	placeholder = _short(attrs.get('placeholder'), 80) or None
 	if editable and tag in {'html', 'body'}:
 		role = 'textbox'
@@ -2397,12 +2601,13 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 	detailed_audit: list[DiagnosticOmission] | None = [] if settings.record_candidate_diagnostics else None
 	visible_text = await _text_with_iframe_editors(browser_session, summary, rendered, page_url, width, height)
 	visible_labels = ' '.join(visible_text.split())
+	for_targets = _hidden_for_targets(summary.dom_state.selector_map)
 	offscreen_clicks: list[Candidate] = []
 	for index, node in summary.dom_state.selector_map.items():
 		operation = 'SELECT' if node.tag_name == 'select' else 'CLICK'
 		if reason := _visibility_omission(node, width, height):
 			if reason == 'outside_viewport' and operation == 'CLICK' and node.tag_name != 'option':
-				field = _element(index, node, page_url, settings, width, height)
+				field = _element(index, node, page_url, settings, width, height, for_targets)
 				rect = diagnostic_rect(node)
 				if field.name and not field.states.get('disabled') and rect:
 					if direction := _offscreen_direction(rect, width, height):
@@ -2413,14 +2618,14 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 				visible_labels,
 				operation,
 				str(index),
-				_name(node),
+				_name(node, for_targets),
 				reason,
 				diagnostics=detailed_audit,
 				node=node,
 				viewport=(width, height),
 			)
 			continue
-		field = _element(index, node, page_url, settings, width, height)
+		field = _element(index, node, page_url, settings, width, height, for_targets)
 		if field.states.get('disabled'):
 			add_candidate_omission(
 				audit, visible_labels, operation, field.key, field.name, 'disabled', diagnostics=detailed_audit, node=node
@@ -2446,7 +2651,9 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 				candidates['SCROLL_DOWN'].append(field)
 	_audit_unindexed_controls(summary, audit, visible_labels, width, height, detailed_audit)
 	before_wrappers = candidates['CLICK']
-	clicks = candidates['CLICK'] = _drop_click_wrappers(before_wrappers, summary.dom_state.selector_map, viewport=(width, height))
+	clicks = candidates['CLICK'] = _drop_click_wrappers(
+		before_wrappers, summary.dom_state.selector_map, viewport=(width, height), for_targets=for_targets
+	)
 	if len(clicks) < len(before_wrappers):
 		kept = {candidate.key for candidate in clicks}
 		for candidate in before_wrappers:

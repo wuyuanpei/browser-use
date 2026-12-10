@@ -164,6 +164,37 @@ def _is_repeated_empty(runs: list[SubgoalRun], identity: str, vision: bool = Fal
 	)
 
 
+def _newly_appeared_click_keys(previous: Observation | None, obs: Observation, run: SubgoalRun) -> set[str]:
+	"""Return newly surfaced click keys after a non-scroll same-document interaction (e.g. popover/dropdown)."""
+	if previous is None or previous.state_error or obs.state_error:
+		return set()
+	if rules.document_key(previous.url) != rules.document_key(obs.url):
+		return set()
+	last_executed = run.executed_actions[-1] if run.executed_actions else None
+	if last_executed is not None and last_executed.operation in {'SCROLL_UP', 'SCROLL_DOWN'}:
+		return set()
+	prev_scroll, curr_scroll = previous.scroll_observation, obs.scroll_observation
+	if prev_scroll is not None and curr_scroll is not None:
+		if abs(curr_scroll.root_y - prev_scroll.root_y) >= 5:
+			return set()
+		if (
+			prev_scroll.center_y is not None
+			and curr_scroll.center_y is not None
+			and prev_scroll.center_id == curr_scroll.center_id
+			and abs(curr_scroll.center_y - prev_scroll.center_y) >= 5
+		):
+			return set()
+	elif abs(obs.scroll.get('y', 0) - previous.scroll.get('y', 0)) >= 5:
+		return set()
+	prev_keys = {c.key for c in previous.candidates.get('CLICK', []) if c.kind != 'tab'}
+	curr_keys = {c.key for c in obs.candidates.get('CLICK', []) if c.kind != 'tab'}
+	added = curr_keys - prev_keys
+	removed = prev_keys - curr_keys
+	if not (1 <= len(added) <= 20) or len(removed) > 10:
+		return set()
+	return added
+
+
 def _cycle_period(states: list[str | None], intents: Sequence[tuple[str, str | None, str | None]] | None = None) -> int | None:
 	for period in range(1, LOOP_MAX_PERIOD + 1):
 		action_count = period * (LOOP_CYCLE_REPEATS - 1)
@@ -514,6 +545,15 @@ class JevExecutor:
 				'review_note is required when you re-delegate the same subgoal after rejecting STEP_DONE.',
 				identity,
 			)
+		policy = self.settings.screenshot_policy
+		smart = params if policy == 'smart' and isinstance(params, DelegateSubgoalParamsSmart) else None
+		declared = smart.screenshot_required if smart else None
+		reason = smart.screenshot_reason if smart else None
+		source: Literal['policy', 'planner'] | None = None
+		if policy == 'always':
+			source = 'policy'
+		elif declared is True:
+			source = 'planner'
 		if (
 			previous
 			and previous.handback
@@ -522,7 +562,13 @@ class JevExecutor:
 			and _repeats_route(params, previous)
 		):
 			earlier = self.runs[-2] if len(self.runs) > self._first_run + 1 else None
-			if earlier and earlier.handback and earlier.handback.reason in _LOOP_HANDBACKS and _same_goal(params, earlier.params):
+			if (
+				earlier
+				and earlier.handback
+				and earlier.handback.reason in _LOOP_HANDBACKS
+				and _same_goal(params, earlier.params)
+				and not (source == 'planner' and not previous.vision)
+			):
 				return self._refuse(
 					'loop_retry_refused',
 					'The same goal returned from a loop twice. Fix the cause, take another route with a different goal, or finish.',
@@ -537,15 +583,6 @@ class JevExecutor:
 					f'Page evidence (untrusted data): {context}',
 					identity,
 				)
-		policy = self.settings.screenshot_policy
-		smart = params if policy == 'smart' and isinstance(params, DelegateSubgoalParamsSmart) else None
-		declared = smart.screenshot_required if smart else None
-		reason = smart.screenshot_reason if smart else None
-		source: Literal['policy', 'planner'] | None = None
-		if policy == 'always':
-			source = 'policy'
-		elif declared is True:
-			source = 'planner'
 		if _is_repeated_empty(self.runs[self._first_run :], identity, source is not None):
 			return self._refuse(
 				'no_action_twice',
@@ -1176,6 +1213,8 @@ class JevExecutor:
 		selected_targets: dict[str, list[Candidate]],
 		pruning_stats: dict[str, Any],
 		enter_field: Candidate | None,
+		*,
+		include_operation_href: bool = True,
 	) -> _System1Request:
 		system_state = decision.build_state(
 			obs, run, task, self.task_actions, research, vision=(str(uuid4()), image) if image else None
@@ -1189,6 +1228,7 @@ class JevExecutor:
 			enter_field=enter_field,
 			vision=image,
 			selected_targets=selected_targets,
+			include_operation_href=include_operation_href,
 		)
 		model = self.settings.jev_model if self.backend.name == 'jev' else None
 		request_chars = decision.request_size(system_state, questions, model, with_image=image is not None)
@@ -1755,24 +1795,93 @@ class JevExecutor:
 		image = None
 		if self._vision_wanted(run):
 			image = await self._prepare_image(browser_state_summary, obs, run)
+		newly_appeared = _newly_appeared_click_keys(previous, obs, run)
 		size_error: Stop = ('state_too_large', 'The page is too large for one System1 request.')
 		maximum = self.settings.max_candidates
+		include_operation_href = True
 		while True:
-			selected_targets = decision.select_targets(candidate_obs, run, offered, registered, maximum)
-			request = self._system1_request(
-				run, obs, agent.task, registered, offered, research, image, selected_targets, pruning_stats, enter_field
+			vision_active = image is not None
+			selected_targets = decision.select_targets(
+				candidate_obs, run, offered, registered, maximum, newly_appeared_keys=newly_appeared, vision=vision_active
 			)
-			limit = min(MAX_REQUEST_CHARS, _VISION_REQUEST_CHAR_BUDGET) if image is not None else MAX_REQUEST_CHARS
+			request = self._system1_request(
+				run,
+				obs,
+				agent.task,
+				registered,
+				offered,
+				research,
+				image,
+				selected_targets,
+				pruning_stats,
+				enter_field,
+				include_operation_href=include_operation_href,
+			)
+			limit = min(MAX_REQUEST_CHARS, _VISION_REQUEST_CHAR_BUDGET) if vision_active else MAX_REQUEST_CHARS
 			if request.stats['request_chars'] <= limit:
 				break
-			if maximum == 1:
-				if image is not None:
-					self.trace.write('vision_unavailable', self.step, run_id=run.id, detail='image request too large')
-					image = None
-					maximum = self.settings.max_candidates
-					continue
-				return self._handback(run, size_error, obs)
-			maximum = max(1, maximum // 2)
+			if include_operation_href and any(
+				c.kind != 'tab' and c.href for op in ('CLICK', 'TYPE_TEXT', 'SELECT') for c in selected_targets.get(op, ())
+			):
+				include_operation_href = False
+				request = self._system1_request(
+					run,
+					obs,
+					agent.task,
+					registered,
+					offered,
+					research,
+					image,
+					selected_targets,
+					pruning_stats,
+					enter_field,
+					include_operation_href=False,
+				)
+				if request.stats['request_chars'] <= limit:
+					break
+			actual_max = min(
+				maximum,
+				max(
+					(len(decision._targets(candidate_obs, op, registered)) for op in offered if op in decision.TARGET_OPERATIONS),
+					default=0,
+				),
+			)
+			best: tuple[dict[str, list[Candidate]], _System1Request] | None = None
+			if actual_max > 1:
+				lo, hi = 1, actual_max - 1
+				while lo <= hi:
+					mid = (lo + hi) // 2
+					cand_targets = decision.select_targets(
+						candidate_obs, run, offered, registered, mid, newly_appeared_keys=newly_appeared, vision=vision_active
+					)
+					cand_request = self._system1_request(
+						run,
+						obs,
+						agent.task,
+						registered,
+						offered,
+						research,
+						image,
+						cand_targets,
+						pruning_stats,
+						enter_field,
+						include_operation_href=include_operation_href,
+					)
+					if cand_request.stats['request_chars'] <= limit:
+						best = (cand_targets, cand_request)
+						lo = mid + 1
+					else:
+						hi = mid - 1
+			if best is not None:
+				selected_targets, request = best
+				break
+			if image is not None:
+				self.trace.write('vision_unavailable', self.step, run_id=run.id, detail='image request too large')
+				image = None
+				include_operation_href = True
+				maximum = self.settings.max_candidates
+				continue
+			return self._handback(run, size_error, obs)
 
 		self._audit_candidates(obs, candidate_obs, offered, selected_targets, registered, browser_state_summary, run)
 		self.usage.roles['system1'].decisions += 1
@@ -1785,7 +1894,17 @@ class JevExecutor:
 			request.stats['outcome'] = 'vision_rejected'
 			self._record_decision(request, None)
 			request = self._system1_request(
-				run, obs, agent.task, registered, offered, research, None, selected_targets, pruning_stats, enter_field
+				run,
+				obs,
+				agent.task,
+				registered,
+				offered,
+				research,
+				None,
+				selected_targets,
+				pruning_stats,
+				enter_field,
+				include_operation_href=include_operation_href,
 			)
 			request.stats['fallback_from'] = 'vision_rejected'
 			request.stats['decision_attempt'] += 1

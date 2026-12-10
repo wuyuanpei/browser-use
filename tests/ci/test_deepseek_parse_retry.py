@@ -118,16 +118,13 @@ async def test_structured_routing(monkeypatch, explicit_json, tools, expect_json
 		assert request['tools'][0]['function']['name'] == 'Answer' and 'response_format' not in request
 
 
-@pytest.mark.parametrize('case', ['empty_content', 'missing_tools', 'rate_limit', 'connection'])
+@pytest.mark.parametrize('case', ['empty_content', 'rate_limit', 'connection'])
 async def test_non_parse_failures_keep_existing_retry_policy(monkeypatch, case):
 	req = httpx2.Request('POST', 'https://example.invalid/chat/completions')
 	expected = ModelProviderError
 	if case == 'empty_content':
 		reply = response('', json_mode=True)
 		message = 'Empty JSON content in DeepSeek response'
-	elif case == 'missing_tools':
-		reply = response(None)
-		message = 'Expected tool_calls in response but got none'
 	elif case == 'rate_limit':
 		reply = RateLimitError('limited', response=httpx2.Response(429, request=req), body=None)
 		message = str(reply)
@@ -142,6 +139,38 @@ async def test_non_parse_failures_keep_existing_retry_policy(monkeypatch, case):
 		)
 	assert type(caught.value) is expected and str(caught.value) == message
 	create.assert_awaited_once()
+
+
+async def test_missing_tool_calls_empty_content_raises_format_error_and_recovers(monkeypatch, tmp_path):
+	model, create = model_with(monkeypatch, [response(None, reason='length')])
+	with pytest.raises(ModelOutputFormatError) as caught:
+		await model.ainvoke([UserMessage(content='Choose')], output_format=Answer)
+	create.assert_awaited_once()
+	err = caught.value
+	assert str(err) == 'Expected tool_calls in response but got none'
+	assert err.raw_text == '' and err.finish_reason == 'length'
+	assert err.usage is not None and err.usage.prompt_tokens == 10
+	assert Agent._planner_format_error(err) == 'Expected tool_calls in response but got none'
+
+	action = {'finish': {'success': True, 'reason': 'Recovered after empty tool_calls reply.'}}
+	final = json.dumps({'memory': 'Recovered', 'action': [action]})
+	retry_model, retry_create = model_with(monkeypatch, [response(None, reason='stop'), response(final, tokens=20)])
+	monkeypatch.setattr(TokenCost, '_log_usage', AsyncMock())
+	agent = Agent(
+		task='Recover from empty tool_calls',
+		llm=retry_model,
+		jev=JevSettings(jev_api_key='local-test', trace_path=tmp_path / 'jev_trace.jsonl'),
+		use_judge=False,
+		use_vision=False,
+		enable_signal_handler=False,
+		file_system_path=str(tmp_path / 'files'),
+	)
+	try:
+		output = await agent._get_model_output_with_retry([UserMessage(content='Choose')])
+	finally:
+		await agent.close()
+	assert retry_create.await_count == 2
+	assert output.action[0].model_dump(exclude_none=True) == action
 
 
 @pytest.mark.parametrize('role', ['planner', 'text', 'summary', 'answer', 'risk'])

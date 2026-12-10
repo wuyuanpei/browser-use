@@ -86,16 +86,60 @@ _MEASURE = r"""((paths, documentRoot, maximum, budget) => {
 		}
 		return unknown ? null : false;
 	}
+	function isFixedContainingBlock(style) {
+		return (
+			(style.transform && style.transform !== 'none') ||
+			(style.filter && style.filter !== 'none') ||
+			(style.backdropFilter && style.backdropFilter !== 'none') ||
+			(style.perspective && style.perspective !== 'none') ||
+			(style.contain && /\b(?:paint|layout|strict|content)\b/.test(style.contain))
+		);
+	}
+	function clipForElement(el) {
+		checkTime();
+		const elStyle = getComputedStyle(el);
+		const pos = elStyle.position;
+		if (pos !== 'fixed' && pos !== 'absolute') {
+			return ancestorClip(parentOf(el));
+		}
+		// Fixed/absolute elements escape overflow clipping of ancestors outside their CSS containing block.
+		let cur = parentOf(el);
+		while (cur) {
+			checkTime();
+			const s = getComputedStyle(cur);
+			if (pos === 'fixed') {
+				if (isFixedContainingBlock(s)) return ancestorClip(cur);
+			} else {
+				if (s.position !== 'static' || isFixedContainingBlock(s)) return ancestorClip(cur);
+			}
+			cur = parentOf(cur);
+		}
+		return unlimited;
+	}
 	function classify(el) {
-		if (!el || el.getClientRects().length !== 1) return null;
-		const r=el.getBoundingClientRect();
-		const c=ancestorClip(parentOf(el));
-		const left=Math.max(r.left,c[0]), top=Math.max(r.top,c[1]), right=Math.min(r.right,c[2]), bottom=Math.min(r.bottom,c[3]);
-		const clipped=right<=left || bottom<=top;
-		// Positioned descendants can escape a clip. Keep the original five-point check for that box as well.
-		const visible=clipped ? exposed(el,r.left,r.top,r.right,r.bottom) : exposed(el,left,top,right,bottom);
-		if (visible===null) return null;
-		return visible ? 'reachable' : clipped ? 'clipped' : 'occluded';
+		if (!el) return null;
+		const allRects=Array.from(el.getClientRects()).filter(r=>r.width>0 && r.height>0);
+		if (!allRects.length) return null;
+		const inViewportRects=allRects.filter(r=>r.right>0 && r.left<innerWidth && r.bottom>0 && r.top<innerHeight);
+		if (!inViewportRects.length) return null;
+		// Cap tested rects to largest 8 in-viewport boxes to protect pruning budget on long multiline links.
+		const rects=inViewportRects.length>8
+			? inViewportRects.sort((a,b)=>(b.width*b.height)-(a.width*a.height)).slice(0,8)
+			: inViewportRects;
+		const c=clipForElement(el);
+		let sawClipped=false, sawOccluded=false, sawUnknown=false;
+		for (const r of rects) {
+			const left=Math.max(r.left,c[0]), top=Math.max(r.top,c[1]), right=Math.min(r.right,c[2]), bottom=Math.min(r.bottom,c[3]);
+			const clipped=right<=left || bottom<=top;
+			// Positioned descendants can escape a clip. Keep the original five-point check for that box as well.
+			const visible=clipped ? exposed(el,r.left,r.top,r.right,r.bottom) : exposed(el,left,top,right,bottom);
+			if (visible===true) return 'reachable';
+			if (visible===null) sawUnknown=true;
+			else if (clipped) sawClipped=true;
+			else sawOccluded=true;
+		}
+		if (sawUnknown) return null;
+		return sawOccluded ? 'occluded' : sawClipped ? 'clipped' : null;
 	}
 	const results=[];
 	let reachable=0, exhausted=false;

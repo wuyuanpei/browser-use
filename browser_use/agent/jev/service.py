@@ -89,15 +89,28 @@ _NO_PROGRESS_STOPS = frozenset(
 _LOOP_HANDBACKS = frozenset({'loop_revisit', 'loop_repeat', 'repeated_action', 'no_effect'})
 _VISION_REQUEST_CHAR_BUDGET = 55_000
 _INCREMENT_CONTROL = re.compile(
-	r'^(?:[+−-]|加|减)$|下一页|上一页|展开|更多|撤销|重做|\b(?:next|prev(?:ious)?|more|undo|redo)\b', re.I
+	r'^(?:[+−<>‹›«»-]|加|减)$|下一页|上一页|展开|更多|撤销|重做|\b(?:next|prev(?:ious)?|more|undo|redo)\b', re.I
 )
 
 
-def _live_name_changed(expected: str, live: str) -> bool:
-	expected, live = (re.sub(r'[\s\d]+', '', label).casefold() for label in (expected, live))
-	if min(len(expected), len(live)) < 2 or expected in live or live in expected:
+def _norm_click_name(label: str) -> str:
+	return ''.join(ch for ch in label.casefold() if ch.isalnum() and not ch.isdigit())
+
+
+def _live_name_changed(expected: str, live: str, *, role: str = '') -> bool:
+	if role and rules.risky_effect(role, expected) != rules.risky_effect(role, live):
+		return True
+	exp_norm, live_norm = _norm_click_name(expected), _norm_click_name(live)
+	if not exp_norm or not live_norm:
 		return False
-	return len(set(expected) & set(live)) / len(set(expected)) < 0.2
+	if exp_norm == live_norm:
+		return False
+	# Allow observation-side 120-char truncation when the live label extends the exact observed prefix.
+	if len(expected.strip()) >= 115 and live_norm.startswith(exp_norm):
+		return False
+	if min(len(exp_norm), len(live_norm)) < 2:
+		return False
+	return True
 
 
 def _can_check_scroll_content(effect: ScrollEffect, before: Observation, after: Observation) -> bool:
@@ -164,8 +177,45 @@ def _is_repeated_empty(runs: list[SubgoalRun], identity: str, vision: bool = Fal
 	)
 
 
-def _cycle_period(states: list[str | None], intents: Sequence[tuple[str, str | None, str | None]] | None = None) -> int | None:
-	for period in range(1, LOOP_MAX_PERIOD + 1):
+def _newly_appeared_click_keys(previous: Observation | None, obs: Observation, run: SubgoalRun) -> set[str]:
+	"""Return newly surfaced click keys after a non-scroll same-document interaction (e.g. popover/dropdown)."""
+	if previous is None or previous.state_error or obs.state_error:
+		return set()
+	if rules.document_key(previous.url) != rules.document_key(obs.url):
+		return set()
+	last_executed = run.executed_actions[-1] if run.executed_actions else None
+	if last_executed is not None and last_executed.operation in {'SCROLL_UP', 'SCROLL_DOWN'}:
+		return set()
+	prev_scroll, curr_scroll = previous.scroll_observation, obs.scroll_observation
+	if prev_scroll is not None and curr_scroll is not None:
+		if abs(curr_scroll.root_y - prev_scroll.root_y) >= 5:
+			return set()
+		if (
+			prev_scroll.center_y is not None
+			and curr_scroll.center_y is not None
+			and prev_scroll.center_id == curr_scroll.center_id
+			and abs(curr_scroll.center_y - prev_scroll.center_y) >= 5
+		):
+			return set()
+	elif abs(obs.scroll.get('y', 0) - previous.scroll.get('y', 0)) >= 5:
+		return set()
+	prev_keys = {c.key for c in previous.candidates.get('CLICK', []) if c.kind != 'tab'}
+	curr_keys = {c.key for c in obs.candidates.get('CLICK', []) if c.kind != 'tab'}
+	added = curr_keys - prev_keys
+	removed = prev_keys - curr_keys
+	if not (1 <= len(added) <= 20) or len(removed) > 10:
+		return set()
+	return added
+
+
+def _cycle_period(
+	states: list[str | None],
+	intents: Sequence[tuple[str, str | None, str | None]] | None = None,
+	*,
+	min_period: int = 1,
+	require_distinct_intents: bool = False,
+) -> int | None:
+	for period in range(min_period, LOOP_MAX_PERIOD + 1):
 		action_count = period * (LOOP_CYCLE_REPEATS - 1)
 		tail = states[-action_count - 1 :]
 		if len(tail) != action_count + 1 or None in tail or tail[:-period] != tail[period:]:
@@ -173,6 +223,8 @@ def _cycle_period(states: list[str | None], intents: Sequence[tuple[str, str | N
 		if intents is not None:
 			steps = intents[-action_count:]
 			if len(steps) != action_count or steps[:-period] != steps[period:]:
+				continue
+			if require_distinct_intents and len(set(steps[:period])) < 2:
 				continue
 			operations = {op for op, _, _ in steps}
 			# Saving and waiting can make progress without changing the visible page. Scrolling
@@ -183,16 +235,26 @@ def _cycle_period(states: list[str | None], intents: Sequence[tuple[str, str | N
 	return None
 
 
+def _state_chain(actions: list[ActionRecord], *, progress: bool = False) -> list[str | None]:
+	before_attr, after_attr = ('progress_before', 'progress_after') if progress else ('state_before', 'state_after')
+	states = [getattr(actions[0], before_attr)]
+	for action in actions:
+		if states[-1] != getattr(action, before_attr):
+			states[-1] = None
+		states.append(getattr(action, after_attr))
+	return states
+
+
 def _action_cycle(actions: list[ActionRecord]) -> int | None:
 	if not actions:
 		return None
-	states = [actions[0].state_before]
-	for action in actions:
-		if states[-1] != action.state_before:
-			states[-1] = None
-		states.append(action.state_after)
 	intents = [(action.operation, action.target_signature, action.text) for action in actions]
-	period = _cycle_period(states, intents)
+	period = _cycle_period(_state_chain(actions, progress=False), intents, min_period=1)
+	if period is None:
+		# For genuine multi-step cycles (period >= 2 with >= 2 distinct intents), ignore ticking counters/timers
+		# while preserving exact values/URLs. Degenerate single-button repeats stay on raw evidence_key so
+		# pagination / increment buttons (Next, Next, Next, Next) are never falsely flagged.
+		period = _cycle_period(_state_chain(actions, progress=True), intents, min_period=2, require_distinct_intents=True)
 	if period is None:
 		return None
 	pattern = actions[-period * (LOOP_CYCLE_REPEATS - 1) :]
@@ -206,11 +268,18 @@ def _action_cycle(actions: list[ActionRecord]) -> int | None:
 def _intent_target(target: Candidate | None) -> str | None:
 	if target is None:
 		return None
-	return f'{target.role}|{target.name}' if target.name else f'key:{target.key}'
+	base = f'{target.role}|{target.name}' if target.name else f'key:{target.key}'
+	ctx = '|'.join(f'{k}={v}' for k in ('row', 'table_row', 'table_column', 'item_position') if (v := target.context.get(k)))
+	return f'{base}|{ctx}' if ctx else base
 
 
 def _repeated_intent(
-	actions: list[ActionRecord], operation: Operation, target: str | None, text: str | None
+	actions: list[ActionRecord],
+	operation: Operation,
+	target: str | None,
+	text: str | None,
+	*,
+	target_name: str | None = None,
 ) -> list[ActionRecord]:
 	if operation not in ('CLICK', 'SELECT', 'PRESS_ENTER', 'TYPE_TEXT'):
 		return []
@@ -224,14 +293,26 @@ def _repeated_intent(
 		return []
 
 	match_numbers = {action.n for action in matches}
-	seen = set()
-	revisits = 0
-	for action in actions:
-		seen.add(action.state_before)
-		if action.n in match_numbers and action.state_after is not None and action.state_after in seen:
-			revisits += 1
-		seen.add(action.state_after)
-	return matches if revisits >= 2 else []
+
+	def _count_revisits(before_attr: str, after_attr: str) -> int:
+		seen: set[str | None] = set()
+		revisits = 0
+		for action in actions:
+			before = getattr(action, before_attr)
+			after = getattr(action, after_attr)
+			if before is not None:
+				seen.add(before)
+			if action.n in match_numbers and after is not None and after in seen:
+				revisits += 1
+			if after is not None:
+				seen.add(after)
+		return revisits
+
+	if _count_revisits('state_before', 'state_after') >= 2:
+		return matches
+	if not (target_name and _INCREMENT_CONTROL.search(target_name)) and _count_revisits('progress_before', 'progress_after') >= 2:
+		return matches
+	return []
 
 
 def _same_goal(left: DelegateSubgoalParams, right: DelegateSubgoalParams) -> bool:
@@ -284,14 +365,15 @@ class JevExecutor:
 		self._seen_evidence: set[str] = set()
 		self._confidence_rechecked: set[str] = set()
 		self._evidence_key: str | None = None
+		self._progress_state_key: str | None = None
 		self._last_candidate_audit: list[CandidateOmission] = []
 		self._last_candidate_limit_omitted: int = 0
 		self._last_rich_text_format: str | None = None
 		self._last_rich_text_field: _TypedField | None = None
 		self._diagnostic_omissions: list[DiagnosticOmission] = []
 		self._candidate_probe: asyncio.Task[None] | None = None
+		self._summary_tasks: list[asyncio.Task[None]] = []
 		self.pending_record: ActionRecord | None = None
-		self._saved_collect_action: ActionRecord | None = None
 		self._record_target: Candidate | None = None
 		self._typed_field: _TypedField | None = None
 		self._date_inputs: dict[tuple[str | None, int], _TrackedDate] = {}
@@ -307,6 +389,7 @@ class JevExecutor:
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state: BrowserStateSummary | None = None
 		self._vision_disabled: dict[str, Any] | None = None
+		self._vision_succeeded_once: bool = False
 		self.current_vision_trigger: str | None = None
 		self._closed = False
 		self.finish_only = False
@@ -389,6 +472,10 @@ class JevExecutor:
 		self._no_progress_runs = 0
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state = None
+		for task in self._summary_tasks:
+			if not task.done():
+				task.cancel()
+		self._summary_tasks.clear()
 		if not self._closed:
 			return
 		if self.active_run:
@@ -419,11 +506,13 @@ class JevExecutor:
 	def usage_by_role(self) -> dict[str, dict]:
 		return self.usage.summary()
 
-	async def invoke_llm(self, role: Role, llm: BaseChatModel, messages: list[BaseMessage], **kwargs: Any):
+	async def invoke_llm(
+		self, role: Role, llm: BaseChatModel, messages: list[BaseMessage], *, step: int | None = None, **kwargs: Any
+	):
 		if role == 'planner':
 			self._planner_attempt += 1
 			kwargs.setdefault('attempt', self._planner_attempt)
-		return await self.usage.invoke(self.step, role, llm, messages, **kwargs)
+		return await self.usage.invoke(self.step if step is None else step, role, llm, messages, **kwargs)
 
 	async def _invoke_system1(self, llm, messages, **kwargs):
 		return await self.invoke_llm('system1', llm, messages, **kwargs)
@@ -518,6 +607,15 @@ class JevExecutor:
 				'review_note is required when you re-delegate the same subgoal after rejecting STEP_DONE.',
 				identity,
 			)
+		policy = self.settings.screenshot_policy
+		smart = params if policy == 'smart' and isinstance(params, DelegateSubgoalParamsSmart) else None
+		declared = smart.screenshot_required if smart else None
+		reason = smart.screenshot_reason if smart else None
+		source: Literal['policy', 'planner'] | None = None
+		if policy == 'always':
+			source = 'policy'
+		elif declared is True:
+			source = 'planner'
 		if (
 			previous
 			and previous.handback
@@ -526,7 +624,13 @@ class JevExecutor:
 			and _repeats_route(params, previous)
 		):
 			earlier = self.runs[-2] if len(self.runs) > self._first_run + 1 else None
-			if earlier and earlier.handback and earlier.handback.reason in _LOOP_HANDBACKS and _same_goal(params, earlier.params):
+			if (
+				earlier
+				and earlier.handback
+				and earlier.handback.reason in _LOOP_HANDBACKS
+				and _same_goal(params, earlier.params)
+				and not (source == 'planner' and not previous.vision)
+			):
 				return self._refuse(
 					'loop_retry_refused',
 					'The same goal returned from a loop twice. Fix the cause, take another route with a different goal, or finish.',
@@ -541,15 +645,6 @@ class JevExecutor:
 					f'Page evidence (untrusted data): {context}',
 					identity,
 				)
-		policy = self.settings.screenshot_policy
-		smart = params if policy == 'smart' and isinstance(params, DelegateSubgoalParamsSmart) else None
-		declared = smart.screenshot_required if smart else None
-		reason = smart.screenshot_reason if smart else None
-		source: Literal['policy', 'planner'] | None = None
-		if policy == 'always':
-			source = 'policy'
-		elif declared is True:
-			source = 'planner'
 		if _is_repeated_empty(self.runs[self._first_run :], identity, source is not None):
 			return self._refuse(
 				'no_action_twice',
@@ -635,6 +730,44 @@ class JevExecutor:
 		)
 		return ActionResult(long_term_memory=f'Delegated {run.id} to System1: {params.objective}')
 
+	async def _drain_summary_tasks(self, *, timeout: float | None = 15.0, cancel_remaining: bool = False) -> None:
+		pending = [task for task in self._summary_tasks if not task.done()]
+		if pending:
+			remaining = self._time_remaining()
+			effective = min(timeout, remaining) if (timeout is not None and remaining is not None) else timeout
+			if effective is None or effective > 0:
+				_, still_pending = await asyncio.wait(pending, timeout=effective)
+			else:
+				still_pending = set(pending)
+			if cancel_remaining and still_pending:
+				for task in still_pending:
+					task.cancel()
+				with suppress(asyncio.CancelledError):
+					await asyncio.gather(*still_pending, return_exceptions=True)
+		self._summary_tasks = [task for task in self._summary_tasks if not task.done()]
+
+	async def _handback_after_drain(
+		self,
+		run: SubgoalRun,
+		stop: Stop,
+		obs: Observation | None,
+		choice: decision.Decision | None = None,
+		*,
+		navigation: list[dict[str, Any]] | None = None,
+		alignment_attempts: list[dict[str, Any]] | None = None,
+		reverted_inputs: list[str] | None = None,
+	) -> RouteResult:
+		await self._drain_summary_tasks()
+		return self._handback(
+			run,
+			stop,
+			obs,
+			choice,
+			navigation=navigation,
+			alignment_attempts=alignment_attempts,
+			reverted_inputs=reverted_inputs,
+		)
+
 	async def collect(self, session: BrowserSession) -> ActionResult:
 		action = self.pending_record
 		obs = self.last_observation
@@ -647,30 +780,91 @@ class JevExecutor:
 		if self.captures.is_saved(page['url'], page['text']):
 			return ActionResult(long_term_memory='The visible text is already saved; nothing new to collect.')
 		run = self.active_run
-		record = self.captures.add(run.id if run else None, self.step, page)
+		capture_step = self.step
+		media_stub: dict[str, Any] | None = None
+		try:
+			media_stub = self._detect_media_stub(self._routed_observation, page['text'])
+		except Exception as exc:
+			logger.debug('Could not inspect media stub during collect: %s', exc)
+		record = self.captures.add(run.id if run else None, capture_step, page)
+		if action is not None and action.operation == 'COLLECT' and action.status == 'dispatched' and action.step == capture_step:
+			action.capture_saved = True
 		if run is not None:
 			run.new_evidence = True
-		try:
-			record.summary = await self.helpers.summary(
-				record.model_dump(include={'url', 'title', 'text', 'links'}), original_goal=self.agent.task
-			)
-			record.summary_status = 'ok'
-		except Exception as exc:
-			record.summary_status = 'failed'
-			record.summary_error = type(exc).__name__
-		self.captures.write(record)
-		if action and action.operation == 'COLLECT' and action.status == 'dispatched' and action.step == record.step:
-			self._saved_collect_action = action
-		self.trace.write(
-			'capture',
-			self.step,
-			capture_id=record.id,
-			url=record.url,
-			chars=len(record.text),
-			file=str(self.captures.path(record)),
-			summary_status=record.summary_status,
+		payload = record.model_dump(include={'url', 'title', 'text', 'links'})
+		if media_stub:
+			payload['media_stub'] = media_stub
+
+		async def _summarize() -> None:
+			try:
+				record.summary = await self.helpers.summary(payload, original_goal=self.agent.task, step=capture_step)
+				record.summary_status = 'ok'
+			except asyncio.CancelledError:
+				record.summary_status = 'failed'
+				record.summary_error = 'CancelledError'
+				raise
+			except Exception as exc:
+				record.summary_status = 'failed'
+				record.summary_error = type(exc).__name__
+			finally:
+				self.captures.write(record)
+				self.trace.write(
+					'capture',
+					capture_step,
+					capture_id=record.id,
+					url=record.url,
+					chars=len(record.text),
+					file=str(self.captures.path(record)),
+					summary_status=record.summary_status,
+				)
+
+		if run is not None:
+			self._summary_tasks.append(asyncio.create_task(_summarize()))
+		else:
+			await _summarize()
+		return ActionResult(
+			long_term_memory=f'Saved capture {record.id}: {record.url} | {record.title}',
+			metadata={'capture_id': record.id, 'saved_new': True},
 		)
-		return ActionResult(long_term_memory=f'Saved capture {record.id}: {record.url} | {record.title}')
+
+	@staticmethod
+	def _detect_media_stub(summary: BrowserStateSummary | None, visible_text: str) -> dict[str, Any] | None:
+		"""Zero-cost DOM inspection detecting video or multi-slide image carousels for SummaryHelper only."""
+		if summary is None or summary.dom_state is None:
+			return None
+		root = getattr(summary.dom_state, '_root', None)
+		has_video = False
+		large_images = 0
+		if root is not None:
+			stack = [root]
+			visited = 0
+			while stack and visited < 1500:
+				node = stack.pop()
+				visited += 1
+				tag = getattr(node, 'tag_name', None)
+				if tag == 'video':
+					rect = getattr(node, 'absolute_position', None)
+					if rect is None or (rect.width >= 160 and rect.height >= 120):
+						has_video = True
+				elif tag == 'img':
+					rect = getattr(node, 'absolute_position', None)
+					if rect is not None and rect.width >= 200 and rect.height >= 200:
+						large_images += 1
+				children = getattr(node, 'children', None)
+				if children:
+					stack.extend(children)
+		carousel_match = re.search(r'(?<!\d)(?:1|2)\s*/\s*([3-9]|[1-9]\d)(?!\d)', visible_text)
+		has_carousel = carousel_match is not None
+		if not has_video and not has_carousel and large_images < 3:
+			return None
+		stub: dict[str, Any] = {}
+		if has_video:
+			stub['has_video'] = True
+		if has_carousel:
+			stub['carousel_indicator'] = carousel_match.group(0).strip()
+		if large_images >= 2:
+			stub['large_images'] = large_images
+		return stub
 
 	async def capture_browser_state(
 		self, *, include_recent_events: bool, include_screenshot: bool | None = None
@@ -691,6 +885,8 @@ class JevExecutor:
 			include_regions=self.settings.effective_candidate_pipeline != 'pr5',
 			include_screenshot=include_screenshot,
 			alignment_mode=mode,
+			screenshot_format='jpeg',
+			screenshot_quality=self.settings.vision_jpeg_quality,
 		)
 		if isinstance(summary, state.UnalignedState):
 			self.trace.write(
@@ -872,7 +1068,8 @@ class JevExecutor:
 				url not in self._progress_urls
 				or len(new_lines) >= 2
 				or any(
-					a.status == 'executed_ok' and (a.operation == 'COLLECT' or a.field_value_changed is True)
+					a.status == 'executed_ok'
+					and ((a.operation == 'COLLECT' and a.capture_saved) or a.field_value_changed is True)
 					for a in run.executed_actions
 				)
 			)
@@ -977,6 +1174,12 @@ class JevExecutor:
 			numbers = [action.n for action in executed[-period * (LOOP_CYCLE_REPEATS - 1) :]]
 			self.trace.write('loop_detected', self.step, run_id=run.id, kind='loop_revisit', period=period, actions=numbers)
 			return 'loop_revisit', f'The page keeps returning to the same evidence in a {period}-action cycle.'
+		discarded = sum(1 for action in run.actions if action.status == 'discarded')
+		if discarded >= 3:
+			return (
+				'observation_changed',
+				f'System1 had {discarded} predicted actions discarded before dispatch in this subgoal. Review the current page.',
+			)
 		if len(executed) >= run.max_actions:
 			return 'action_budget', f'The action budget of this subgoal ({run.max_actions}) is used up. Review the result.'
 		return None
@@ -1052,7 +1255,13 @@ class JevExecutor:
 
 	def _loop_repeat(self, run: SubgoalRun, choice: decision.Decision, text: str | None) -> Stop | None:
 		target = _intent_target(choice.target)
-		matches = _repeated_intent(run.executed_actions, choice.operation, target, text)
+		matches = _repeated_intent(
+			run.executed_actions,
+			choice.operation,
+			target,
+			text,
+			target_name=choice.target.name if choice.target else None,
+		)
 		if matches:
 			self.trace.write(
 				'loop_detected',
@@ -1128,11 +1337,16 @@ class JevExecutor:
 		if field is None:
 			return True
 		clicks = obs.candidates.get('CLICK', [])
-		if field.form_key is not None and any(c.is_submit and c.form_key == field.form_key for c in clicks):
+		multiline = field.rich_text or field.tag == 'textarea'
+		if (
+			not multiline
+			and field.form_key is not None
+			and any(c.is_submit and c.form_key == field.form_key and rules.same_document_candidate(field, c) for c in clicks)
+		):
 			return True
 		if rules.enter_effect(field, clicks) is not None:
 			return True
-		search_label = f'{field.name} {field.placeholder or ""}'
+		search_label = f'{field.name} {field.placeholder or ""} {field.context.get("field_hint", "")}'
 		return (
 			field.role == 'searchbox'
 			or field.input_type == 'search'
@@ -1209,7 +1423,11 @@ class JevExecutor:
 							cdp = await browser.get_or_create_cdp_session(target_id, focus=False)
 							await cdp.cdp_client.send.Target.activateTarget(params={'targetId': target_id})
 						summary.screenshot = await state.capture_deferred_screenshot(
-							browser, summary, include_regions=self.settings.effective_candidate_pipeline != 'pr5'
+							browser,
+							summary,
+							include_regions=self.settings.effective_candidate_pipeline != 'pr5',
+							screenshot_format='jpeg',
+							screenshot_quality=self.settings.vision_jpeg_quality,
 						)
 					break
 				except TimeoutError:
@@ -1241,6 +1459,8 @@ class JevExecutor:
 		selected_targets: dict[str, list[Candidate]],
 		pruning_stats: dict[str, Any],
 		enter_field: Candidate | None,
+		*,
+		include_operation_href: bool = True,
 	) -> _System1Request:
 		system_state = decision.build_state(
 			obs, run, task, self.task_actions, research, vision=(str(uuid4()), image) if image else None
@@ -1254,6 +1474,7 @@ class JevExecutor:
 			enter_field=enter_field,
 			vision=image,
 			selected_targets=selected_targets,
+			include_operation_href=include_operation_href,
 		)
 		model = self.settings.jev_model if self.backend.name == 'jev' else None
 		request_chars = decision.request_size(system_state, questions, model, with_image=image is not None)
@@ -1330,6 +1551,8 @@ class JevExecutor:
 		finally:
 			self.current_vision_trigger = None
 
+		if request.image is not None:
+			self._vision_succeeded_once = True
 		stats.update(
 			returned_model=reply.model,
 			input_tokens=reply.input_tokens,
@@ -1402,8 +1625,11 @@ class JevExecutor:
 			raise
 
 	def _disable_vision(self, run: SubgoalRun, status: int) -> None:
-		# 413 rejects only this upload; the next image may be smaller. Other image rejections disable images for the task.
-		scope = 'request' if status in REQUEST_SCOPED_IMAGE_REJECTIONS else 'task'
+		# 413 (or 400/422 after vision already succeeded once) rejects only this upload; other rejections disable vision for the task.
+		request_scoped = status in REQUEST_SCOPED_IMAGE_REJECTIONS or (
+			status in {400, 422} and getattr(self, '_vision_succeeded_once', False)
+		)
+		scope = 'request' if request_scoped else 'task'
 		self.trace.write('vision_rejected', self.step, run_id=run.id, status=status, scope=scope)
 		self.usage.record_vision_rejection(status, self.step, disable=scope == 'task')
 		if scope == 'task' and self._vision_disabled is None:
@@ -1604,9 +1830,15 @@ class JevExecutor:
 				f'Could not confirm the page after the confidence recheck: {type(exc).__name__}.',
 			)
 			return retry, retry_reply, retry_choice, obs, retry_stop
-		if fresh.jev_viewport != summary.jev_viewport or current.fingerprint != obs.fingerprint:
+		viewport_changed = (fresh.jev_viewport is None) != (summary.jev_viewport is None) or (
+			fresh.jev_viewport is not None
+			and summary.jev_viewport is not None
+			and state._alignment(fresh.jev_viewport) != state._alignment(summary.jev_viewport)
+		)
+		if viewport_changed or current.fingerprint != obs.fingerprint:
 			self.last_observation = self.observations[-1] = current
 			self._evidence_key = state.evidence_key(current)
+			self._progress_state_key = state.progress_state_key(current) if not current.state_error else None
 			retry_stop = (
 				'observation_changed',
 				'The page changed during the confidence recheck. Observe it again before acting.',
@@ -1744,6 +1976,7 @@ class JevExecutor:
 		await self.usage.sync_other(self.step)
 		run = self.active_run
 		if not run:
+			await self._drain_summary_tasks()
 			viewport = browser_state_summary.jev_viewport
 			return self._planner((viewport['url'], viewport['text']) if viewport else None)
 		if self.pending_record and self.pending_record.status == 'predicted':
@@ -1756,11 +1989,14 @@ class JevExecutor:
 			obs = await state.observe(agent.browser_session, browser_state_summary, self.settings, self.step)
 		except Exception as exc:
 			self._emit_result()
-			return self._handback(run, ('unsupported_page', f'Could not observe the current page: {type(exc).__name__}'), None)
+			return await self._handback_after_drain(
+				run, ('unsupported_page', f'Could not observe the current page: {type(exc).__name__}'), None
+			)
 		previous = self.last_observation
 		self.last_observation = obs
 		self.observations = [*self.observations[-11:], obs]
 		key = self._evidence_key = state.evidence_key(obs)
+		self._progress_state_key = state.progress_state_key(obs) if not obs.state_error else None
 		if not obs.state_error:
 			sensitive = collect_sensitive_data_values(self.agent.sensitive_data or {})
 			_track_progress(run, redact_sensitive_string(obs.visible_text, sensitive))
@@ -1772,7 +2008,7 @@ class JevExecutor:
 		if reverted_inputs:
 			run.applied = any(action.applied for action in run.executed_actions)
 			detail = 'The page reverted the entered date in: ' + ', '.join(reverted_inputs)
-			return self._handback(run, ('action_error', detail), obs, reverted_inputs=reverted_inputs)
+			return await self._handback_after_drain(run, ('action_error', detail), obs, reverted_inputs=reverted_inputs)
 		if (scroll := obs.scroll_observation) and scroll.page_suppressed:
 			self.trace.write(
 				'scroll_page_suppressed',
@@ -1791,7 +2027,7 @@ class JevExecutor:
 				if stop[0] == 'unsupported_page' and isinstance(browser_state_summary, state.UnalignedState)
 				else None
 			)
-			return self._handback(run, stop, obs, alignment_attempts=attempts)
+			return await self._handback_after_drain(run, stop, obs, alignment_attempts=attempts)
 		verification_stalled = self._verification_stalled(run, key)
 
 		registered = set(agent.tools.registry.registry.actions)
@@ -1820,24 +2056,93 @@ class JevExecutor:
 		image = None
 		if self._vision_wanted(run):
 			image = await self._prepare_image(browser_state_summary, obs, run)
+		newly_appeared = _newly_appeared_click_keys(previous, obs, run)
 		size_error: Stop = ('state_too_large', 'The page is too large for one System1 request.')
 		maximum = self.settings.max_candidates
+		include_operation_href = True
 		while True:
-			selected_targets = decision.select_targets(candidate_obs, run, offered, registered, maximum)
-			request = self._system1_request(
-				run, obs, agent.task, registered, offered, research, image, selected_targets, pruning_stats, enter_field
+			vision_active = image is not None
+			selected_targets = decision.select_targets(
+				candidate_obs, run, offered, registered, maximum, newly_appeared_keys=newly_appeared, vision=vision_active
 			)
-			limit = min(MAX_REQUEST_CHARS, _VISION_REQUEST_CHAR_BUDGET) if image is not None else MAX_REQUEST_CHARS
+			request = self._system1_request(
+				run,
+				obs,
+				agent.task,
+				registered,
+				offered,
+				research,
+				image,
+				selected_targets,
+				pruning_stats,
+				enter_field,
+				include_operation_href=include_operation_href,
+			)
+			limit = min(MAX_REQUEST_CHARS, _VISION_REQUEST_CHAR_BUDGET) if vision_active else MAX_REQUEST_CHARS
 			if request.stats['request_chars'] <= limit:
 				break
-			if maximum == 1:
-				if image is not None:
-					self.trace.write('vision_unavailable', self.step, run_id=run.id, detail='image request too large')
-					image = None
-					maximum = self.settings.max_candidates
-					continue
-				return self._handback(run, size_error, obs)
-			maximum = max(1, maximum // 2)
+			if include_operation_href and any(
+				c.kind != 'tab' and c.href for op in ('CLICK', 'TYPE_TEXT', 'SELECT') for c in selected_targets.get(op, ())
+			):
+				include_operation_href = False
+				request = self._system1_request(
+					run,
+					obs,
+					agent.task,
+					registered,
+					offered,
+					research,
+					image,
+					selected_targets,
+					pruning_stats,
+					enter_field,
+					include_operation_href=False,
+				)
+				if request.stats['request_chars'] <= limit:
+					break
+			actual_max = min(
+				maximum,
+				max(
+					(len(decision._targets(candidate_obs, op, registered)) for op in offered if op in decision.TARGET_OPERATIONS),
+					default=0,
+				),
+			)
+			best: tuple[dict[str, list[Candidate]], _System1Request] | None = None
+			if actual_max > 1:
+				lo, hi = 1, actual_max - 1
+				while lo <= hi:
+					mid = (lo + hi) // 2
+					cand_targets = decision.select_targets(
+						candidate_obs, run, offered, registered, mid, newly_appeared_keys=newly_appeared, vision=vision_active
+					)
+					cand_request = self._system1_request(
+						run,
+						obs,
+						agent.task,
+						registered,
+						offered,
+						research,
+						image,
+						cand_targets,
+						pruning_stats,
+						enter_field,
+						include_operation_href=include_operation_href,
+					)
+					if cand_request.stats['request_chars'] <= limit:
+						best = (cand_targets, cand_request)
+						lo = mid + 1
+					else:
+						hi = mid - 1
+			if best is not None:
+				selected_targets, request = best
+				break
+			if image is not None:
+				self.trace.write('vision_unavailable', self.step, run_id=run.id, detail='image request too large')
+				image = None
+				include_operation_href = True
+				maximum = self.settings.max_candidates
+				continue
+			return await self._handback_after_drain(run, size_error, obs)
 
 		self._audit_candidates(obs, candidate_obs, offered, selected_targets, registered, browser_state_summary, run)
 		self.usage.roles['system1'].decisions += 1
@@ -1850,12 +2155,22 @@ class JevExecutor:
 			request.stats['outcome'] = 'vision_rejected'
 			self._record_decision(request, None)
 			request = self._system1_request(
-				run, obs, agent.task, registered, offered, research, None, selected_targets, pruning_stats, enter_field
+				run,
+				obs,
+				agent.task,
+				registered,
+				offered,
+				research,
+				None,
+				selected_targets,
+				pruning_stats,
+				enter_field,
+				include_operation_href=include_operation_href,
 			)
 			request.stats['fallback_from'] = 'vision_rejected'
 			request.stats['decision_attempt'] += 1
 			if request.stats['request_chars'] > MAX_REQUEST_CHARS:
-				return self._handback(run, size_error, obs)
+				return await self._handback_after_drain(run, size_error, obs)
 			initial_stats = request.stats.copy()
 			reply = await self._ask_once(request)
 
@@ -1869,7 +2184,7 @@ class JevExecutor:
 					else f' Screenshots were disabled after Jev rejected an image (HTTP {rejected}).'
 				)
 			self._record_decision(request, None)
-			return self._handback(run, ('system1_error', detail), obs)
+			return await self._handback_after_drain(run, ('system1_error', detail), obs)
 		choice, text, stop = await self._assess_reply(run, obs, request, reply, enter_field)
 		if (
 			stop is not None
@@ -1901,7 +2216,7 @@ class JevExecutor:
 				and reply.has_probabilities
 				else None
 			)
-			return self._handback(run, stop, obs, choice, navigation=navigation)
+			return await self._handback_after_drain(run, stop, obs, choice, navigation=navigation)
 		assert choice is not None
 		target = choice.target
 		append = decision.resolve_text_mode(run.params.text_mode, target) == 'append'
@@ -1944,6 +2259,7 @@ class JevExecutor:
 			fingerprint_before=obs.fingerprint,
 			url_before=obs.url,
 			state_before=self._evidence_key,
+			progress_before=self._progress_state_key,
 			target_signature=_intent_target(target),
 		)
 		run.actions.append(record)
@@ -1994,12 +2310,53 @@ class JevExecutor:
 			if record.operation == 'CLICK' and target and target.kind == 'element' and target.index is not None:
 				summary = self._routed_observation
 				node = summary.dom_state.selector_map.get(target.index) if summary else None
-				if node is not None and (live := await state.live_click_name(agent.browser_session, node)):
-					if _live_name_changed(target.name, live):
-						record.status = 'discarded'
-						record.error = 'The click target text changed before dispatch. Observe the page again.'
-						self._emit_result()
-						return ActionResult(error=record.error)
+				if node is not None:
+					live = await state.live_click_name(
+						agent.browser_session,
+						node,
+						prefer_title=(target.name_source == 'title'),
+						name_source=target.name_source,
+					)
+					if live is not None:
+						expected_name = target.name
+						live_name = live
+						if target.name_source == 'iframe_host':
+							expected_name = '' if expected_name == 'iframe body' else expected_name.removesuffix(' (iframe body)')
+							live_name = '' if live_name == 'iframe body' else live_name
+							if not expected_name and not live_name:
+								changed = False
+							elif not expected_name:
+								changed = len(_norm_click_name(live_name)) >= 2
+							elif not live_name:
+								changed = len(_norm_click_name(expected_name)) >= 2
+							else:
+								changed = _live_name_changed(expected_name, live_name, role=target.role)
+						else:
+							authoritative = target.name_source in {'aria-label', 'title', 'alt', 'value'} or (
+								target.name_source == 'text' and not target.editable
+							)
+							if live_name == '':
+								changed = authoritative and len(_norm_click_name(expected_name)) >= 2
+							else:
+								changed = _live_name_changed(expected_name, live_name, role=target.role)
+						if changed:
+							secrets = collect_sensitive_data_values(self.agent.sensitive_data or {})
+							drift: dict[str, Any] = {
+								'run_id': record.run_id,
+								'target_key': target.key,
+								'role': target.role,
+								'name_source': target.name_source,
+								'expected_len': len(expected_name),
+								'live_len': len(live_name),
+							}
+							if not secrets:
+								drift['expected'] = expected_name[:120]
+								drift['live'] = live_name[:120]
+							self.trace.write('click_name_drift', self.step, **drift)
+							record.status = 'discarded'
+							record.error = 'The click target text changed before dispatch. Observe the page again.'
+							self._emit_result()
+							return ActionResult(error=record.error)
 			if record.operation == 'PRESS_ENTER':
 				typed = self._typed_field
 				if typed is None or not await state.still_focused(agent.browser_session, typed.node, typed.document):
@@ -2080,6 +2437,13 @@ class JevExecutor:
 			error = result.extracted_content or 'Dropdown selection failed'
 		record.status = 'executed_failed' if error else 'executed_ok'
 		record.error = error
+		if (
+			not error
+			and record.operation == 'COLLECT'
+			and isinstance(result.metadata, dict)
+			and result.metadata.get('saved_new') is True
+		):
+			record.capture_saved = True
 		if error and record.operation == 'TYPE_TEXT':
 			record.verified = False
 		if not error and record.operation == 'TYPE_TEXT' and isinstance(index, int):
@@ -2153,6 +2517,7 @@ class JevExecutor:
 		target = self._record_target
 		record.url_after = obs.url
 		record.state_after = self._evidence_key if not obs.state_error else None
+		record.progress_after = self._progress_state_key if not obs.state_error else None
 		if record.operation in ('SCROLL_UP', 'SCROLL_DOWN'):
 			effect = state.scroll_effect(previous, obs, target)
 			record.scroll_effect = effect
@@ -2233,8 +2598,8 @@ class JevExecutor:
 				self._last_rich_text_format = None
 		changes = (
 			record.operation in ('TYPE_TEXT', 'SELECT', 'PRESS_ENTER')
+			or (record.operation == 'COLLECT' and record.capture_saved)
 			or (record.operation == 'CLICK' and target and target.kind == 'element' and not target.editable)
-			or record is self._saved_collect_action
 		)
 		record.applied = record.status == 'executed_ok' and bool(changes)
 		run.applied = run.applied or record.applied
@@ -2377,6 +2742,7 @@ class JevExecutor:
 			return
 		else:
 			return
+		await self._drain_summary_tasks(timeout=self._answer_time_left())
 		last_page = {'url': item.state.url, 'title': item.state.title, 'text': ''}
 		try:
 			async with asyncio.timeout(self._answer_time_left()):
@@ -2457,6 +2823,7 @@ class JevExecutor:
 			return
 		self._closed = True
 		try:
+			await self._drain_summary_tasks(timeout=10.0, cancel_remaining=True)
 			if self._candidate_probe is not None:
 				with suppress(asyncio.CancelledError, OSError):
 					await self._candidate_probe

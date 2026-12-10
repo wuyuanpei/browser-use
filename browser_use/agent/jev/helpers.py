@@ -21,6 +21,7 @@ from browser_use.agent.jev.views import (
 	SubgoalRun,
 )
 from browser_use.llm.base import BaseChatModel
+from browser_use.llm.exceptions import ModelOutputFormatError
 from browser_use.llm.messages import SystemMessage, UserMessage
 
 
@@ -84,9 +85,14 @@ class ModelHelpers:
 			'risk': planner,
 		}
 
-	async def _call(self, role: str, prompt: str, payload: dict, schema: type[M], attempt: int = 1) -> M:
+	async def _call(
+		self, role: str, prompt: str, payload: dict, schema: type[M], attempt: int = 1, *, step: int | None = None
+	) -> M:
 		messages = [SystemMessage(content=prompt), UserMessage(content=json.dumps(payload, ensure_ascii=False, allow_nan=False))]
-		response = await self.invoke(role, self.models[role], messages, output_format=schema, attempt=attempt)
+		kwargs: dict[str, Any] = {'output_format': schema, 'attempt': attempt}
+		if step is not None:
+			kwargs['step'] = step
+		response = await self.invoke(role, self.models[role], messages, **kwargs)
 		if isinstance(response.completion, str):
 			return schema.model_validate_json(response.completion)
 		return schema.model_validate(response.completion)
@@ -120,12 +126,12 @@ class ModelHelpers:
 			return ''
 		return None
 
-	async def summary(self, page: dict, *, original_goal: str = '') -> str:
+	async def summary(self, page: dict, *, original_goal: str = '', step: int | None = None) -> str:
 		payload: dict[str, Any] = {'page': page}
 		if original_goal:
 			payload['original_goal'] = original_goal
 		response = await asyncio.wait_for(
-			self._call('summary', self.settings.summary_prompt or prompts.SUMMARY_PROMPT, payload, SummaryReply),
+			self._call('summary', self.settings.summary_prompt or prompts.SUMMARY_PROMPT, payload, SummaryReply, step=step),
 			self.timeout,
 		)
 		if not response.summary.strip():
@@ -175,7 +181,7 @@ class ModelHelpers:
 					if not response.text.strip():
 						raise ValueError('Empty final answer')
 					return response.text
-				except (ValidationError, ValueError):
+				except (ValidationError, ValueError, ModelOutputFormatError):
 					if attempt == 2:
 						raise
 					prompt += '\n\n' + prompts.OUTPUT_FORMAT_RETRY

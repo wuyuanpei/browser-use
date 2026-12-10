@@ -46,11 +46,17 @@ def test_soft_alignment_text_change_limit(added_lines, accepted):
 async def test_alignment_rejects_hard_mismatches_even_with_checks_off(monkeypatch, change):
 	before = viewport()
 	after = {**before, **change}
-	monkeypatch.setattr(state, 'read_visible_text', AsyncMock(side_effect=[before, after, before]))
+	same_doc = 'scroll' in change
+	read = AsyncMock(side_effect=[before, after, before, after] if same_doc else [before, after, before])
+	sleep = AsyncMock()
+	monkeypatch.setattr(state, 'read_visible_text', read)
+	monkeypatch.setattr(state.asyncio, 'sleep', sleep)
 	browser = Mock()
 	browser.get_browser_state_summary = AsyncMock(side_effect=[native_summary(), native_summary()])
 	result = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode='off')
 	assert isinstance(result, state.UnalignedState) and result.state_error
+	assert read.await_count == (4 if same_doc else 3)
+	assert sleep.await_count == (1 if same_doc else 0)
 	browser.update_cached_selector_map.assert_called_once_with({})
 
 

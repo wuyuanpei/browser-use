@@ -376,6 +376,8 @@ class ActionRecord(JevModel):
 	url_before: str
 	state_before: str | None = None
 	state_after: str | None = None
+	progress_before: str | None = Field(default=None, exclude=True)
+	progress_after: str | None = Field(default=None, exclude=True)
 	target_signature: str | None = None
 	status: ActionStatus = 'predicted'
 	error: str | None = None
@@ -383,6 +385,7 @@ class ActionRecord(JevModel):
 	page_changed: bool | None = None
 	field_value_changed: bool | None = Field(default=None, exclude=True)
 	stalled_click: bool = Field(default=False, exclude=True)
+	capture_saved: bool = Field(default=False, exclude=True)
 	scroll_effect: ScrollEffect | None = None
 	url_after: str | None = None
 	applied: bool = False  # counts as an actual change (D15), set when status becomes executed_ok
@@ -460,21 +463,28 @@ class Candidate(JevModel):
 	match_text: str | None = None  # for kind='option': the select_dropdown text that hits this option first (D30)
 	form_key: str | None = None  # backend node id of the nearest form ancestor, as str (D31)
 	dialog_key: str | None = None  # backend node id of the nearest dialog ancestor, as str (D31)
+	document_key: tuple[str, int] | None = Field(default=None, exclude=True)
+	name_source: str | None = Field(default=None, exclude=True)
 	rect: dict[str, int] | None = None  # clipped CSS viewport coordinates
 	click_path: tuple[int, ...] = Field(default=(), exclude=True)
 
-	def element(self) -> str:
+	def element(self, *, include_href: bool = True) -> str:
 		if self.key == 'page' and self.kind == 'scroll':
 			return '[page] the whole page'
 		if self.kind == 'tab':
 			label = f'[{self.key}] browser tab {json.dumps(self.name, ensure_ascii=False)} {self.href or ""}'
 		else:
 			label = f'[{self.key}] {self.role} {json.dumps(self.name, ensure_ascii=False)}'
+			if not self.name:
+				if color := self.context.get('color'):
+					label += f' color={json.dumps(color, ensure_ascii=False)}'
+				elif hint := self.context.get('icon_hint'):
+					label += f' hint={json.dumps(hint, ensure_ascii=False)}'
 			if self.tag == 'input' and self.input_type:
 				label += f' type={self.input_type}'
 			if self.placeholder:
 				label += f' placeholder={json.dumps(self.placeholder, ensure_ascii=False)}'
-			if self.href:
+			if include_href and self.href:
 				label += f' href={self.href}'
 		return label.rstrip()[:ELEMENT_TEXT_LIMIT]
 

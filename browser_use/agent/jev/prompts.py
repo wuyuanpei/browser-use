@@ -58,7 +58,9 @@ If a required value is missing, return {"text": null}. Otherwise return {"text":
 SUMMARY_PROMPT = """Briefly summarize this saved webpage in one or two sentences (at most 400 characters).
 Return only JSON: {"summary":"brief page summary"}.
 Summarize observed facts relevant to original_goal in the page's language. For requested items, preserve
-identifying text and whether a body ends at an expansion control. When timing matters, quote the observed
+identifying text and whether a body ends at an expansion control. Attribute facts to their actual source section:
+do not attribute a search-page aggregate AI overview or sidebar to an opened individual post's body, and explicitly
+note when an opened post's own body is video/image-only or lacks the requested text details. When timing matters, quote the observed
 date, filter or ranking period and identify what it describes. If the capture gives only current placement
 or cumulative counts, say so. The task's requested time range is never source evidence.
 The original URL and text have already been saved. Leave task completion to the planner.
@@ -69,7 +71,9 @@ saved source text and links, and the current browser observation. For each requi
 ID or current observation that supports it. Summaries help locate evidence. Judge support from what the source
 actually shows. For a requested ranking period, use evidence of the period used to compute the ranking.
 Item creation dates, current placement and lifetime counts establish different facts. For collections,
-verify distinct items and any required ordering. A capture that is truncated or from a different page
+verify distinct items and any required ordering. Do not treat a search-page aggregate summary or unrelated sidebar
+as an opened post's own content; if an opened post lacks the requested text details (such as a video or image-only
+post), skip it and collect another qualifying post. A capture that is truncated or from a different page
 may leave a requirement open. If a requirement is still unsupported, choose a concrete, untried observation
 that could establish it. If none is available, end with success=false and report the supported findings.
 When using the finish action, always set unverified_requirements to the list of user requirements still
@@ -81,6 +85,8 @@ ANSWER_PROMPT = """Write the final response to the user's original task in one p
 Return only JSON: {"text":"the response to show the user"}.
 Saved records are viewport captures, not a count of distinct posts/items. The same URL may have multiple
 overlapping captures. Combine their evidence, deduplicate items, and count only distinct qualifying items.
+When the user requests an exact count N (unless they say at least N), return at most N qualifying items without
+padding extra items. Do not attribute search-page aggregate summaries to an individual post's body.
 You receive every collected page's original URL, original text and brief summary, the bounded execution
 history, recent observations, the last page, and the completion review.
 If the user requested a summary or collected information, answer using those saved pages and include their

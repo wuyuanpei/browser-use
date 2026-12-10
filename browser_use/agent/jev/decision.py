@@ -227,31 +227,60 @@ def _candidate_terms(text: str) -> set[str]:
 	return terms
 
 
-def ranked_target_indices(targets: list[Candidate], goal_terms: set[str]) -> list[int]:
-	"""Prioritize by PR #5 relevance, preserving input order on ties."""
+_VISION_ICON_BOOST_QUOTA = 20
 
-	def priority(index: int) -> tuple[bool, int, bool]:
+
+def ranked_target_indices(
+	targets: list[Candidate],
+	goal_terms: set[str],
+	*,
+	newly_appeared_keys: Collection[str] | None = None,
+	vision: bool = False,
+) -> list[int]:
+	"""Prioritize by PR #5 relevance plus foreground structure, preserving input order on ties."""
+	boosted_icons: set[int] = set()
+	if vision:
+		icon_indices = [i for i, c in enumerate(targets) if c.context.get('unlabeled') == 'icon']
+		# Prefer icons inside dialogs or grouped toolbars/lists before generic standalone icons, capped by quota.
+		icon_indices.sort(key=lambda i: (targets[i].dialog_key is not None, 'item_position' in targets[i].context), reverse=True)
+		boosted_icons = set(icon_indices[:_VISION_ICON_BOOST_QUOTA])
+
+	def priority(index: int) -> tuple[bool, int, bool, bool]:
 		candidate = targets[index]
 		label = _candidate_terms(f'{candidate.name} {candidate.placeholder or ""}')
 		scope = _candidate_terms(' '.join(candidate.context.values()))
+		foreground = (
+			bool(newly_appeared_keys and candidate.key in newly_appeared_keys)
+			or candidate.dialog_key is not None
+			or candidate.editable
+			or candidate.kind == 'tab'
+		)
 		return (
 			candidate.key == 'page',
 			2 * sum(len(term) for term in label & goal_terms) + len(scope & goal_terms),
-			candidate.editable or candidate.kind == 'tab',
+			foreground,
+			index in boosted_icons,
 		)
 
 	return sorted(range(len(targets)), key=priority, reverse=True)
 
 
-def _limit_targets(targets: list[Candidate], maximum: int, goal_terms: set[str]) -> list[Candidate]:
+def _limit_targets(
+	targets: list[Candidate],
+	maximum: int,
+	goal_terms: set[str],
+	*,
+	newly_appeared_keys: Collection[str] | None = None,
+	vision: bool = False,
+) -> list[Candidate]:
 	if len(targets) <= maximum:
 		return targets
-	selected = ranked_target_indices(targets, goal_terms)[:maximum]
+	selected = ranked_target_indices(targets, goal_terms, newly_appeared_keys=newly_appeared_keys, vision=vision)[:maximum]
 	return [targets[index] for index in sorted(selected)]
 
 
-def _operation_target(candidate: Candidate) -> str:
-	label = candidate.element()
+def _operation_target(candidate: Candidate, *, include_href: bool = True) -> str:
+	label = candidate.element(include_href=include_href)
 	notes: list[str] = []
 	if candidate.editable and candidate.states.get('focused'):
 		notes.append('editable and already focused')
@@ -274,11 +303,24 @@ def matching_offscreen_clicks(obs: Observation, run: SubgoalRun) -> list[Candida
 
 
 def select_targets(
-	obs: Observation, run: SubgoalRun, offered: list[Operation], registered_actions: Collection[str] | None, maximum: int
+	obs: Observation,
+	run: SubgoalRun,
+	offered: list[Operation],
+	registered_actions: Collection[str] | None,
+	maximum: int,
+	*,
+	newly_appeared_keys: Collection[str] | None = None,
+	vision: bool = False,
 ) -> dict[str, list[Candidate]]:
 	goal_terms = subgoal_terms(run)
 	return {
-		op: _limit_targets(_targets(obs, op, registered_actions), maximum, goal_terms)
+		op: _limit_targets(
+			_targets(obs, op, registered_actions),
+			maximum,
+			goal_terms,
+			newly_appeared_keys=newly_appeared_keys if op == 'CLICK' else None,
+			vision=vision if op == 'CLICK' else False,
+		)
 		for op in offered
 		if op in TARGET_OPERATIONS
 	}
@@ -295,6 +337,7 @@ def build_questions(
 	enter_field: Candidate | None = None,
 	vision: PreparedImage | bool | None = None,
 	selected_targets: dict[str, list[Candidate]] | None = None,
+	include_operation_href: bool = True,
 ) -> dict[str, dict[str, Any]]:
 	params = run.params
 	if selected_targets is None:
@@ -342,7 +385,10 @@ def build_questions(
 			continue
 		targets = selected_targets[op]
 		if op in ('CLICK', 'TYPE_TEXT', 'SELECT'):
-			criteria[op] = {'description': description, 'current_targets': [_operation_target(c) for c in targets]}
+			criteria[op] = {
+				'description': description,
+				'current_targets': [_operation_target(c, include_href=include_operation_href) for c in targets],
+			}
 		target_rules = [f'Operation: {op}', wording.TARGET_RULES]
 		if op == 'TYPE_TEXT':
 			target_rules.append(wording.TYPE_TEXT_TARGET_RULE)
@@ -616,9 +662,11 @@ _FIELD_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
 )
 
 
-def _labels_match(key: str, labels: set[str]) -> bool:
-	if any(key in label or label in key for label in labels):
-		return True
+def _exact_or_substring_match(key: str, labels: set[str]) -> bool:
+	return any(key == label or (min(len(key), len(label)) >= 2 and (key in label or label in key)) for label in labels)
+
+
+def _synonym_match(key: str, labels: set[str]) -> bool:
 	for group in _FIELD_SYNONYM_GROUPS:
 		if any(tok in key for tok in group) and any(tok in label for label in labels for tok in group):
 			return True
@@ -627,6 +675,7 @@ def _labels_match(key: str, labels: set[str]) -> bool:
 
 _PAREN_COMMENT_RE = re.compile(r'[（(]([^（）()]{2,})[）)]')
 _BULLET_LINE_RE = re.compile(r'^\s*[-*•]\s+')
+_ALNUM_CJK_RE = re.compile(r'[A-Za-z0-9\u3400-\u9fff]')
 
 
 def _has_unrequested_parenthetical(value: str, goal: str | None) -> bool:
@@ -641,20 +690,37 @@ def _has_unrequested_parenthetical(value: str, goal: str | None) -> bool:
 	return False
 
 
-def _candidate_field_labels(candidate: Candidate, fields: list[Candidate]) -> set[str]:
-	labels = {
+def _unique_nearby_label(candidate: Candidate, fields: list[Candidate]) -> str | None:
+	raw = candidate.context.get('nearby_text')
+	if not raw or len(_ALNUM_CJK_RE.findall(raw)) < 2:
+		return None
+	norm = _field_label(raw)
+	if not norm:
+		return None
+	if sum(1 for f in fields if (nt := f.context.get('nearby_text')) and _field_label(nt) == norm) != 1:
+		return None
+	return norm
+
+
+def _candidate_field_labels(candidate: Candidate, fields: list[Candidate]) -> tuple[set[str], set[str]]:
+	"""Return (explicit_labels, hint_labels) so synonyms only inspect field_hint on unambiguous single-field pages."""
+	explicit = {
 		label
 		for value in (
 			candidate.name,
 			candidate.placeholder,
 			candidate.aria_label,
-			*(candidate.context.get(key) for key in ('section', 'table_row', 'form', 'field_hint')),
+			*(candidate.context.get(key) for key in ('section', 'table_row', 'form')),
 		)
 		if value and (label := _field_label(value))
 	}
+	if nearby := _unique_nearby_label(candidate, fields):
+		explicit.add(nearby)
 	if candidate.rich_text and sum(1 for f in fields if f.rich_text) == 1:
-		labels.add('body')
-	return labels
+		explicit.add('body')
+	hint_val = candidate.context.get('field_hint')
+	hints = {label} if hint_val and (label := _field_label(hint_val)) else set()
+	return explicit, hints
 
 
 def _defer_literal(value: str, target: Candidate, goal: str | None) -> bool:
@@ -687,9 +753,7 @@ def resolve_input_literal(
 		):
 			return inputs
 		return None
-	labels = _candidate_field_labels(target, fields)
 	pairs: list[tuple[str, str]] = []
-	matched: list[str] = []
 	for item in re.split(r'[;；\r\n]+', inputs):
 		if not item.strip():
 			continue
@@ -697,14 +761,30 @@ def resolve_input_literal(
 		if len(pair) != 2 or not (key := _field_label(pair[0])):
 			return None
 		val = pair[1].strip()
+		if not val:
+			return None
 		pairs.append((key, val))
-		if _labels_match(key, labels):
-			matched.append(val)
+	if not pairs:
+		return None
+	explicit_labels, hint_labels = _candidate_field_labels(target, fields)
+	all_labels = explicit_labels | hint_labels
+	synonym_labels = all_labels if len(fields) == 1 and len(pairs) == 1 else explicit_labels
+
+	def _matches(key: str, exp: set[str], hints: set[str], allow_hint_syn: bool) -> bool:
+		return _exact_or_substring_match(key, exp | hints) or _synonym_match(key, exp | hints if allow_hint_syn else exp)
+
+	# Pass 1: exact / substring match across explicit labels and field_hint.
+	matched = [val for key, val in pairs if _exact_or_substring_match(key, all_labels)]
+	# Pass 2: synonym match ONLY when Pass 1 yielded nothing; exclude field_hint on multi-field pages.
+	if not matched:
+		matched = [val for key, val in pairs if _synonym_match(key, synonym_labels)]
 	if len(matched) == 1:
 		if target.rich_text and len(pairs) > 1:
-			other_label_sets = [_candidate_field_labels(f, fields) for f in fields if f.key != target.key]
+			other_sets = [_candidate_field_labels(f, fields) for f in fields if f.key != target.key]
 			for key, _ in pairs:
-				if not _labels_match(key, labels) and not any(_labels_match(key, other) for other in other_label_sets):
+				if not _matches(key, explicit_labels, hint_labels, False) and not any(
+					_matches(key, o_exp, o_hints, False) for o_exp, o_hints in other_sets
+				):
 					return None
 		return None if _defer_literal(matched[0], target, goal) else matched[0]
 	# Single unnamed editable field on the page with a single key=value input (e.g. bare note title input).

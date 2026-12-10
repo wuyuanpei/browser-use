@@ -55,14 +55,19 @@ class ScreenshotWatchdog(BaseWatchdog):
 			# Remove highlights BEFORE taking the screenshot so they don't appear in the image.
 			# Done here (not in finally) so CancelledError is never swallowed — any await in a
 			# finally block can suppress external task cancellation.
-			# remove_highlights() has its own asyncio.timeout(3.0) internally so it won't block.
-			try:
-				await self.browser_session.remove_highlights()
-			except Exception:
-				pass
+			# Skip the extra CDP round-trip when DOM highlights are disabled.
+			if self.browser_session.browser_profile.dom_highlight_elements:
+				try:
+					await self.browser_session.remove_highlights()
+				except Exception:
+					pass
 
 			# Prepare screenshot parameters
-			params_dict: dict[str, Any] = {'format': 'png', 'captureBeyondViewport': event.full_page}
+			image_format = getattr(event, 'image_format', 'png') or 'png'
+			params_dict: dict[str, Any] = {'format': image_format, 'captureBeyondViewport': event.full_page}
+			quality = getattr(event, 'quality', None)
+			if image_format == 'jpeg' and quality is not None:
+				params_dict['quality'] = int(quality)
 			if event.clip:
 				params_dict['clip'] = {
 					'x': event.clip['x'],

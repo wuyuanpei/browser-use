@@ -59,21 +59,22 @@ async def test_center_size_growth_preserves_capture_and_deferred_screenshot(monk
 @pytest.mark.parametrize('mode', ['enforce', 'record'])
 @pytest.mark.parametrize('change', ['minor', 'large', 'nan', 'container', 'presence', 'title'])
 async def test_center_position_and_document_drift(monkeypatch, mode, change):
-	views: list[dict[str, Any]] = [dict(viewport(), centerBackendNodeId=42, centerScroll=[0, 3000]) for _ in range(3)]
+	views: list[dict[str, Any]] = [dict(viewport(), centerBackendNodeId=42, centerScroll=[0, 3000]) for _ in range(4)]
 	for n, view in enumerate(views):
 		if change in ('minor', 'large'):
 			top = n * (40 if change == 'minor' else 150)
 			view['centerScroll'] = [top, 3000 - top]
-		elif change == 'nan' and n:
+		elif change == 'nan' and n in (1, 3):
 			view['centerScroll'] = [float('nan'), 3000]
 		elif change == 'container':
 			view.update(centerBackendNodeId=42 + n, centerScroll=[0, 3000 + n * 1800])
-		elif change == 'presence' and n != 1:
+		elif change == 'presence' and n in (0, 2):
 			view['centerScroll'] = None
 		elif change == 'title':
 			view['title'] = f'{view["title"]}{n}'
 	read = AsyncMock(side_effect=views)
 	monkeypatch.setattr(state, 'read_visible_text', read)
+	monkeypatch.setattr(state.asyncio, 'sleep', AsyncMock())
 	browser = Mock()
 	browser.get_browser_state_summary = AsyncMock(side_effect=[native_summary(), native_summary()])
 	result = await state.capture_aligned_state(browser, include_recent_events=False, alignment_mode=mode)
@@ -82,14 +83,17 @@ async def test_center_position_and_document_drift(monkeypatch, mode, change):
 		assert result.jev_alignment_drift is not None
 		attempts: list[dict[str, Any]] = [result.jev_alignment_drift]
 	else:
-		assert isinstance(result, state.UnalignedState) and read.await_count == 3
+		assert isinstance(result, state.UnalignedState) and read.await_count == 4
 		attempts = result.alignment_attempts
 	component = {'container': 'centerBackendNodeId', 'title': 'title'}.get(change, 'centerScroll')
 	for n, attempt in enumerate(attempts):
 		assert attempt['components'] == [component]
 		assert not attempt['ignored_components']
 		if component == 'centerScroll':
-			assert attempt['center_scroll'] == {'before': views[n]['centerScroll'], 'after': views[n + 1]['centerScroll']}
+			assert attempt['center_scroll'] == {
+				'before': views[2 * n]['centerScroll'],
+				'after': views[2 * n + 1]['centerScroll'],
+			}
 		else:
 			assert 'center_scroll' not in attempt
 
@@ -142,14 +146,15 @@ def test_region_size_remains_in_no_effect_fingerprint_but_diagnostics_do_not_cha
 		('name', ['Panel', 'Offers', 'Recent'], False),
 		('scrollHeight', [600, 900, 1200], False),
 		('clientHeight', [120, 140, 150], False),
-		('backendNodeId', [9, 10, 11], True),
-		('scrollTop', [0, 20, 40], True),
+		('backendNodeId', [9, 10, 10, 11], True),
+		('scrollTop', [0, 20, 20, 40], True),
 	],
 )
 async def test_capture_compares_region_identity_and_position(monkeypatch, field, values, reject):
 	views = [viewport(**{field: v}) for v in values]
 	read = AsyncMock(side_effect=views)
 	monkeypatch.setattr(state, 'read_visible_text', read)
+	monkeypatch.setattr(state.asyncio, 'sleep', AsyncMock())
 	browser = Mock()
 	browser.get_browser_state_summary = AsyncMock(side_effect=[native_summary(), native_summary()])
 	result = await state.capture_aligned_state(browser, include_recent_events=False)
@@ -157,7 +162,7 @@ async def test_capture_compares_region_identity_and_position(monkeypatch, field,
 		assert isinstance(result, state.UnalignedState) and result.screenshot is None
 		part = 'regions.identity' if field == 'backendNodeId' else 'regions.scroll'
 		assert [a['components'] for a in result.alignment_attempts] == [[part], [part]]
-		assert read.await_count == 3
+		assert read.await_count == 4
 	else:
 		assert not result.state_error and result.screenshot == 'png' and result.jev_viewport == views[1]
 		assert read.await_count == 2
@@ -221,9 +226,15 @@ async def test_failed_capture_check_and_handback_have_the_same_two_attempts(tmp_
 		state,
 		'read_visible_text',
 		AsyncMock(
-			side_effect=[viewport(), viewport('A\nC', name='Offers', scrollHeight=700), viewport('A\nC', backendNodeId=10)]
+			side_effect=[
+				viewport(),
+				viewport('A\nC', name='Offers', scrollHeight=700),
+				viewport('A\nC', name='Offers', scrollHeight=700),
+				viewport('A\nC', backendNodeId=10),
+			]
 		),
 	)
+	monkeypatch.setattr(state.asyncio, 'sleep', AsyncMock())
 	try:
 		summary = await e.capture_browser_state(include_recent_events=False)
 		assert isinstance(summary, state.UnalignedState)
@@ -253,3 +264,18 @@ async def test_failed_capture_check_and_handback_have_the_same_two_attempts(tmp_
 	finally:
 		await agent.eventbus.stop(clear=True, timeout=3)
 		await e.aclose()
+
+
+@pytest.mark.parametrize('deferred', [False, True])
+async def test_screenshot_internal_type_error_is_propagated_once(monkeypatch, deferred):
+	monkeypatch.setattr(state, 'read_visible_text', AsyncMock(return_value=viewport()))
+	capture = AsyncMock(side_effect=TypeError('internal screenshot error'))
+	browser = Mock(agent_focus_target_id='tab', take_screenshot=capture, get_browser_state_summary=capture)
+	with pytest.raises(TypeError, match='internal screenshot error'):
+		if deferred:
+			summary = native_summary()
+			summary.jev_viewport = viewport()
+			await state.capture_deferred_screenshot(browser, summary, include_regions=True, screenshot_format='jpeg')
+		else:
+			await state.capture_aligned_state(browser, include_recent_events=False, screenshot_format='jpeg')
+	capture.assert_awaited_once()

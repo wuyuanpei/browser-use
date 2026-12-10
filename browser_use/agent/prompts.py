@@ -504,13 +504,16 @@ Available tabs:
 
 				# Resize screenshot if llm_screenshot_size is configured
 				processed_screenshot = self._resize_screenshot(screenshot)
+				media_type: Literal['image/jpeg', 'image/png'] = (
+					'image/jpeg' if processed_screenshot.startswith('/9j/') else 'image/png'
+				)
 
 				# Add the screenshot
 				content_parts.append(
 					ContentPartImageParam(
 						image_url=ImageURL(
-							url=f'data:image/png;base64,{processed_screenshot}',
-							media_type='image/png',
+							url=f'data:{media_type};base64,{processed_screenshot}',
+							media_type=media_type,
 							detail=self.vision_detail_level,
 						),
 					)

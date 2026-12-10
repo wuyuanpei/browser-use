@@ -2,7 +2,11 @@
 
 from typing import Any
 
-from browser_use.dom.serializer.clickable_elements import ClickableElementDetector, single_hidden_check_descendant
+from browser_use.dom.serializer.clickable_elements import (
+	ClickableElementDetector,
+	_is_hidden_check_input,
+	single_hidden_check_descendant,
+)
 from browser_use.dom.serializer.paint_order import PaintOrderRemover
 from browser_use.dom.utils import cap_text_length
 from browser_use.dom.views import (
@@ -156,6 +160,7 @@ class DOMTreeSerializer:
 		start_step4 = time.time()
 		self._reserve_backend_node_ids(filtered_tree)
 		self._assign_interactive_indices_and_mark_new_nodes(filtered_tree)
+		self._assign_hidden_input_label_proxies(filtered_tree)
 		end_step4 = time.time()
 		self.timing_info['assign_interactive_indices'] = end_step4 - start_step4
 
@@ -781,6 +786,88 @@ class DOMTreeSerializer:
 		# Process children
 		for child in node.children:
 			self._assign_interactive_indices_and_mark_new_nodes(child)
+
+	def _assign_hidden_input_label_proxies(self, filtered_tree: SimplifiedNode | None) -> None:
+		"""Index visible <label for="X"> when its target radio/checkbox <input id="X"> is hidden and unindexed."""
+		if filtered_tree is None:
+			return
+		indexed_keys = {(n.target_id, n.backend_node_id) for n in self._selector_map.values()}
+		hidden_inputs: dict[tuple[str | None, int, int | None, str], EnhancedDOMTreeNode] = {}
+
+		def _is_disabled_input(inp: EnhancedDOMTreeNode) -> bool:
+			if inp.attributes and 'disabled' in inp.attributes:
+				return True
+			if inp.ax_node and inp.ax_node.properties:
+				return any(prop.name == 'disabled' and prop.value for prop in inp.ax_node.properties)
+			return False
+
+		def _collect_hidden_inputs(node: EnhancedDOMTreeNode, doc_id: int, shadow_id: int | None) -> None:
+			cur_doc = id(node) if node.node_type == NodeType.DOCUMENT_NODE else doc_id
+			cur_shadow = None if node.node_type == NodeType.DOCUMENT_NODE else shadow_id
+			if (
+				node.node_type == NodeType.ELEMENT_NODE
+				and node.tag_name == 'input'
+				and node.attributes
+				and (input_id := node.attributes.get('id'))
+				and _is_hidden_check_input(node)
+				and (node.target_id, node.backend_node_id) not in indexed_keys
+				and not _is_disabled_input(node)
+			):
+				hidden_inputs.setdefault((node.target_id, cur_doc, cur_shadow, input_id), node)
+			if node.content_document is not None:
+				_collect_hidden_inputs(node.content_document, id(node.content_document), None)
+			for child in node.children:
+				_collect_hidden_inputs(child, cur_doc, cur_shadow)
+			for shadow in node.shadow_roots or ():
+				_collect_hidden_inputs(shadow, cur_doc, id(shadow))
+
+		root_doc_id = id(self.root_node)
+		_collect_hidden_inputs(self.root_node, root_doc_id, None)
+		if not hidden_inputs:
+			return
+
+		def _index_labels(snode: SimplifiedNode, doc_id: int, shadow_id: int | None) -> None:
+			orig = snode.original_node
+			if orig.node_type == NodeType.DOCUMENT_NODE:
+				cur_doc, cur_shadow = id(orig), None
+			elif orig.node_type == NodeType.DOCUMENT_FRAGMENT_NODE and orig.shadow_root_type is not None:
+				cur_doc, cur_shadow = doc_id, id(orig)
+			else:
+				cur_doc, cur_shadow = doc_id, shadow_id
+			if (
+				not snode.excluded_by_parent
+				and not snode.ignored_by_paint_order
+				and not snode.is_interactive
+				and orig.tag_name == 'label'
+				and orig.attributes
+				and (for_id := orig.attributes.get('for'))
+				and orig.snapshot_node
+				and orig.is_visible
+				and (target_inp := hidden_inputs.get((orig.target_id, cur_doc, cur_shadow, for_id))) is not None
+			):
+				# Skip labels that explicitly wrap their own target input (handled by wrapped-label rules).
+				cur = target_inp.parent
+				wraps_target = False
+				while cur is not None:
+					if cur is orig:
+						wraps_target = True
+						break
+					cur = cur.parent
+				if not wraps_target:
+					snode.is_interactive = True
+					snode.selector_index = self._allocate_selector_index(orig.backend_node_id)
+					self._selector_map[snode.selector_index] = orig
+					self._interactive_counter += 1
+					if self._previous_cached_selector_map is not None:
+						snode.is_new = (str(orig.session_id), orig.backend_node_id) not in self._previous_node_ids
+			if orig.tag_name in {'iframe', 'frame'} and orig.content_document is not None:
+				child_doc, child_shadow = id(orig.content_document), None
+			else:
+				child_doc, child_shadow = cur_doc, cur_shadow
+			for child in snode.children:
+				_index_labels(child, child_doc, child_shadow)
+
+		_index_labels(filtered_tree, root_doc_id, None)
 
 	def _apply_bounding_box_filtering(self, node: SimplifiedNode | None) -> SimplifiedNode | None:
 		"""Filter children contained within propagating parent bounds."""

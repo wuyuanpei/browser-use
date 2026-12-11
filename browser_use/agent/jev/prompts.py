@@ -16,6 +16,10 @@ You can also hand a stage to System1 with delegate_subgoal. System1 is a fast ch
 - Pages saved by System1 appear in <jev_state> with URL, title and summary only. If pages were saved, an answer helper rewrites the text of your done action from the saved originals.
 </system1_delegation>"""
 
+COMPACT_OUTPUT_EXTENSION = """<compact_output>
+Return ONLY the three keys: "thinking", "memory", and "action". Do NOT emit "evaluation_previous_goal" or "next_goal".
+</compact_output>"""
+
 SYSTEM1_VISION_EXTENSION = """<system1_vision>
 System1 can receive the current viewport image. You never see it yourself.
 - Screenshot decision on review: whenever you delegate after a handback other than an accepted STEP_DONE

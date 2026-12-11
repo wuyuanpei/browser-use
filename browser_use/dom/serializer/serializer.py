@@ -1023,7 +1023,7 @@ class DOMTreeSerializer:
 		return False
 
 	@staticmethod
-	def _get_child_image_context(node: SimplifiedNode) -> str:
+	def _get_child_image_context(node: SimplifiedNode, *, include_image_src: bool = True) -> str:
 		"""Extract compact context from an interactive image and its descendants."""
 
 		image_context: list[str] = []
@@ -1056,9 +1056,10 @@ class DOMTreeSerializer:
 				if attr_value:
 					parts.append(f'{output_name}={cap_text_length(attr_value, 100)}')
 
-			src = normalize_src(str(attributes.get('src') or ''))
-			if src:
-				parts.append(f'image_src={cap_text_length(src, 100)}')
+			if include_image_src:
+				src = normalize_src(str(attributes.get('src') or ''))
+				if src:
+					parts.append(f'image_src={cap_text_length(src, 100)}')
 
 			if parts:
 				image_context.append(' '.join(parts))
@@ -1086,7 +1087,13 @@ class DOMTreeSerializer:
 		return ' '.join(image_context)
 
 	@staticmethod
-	def serialize_tree(node: SimplifiedNode | None, include_attributes: list[str], depth: int = 0) -> str:
+	def serialize_tree(
+		node: SimplifiedNode | None,
+		include_attributes: list[str],
+		depth: int = 0,
+		*,
+		include_image_src: bool = True,
+	) -> str:
 		"""Serialize the optimized tree to string format."""
 		if not node:
 			return ''
@@ -1095,7 +1102,9 @@ class DOMTreeSerializer:
 		if hasattr(node, 'excluded_by_parent') and node.excluded_by_parent:
 			formatted_text = []
 			for child in node.children:
-				child_text = DOMTreeSerializer.serialize_tree(child, include_attributes, depth)
+				child_text = DOMTreeSerializer.serialize_tree(
+					child, include_attributes, depth, include_image_src=include_image_src
+				)
 				if child_text:
 					formatted_text.append(child_text)
 			return '\n'.join(formatted_text)
@@ -1108,7 +1117,9 @@ class DOMTreeSerializer:
 			# Skip displaying nodes marked as should_display=False
 			if not node.should_display:
 				for child in node.children:
-					child_text = DOMTreeSerializer.serialize_tree(child, include_attributes, depth)
+					child_text = DOMTreeSerializer.serialize_tree(
+						child, include_attributes, depth, include_image_src=include_image_src
+					)
 					if child_text:
 						formatted_text.append(child_text)
 				return '\n'.join(formatted_text)
@@ -1157,7 +1168,7 @@ class DOMTreeSerializer:
 					node.original_node, include_attributes, text_content
 				)
 				if node.is_interactive:
-					image_context = DOMTreeSerializer._get_child_image_context(node)
+					image_context = DOMTreeSerializer._get_child_image_context(node, include_image_src=include_image_src)
 					if image_context:
 						if attributes_html_str:
 							attributes_html_str += f' {image_context}'
@@ -1252,7 +1263,9 @@ class DOMTreeSerializer:
 
 			# Process shadow DOM children
 			for child in node.children:
-				child_text = DOMTreeSerializer.serialize_tree(child, include_attributes, next_depth)
+				child_text = DOMTreeSerializer.serialize_tree(
+					child, include_attributes, next_depth, include_image_src=include_image_src
+				)
 				if child_text:
 					formatted_text.append(child_text)
 
@@ -1269,7 +1282,9 @@ class DOMTreeSerializer:
 		# Process children (for non-shadow elements)
 		if node.original_node.node_type != NodeType.DOCUMENT_FRAGMENT_NODE:
 			for child in node.children:
-				child_text = DOMTreeSerializer.serialize_tree(child, include_attributes, next_depth)
+				child_text = DOMTreeSerializer.serialize_tree(
+					child, include_attributes, next_depth, include_image_src=include_image_src
+				)
 				if child_text:
 					formatted_text.append(child_text)
 

@@ -468,6 +468,20 @@ def _minor_alignment_drift(before: dict, after: dict, comparison: dict) -> bool:
 	return max(comparison['text'].values()) <= line_limit
 
 
+def viewport_aligned(before: dict[str, Any] | None, after: dict[str, Any] | None) -> bool:
+	"""Return True when two viewport snapshots represent the same aligned page state."""
+	if not before or not after:
+		return False
+	if not before.get('url') or not after.get('url') or not before.get('target_id'):
+		return False
+	if before.get('target_id') != after.get('target_id'):
+		return False
+	if _alignment(before) == _alignment(after):
+		return True
+	comparison = _alignment_attempt(1, before, after, after.get('url', ''))
+	return _counter_only_text_drift(before, after, comparison)
+
+
 async def capture_aligned_state(
 	browser: BrowserSession,
 	*,

@@ -188,7 +188,13 @@ def test_answer_prompt_preserves_supported_judgments_and_counts_nights():
 async def test_planner_screenshot_policy_schema_and_prompt(mode, variant, flash, thinking, pr5_planner, tmp_path):
 	expected = {'$defs': pr5_planner['definitions'][mode], **pr5_planner['output'][variant]}
 	for policy in ('off', 'always', 'smart'):
-		settings = JevSettings(jev_api_key='local-test', mode=mode, screenshot_policy=policy, trace_path=tmp_path / 'trace.jsonl')
+		settings = JevSettings(
+			jev_api_key='local-test',
+			mode=mode,
+			screenshot_policy=policy,
+			compact_planner_output=False,
+			trace_path=tmp_path / 'trace.jsonl',
+		)
 		agent = make_agent(
 			'Check planner contract', [], settings, flash_mode=flash, use_thinking=thinking, max_actions_per_step=1
 		)

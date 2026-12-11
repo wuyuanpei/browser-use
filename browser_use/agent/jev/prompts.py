@@ -18,7 +18,6 @@ You can also hand a stage to System1 with delegate_subgoal. System1 is a fast ch
 
 COMPACT_OUTPUT_EXTENSION = """<compact_output>
 Return ONLY the three keys: "thinking", "memory", and "action". Do NOT emit "evaluation_previous_goal" or "next_goal".
-Keep "thinking" to 1-2 concise sentences focused only on what changed and the immediate next step; do not repeat the same facts across "thinking", "memory", and action arguments.
 </compact_output>"""
 
 SYSTEM1_VISION_EXTENSION = """<system1_vision>

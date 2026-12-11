@@ -671,9 +671,11 @@ class BrowserUseRun:
 			budget = None if self._deadline is None else self._deadline - time.monotonic()
 			if budget is not None and budget <= 0:
 				raise RunCancelled('timeout')
-			bundle_updates: dict[str, Any] = {}
-			if settings.jev_latency_bundle == 'phase1':
-				bundle_updates = JevSettings.latency_optimized_updates()
+			bundle_updates: dict[str, Any] = (
+				JevSettings.latency_optimized_updates()
+				if settings.jev_latency_bundle == 'phase1'
+				else JevSettings.latency_off_updates()
+			)
 			jev_config['jev'] = JevSettings.model_validate(
 				{
 					**bundle_updates,

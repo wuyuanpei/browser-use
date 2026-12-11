@@ -83,7 +83,7 @@ class RunSettings(BaseModel):
 	min_target_probability: float | None = Field(default=None, ge=0, le=1)
 	confidence_check: Literal['enforce', 'record'] = 'record'
 	record_candidate_diagnostics: bool = True
-	jev_latency_bundle: JevLatencyBundle = 'off'
+	jev_latency_bundle: JevLatencyBundle = 'phase1'
 	execution: ExecutionModel
 	evaluation: EvaluationModel
 	headless: bool
@@ -255,7 +255,7 @@ def runtime_settings(
 	timeout = float(configured_timeout) if configured_timeout else None
 	if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
 		raise ValueError('PLANNER_TIMEOUT_SECONDS must be positive and finite')
-	raw_bundle = os.getenv(JEV_LATENCY_BUNDLE_ENV, '').strip().lower() or 'off'
+	raw_bundle = os.getenv(JEV_LATENCY_BUNDLE_ENV, '').strip().lower() or 'phase1'
 	if raw_bundle not in ('off', 'phase1'):
 		raise ValueError('jev_latency_bundle must be off or phase1')
 	latency_bundle = cast(JevLatencyBundle, raw_bundle)

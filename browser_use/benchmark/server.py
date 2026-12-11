@@ -380,7 +380,7 @@ def main():
 		'--jev-latency-bundle',
 		choices=('off', 'phase1'),
 		default=None,
-		help='Enable Jev Phase 1 latency/token optimization preset (off or phase1).',
+		help='Select Jev Phase 1 latency/token optimization preset (default: phase1; use off for baseline A/B).',
 	)
 	parser.add_argument(
 		'--chrome-active-port-file',

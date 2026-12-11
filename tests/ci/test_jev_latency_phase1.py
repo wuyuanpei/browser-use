@@ -132,15 +132,34 @@ def _make_summary(
 
 
 def test_latency_optimized_updates_preset():
+	default_iso = JevSettings()
+	assert default_iso.mode == 'isolated'
+	assert default_iso.reuse_state_after_delegate is True
+	assert default_iso.prune_planner_dom_attributes is True
+	assert default_iso.dedup_planner_viewport is False
+	assert default_iso.compact_planner_output is True
+	assert default_iso.planner_max_tokens == 2048
+	assert default_iso.trim_answer_dom is False
+	assert default_iso.record_latency_metrics is True
+
 	iso = JevSettings(**JevSettings.latency_optimized_updates())
 	assert iso.mode == 'isolated'
 	assert iso.reuse_state_after_delegate is True
 	assert iso.prune_planner_dom_attributes is True
-	assert iso.dedup_planner_viewport is True
+	assert iso.dedup_planner_viewport is False
 	assert iso.compact_planner_output is True
 	assert iso.planner_max_tokens == 2048
 	assert iso.trim_answer_dom is False
 	assert iso.record_latency_metrics is True
+
+	off_iso = JevSettings(**JevSettings.latency_off_updates())
+	assert off_iso.reuse_state_after_delegate is False
+	assert off_iso.prune_planner_dom_attributes is False
+	assert off_iso.dedup_planner_viewport is False
+	assert off_iso.compact_planner_output is False
+	assert off_iso.planner_max_tokens is None
+	assert off_iso.trim_answer_dom is False
+	assert off_iso.record_latency_metrics is False
 
 
 def test_compact_planner_output_schema_and_validation(tmp_path: Path):
@@ -194,9 +213,11 @@ def test_compact_planner_output_schema_and_validation(tmp_path: Path):
 	assert parsed.current_state.evaluation_previous_goal == ''
 	assert parsed.current_state.next_goal == ''
 
-	# System prompt includes compact output extension
+	# System prompt includes neutral compact output extension without capping or nudging thinking length
 	sys_text = agent._message_manager.system_prompt.text
 	assert '<compact_output>' in sys_text
+	assert '1-2 concise sentences' not in sys_text
+	assert 'Use "thinking" freely' not in sys_text
 
 
 def test_planner_max_tokens_caps_deepseek_without_mutating_caller(tmp_path: Path):

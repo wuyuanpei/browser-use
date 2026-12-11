@@ -36,13 +36,16 @@ def load_context(folder):
 	events = []
 	events_path = folder / 'events.jsonl'
 	if events_path.exists():
-		for line in events_path.read_text(encoding='utf-8').splitlines():
-			try:
-				event = json.loads(line)
-			except ValueError:
-				continue
-			if event.get('event') in {'action_started', 'action_executed', 'action_result', 'action_rejected'}:
-				events.append(event)
+		with events_path.open(encoding='utf-8-sig') as stream:
+			for line in stream:
+				if not line.strip():
+					continue
+				try:
+					event = json.loads(line)
+				except ValueError:
+					continue
+				if event.get('event') in {'action_started', 'action_executed', 'action_result', 'action_rejected'}:
+					events.append(event)
 	context = build_context(
 		state,
 		samples,

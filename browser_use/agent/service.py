@@ -850,6 +850,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		self._jev.finish_only = False
 		if self._jev.settings.mode == 'isolated':
 			planner_actions = ['delegate_subgoal', 'finish']
+			# A task that provides files may upload them directly; System1 has no file-chooser action.
 			if self.available_file_paths and 'upload_file' in self.tools.registry.registry.actions:
 				planner_actions.append('upload_file')
 			self.PlannerDoneAgentOutput = self._output_model_for_actions(

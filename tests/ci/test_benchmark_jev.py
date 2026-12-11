@@ -28,6 +28,7 @@ from browser_use.benchmark.models import (
 	load_profile_environment,
 	runtime_settings,
 )
+from browser_use.benchmark.tasks import VERSION as SUITE_VERSION
 from browser_use.benchmark.tasks import CaseProbe
 from browser_use.benchmark.token_usage import aggregate_token_usage, token_usage
 from tests.ci.jev_support import capture_logger
@@ -471,7 +472,7 @@ def test_server_accepts_visual_presets_and_ignores_legacy_vision_setting(tmp_pat
 	assert manager._settings is not None and manager._settings.screenshot_policy == 'smart'
 	assert all('vision_escalation' not in record for record in (manifest, batch, *batch['attempts']))
 	assert vision_warnings.messages.count('Ignoring removed vision_escalation setting.') == len(preset_ids) + 1
-	assert manifest['suite_version'] == '2026-11-26.1'
+	assert manifest['suite_version'] == SUITE_VERSION
 
 
 @pytest.mark.parametrize(
@@ -1428,3 +1429,51 @@ def test_cancelled_planner_retry_keeps_earlier_raw_reply_and_usage(httpserver, h
 	finally:
 		release_retry.set()
 		run.close()
+
+
+def test_bound_browser_evaluation_value_includes_exception_location_and_description():
+	from browser_use.benchmark.engine import _BoundBrowser
+
+	with pytest.raises(RuntimeError, match=r'Browser evaluation failed: Uncaught \(line 772, col 62\) \| TypeError: Invalid URL'):
+		_BoundBrowser._evaluation_value(
+			{
+				'exceptionDetails': {
+					'text': 'Uncaught',
+					'lineNumber': 772,
+					'columnNumber': 62,
+					'exception': {'description': 'TypeError: Invalid URL'},
+				}
+			}
+		)
+
+	with pytest.raises(RuntimeError, match=r'^Browser evaluation failed: Uncaught$'):
+		_BoundBrowser._evaluation_value({'exceptionDetails': {'text': 'Uncaught'}})
+
+
+async def test_snapshot_js_skips_malformed_anchor_href(httpserver: HTTPServer, tmp_path: Path):
+	from browser_use.benchmark.engine import READ_STATE, _BoundBrowser
+	from browser_use.browser import BrowserProfile, BrowserSession
+
+	httpserver.expect_request('/favicon.ico').respond_with_data('', status=204)
+	httpserver.expect_request('/bad-href').respond_with_data(
+		'<!doctype html><html><body>'
+		'<a href="http://[invalid">Broken link</a>'
+		'<a href="https://example.com/ok">Good link</a>'
+		'</body></html>',
+		content_type='text/html; charset=utf-8',
+	)
+	session = BrowserSession(browser_profile=BrowserProfile(headless=True, user_data_dir=str(tmp_path / 'profile')))
+	await session.start()
+	try:
+		await session.navigate_to(httpserver.url_for('/bad-href'))
+		cdp = await session.get_or_create_cdp_session()
+		raw = await cdp.cdp_client.send.Runtime.evaluate(
+			params={'expression': READ_STATE, 'returnByValue': True, 'awaitPromise': True},
+			session_id=cdp.session_id,
+		)
+		page = _BoundBrowser._evaluation_value(dict(raw))
+		assert isinstance(page, dict)
+		urls = [link['url'] for link in page['links']]
+		assert urls == ['https://example.com/ok']
+	finally:
+		await session.kill()

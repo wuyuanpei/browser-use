@@ -137,6 +137,45 @@ class JevSettings(JevModel):
 	verify_typed_text: bool = True
 	checks: Annotated[JevChecks, BeforeValidator(_parse_checks)] = Field(default_factory=JevChecks)
 	risky_action_labels: list[str] | None = None
+	# latency & token optimization switches (safe lossless Phase 1 switches default-on;
+	# lossy viewport/DOM trims stay default-off)
+	reuse_state_after_delegate: bool = True
+	prune_planner_dom_attributes: bool = True
+	dedup_planner_viewport: bool = False
+	compact_planner_output: bool = True
+	planner_max_tokens: int | None = Field(default=2048, gt=0, le=32768)
+	trim_answer_dom: bool = False
+	record_latency_metrics: bool = True
+
+	@classmethod
+	def latency_optimized_updates(cls) -> dict[str, Any]:
+		"""Return recommended Phase 1 flag overrides for Jev latency & token optimization."""
+		return {
+			'reuse_state_after_delegate': True,
+			'prune_planner_dom_attributes': True,
+			# Keep Current viewport by default in Phase 1: live validation showed viewport text
+			# carries lines absent from serialized DOM (mail headers, rich-text body, feed cards).
+			'dedup_planner_viewport': False,
+			'compact_planner_output': True,
+			'planner_max_tokens': 2048,
+			# Keep final_browser_observation in answer LLM payload when answer runs so below-the-fold
+			# rendered DOM facts remain verifiable alongside viewport-only captures/last_page.
+			'trim_answer_dom': False,
+			'record_latency_metrics': True,
+		}
+
+	@classmethod
+	def latency_off_updates(cls) -> dict[str, Any]:
+		"""Return explicit flag overrides disabling all Phase 1 latency/token switches (for A/B)."""
+		return {
+			'reuse_state_after_delegate': False,
+			'prune_planner_dom_attributes': False,
+			'dedup_planner_viewport': False,
+			'compact_planner_output': False,
+			'planner_max_tokens': None,
+			'trim_answer_dom': False,
+			'record_latency_metrics': False,
+		}
 
 	@property
 	def effective_candidate_pipeline(self) -> EffectiveCandidatePipeline:

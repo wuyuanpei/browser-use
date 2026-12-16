@@ -20,6 +20,8 @@ PROVIDER = 'browser_use'
 _LEGACY_SETTING_UNSET = object()
 DEFAULT_RUN_TIMEOUT_SECONDS = 345
 ExecutionMode = Literal['direct', 'isolated', 'collaborative']
+JevLatencyBundle = Literal['off', 'phase1']
+JEV_LATENCY_BUNDLE_ENV = 'BROWSER_USE_BENCHMARK_JEV_LATENCY_BUNDLE'
 DEBUG_PROFILE = 'debug'
 FINAL_REPORT_PROFILE = 'final_report'
 DEEPSEEK_URL = 'https://api.deepseek.com/v1'
@@ -81,6 +83,7 @@ class RunSettings(BaseModel):
 	min_target_probability: float | None = Field(default=None, ge=0, le=1)
 	confidence_check: Literal['enforce', 'record'] = 'record'
 	record_candidate_diagnostics: bool = True
+	jev_latency_bundle: JevLatencyBundle = 'phase1'
 	execution: ExecutionModel
 	evaluation: EvaluationModel
 	headless: bool
@@ -252,8 +255,13 @@ def runtime_settings(
 	timeout = float(configured_timeout) if configured_timeout else None
 	if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
 		raise ValueError('PLANNER_TIMEOUT_SECONDS must be positive and finite')
+	raw_bundle = os.getenv(JEV_LATENCY_BUNDLE_ENV, '').strip().lower() or 'phase1'
+	if raw_bundle not in ('off', 'phase1'):
+		raise ValueError('jev_latency_bundle must be off or phase1')
+	latency_bundle = cast(JevLatencyBundle, raw_bundle)
 	try:
-		max_tokens = int(os.getenv('PLANNER_MAX_TOKENS') or '4096')
+		default_max_tokens = '2048' if (jev is not None and latency_bundle != 'off') else '4096'
+		max_tokens = int(os.getenv('PLANNER_MAX_TOKENS') or default_max_tokens)
 		if max_tokens <= 0:
 			raise ValueError()
 	except ValueError:
@@ -268,6 +276,7 @@ def runtime_settings(
 		confidence_check=cast(Literal['enforce', 'record'], raw_confidence_check),
 		record_candidate_diagnostics=jev is not None
 		and os.getenv('BROWSER_USE_BENCHMARK_JEV_RECORD_CANDIDATES', 'true').strip().lower() not in {'0', 'false'},
+		jev_latency_bundle=latency_bundle,
 		jev=jev,
 		execution=ExecutionModel(
 			model=endpoint.model, base_url=endpoint.base_url, api_key=endpoint.api_key, timeout=timeout, max_tokens=max_tokens

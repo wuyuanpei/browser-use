@@ -388,6 +388,7 @@ async def test_jev_reobserves_when_categories_load_during_native_capture(jev_bro
 			trace_path=tmp_path / 'trace.jsonl',
 			answer_llm=create_mock_llm(['{"text":"Beauty selected"}']),
 			checks=JevChecks(default='enforce'),
+			reuse_state_after_delegate=False,
 		),
 	)
 	capture = jev_browser.get_browser_state_summary

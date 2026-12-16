@@ -456,6 +456,33 @@ class AgentOutput(BaseModel):
 		return model
 
 	@staticmethod
+	def type_with_custom_actions_compact_thinking(custom_actions: type[ActionModel]) -> type[AgentOutput]:
+		"""Extend actions with custom actions while keeping only concise thinking, memory, and action."""
+
+		class AgentOutputCompactThinking(AgentOutput):
+			@classmethod
+			def model_json_schema(cls, **kwargs):
+				schema = super().model_json_schema(**kwargs)
+				schema['properties'].pop('evaluation_previous_goal', None)
+				schema['properties'].pop('next_goal', None)
+				schema['properties'].pop('current_plan_item', None)
+				schema['properties'].pop('plan_update', None)
+				schema['required'] = ['thinking', 'memory', 'action']
+				return schema
+
+		model = create_model(
+			'AgentOutput',
+			__base__=AgentOutputCompactThinking,
+			action=(
+				list[custom_actions],  # type: ignore
+				Field(..., json_schema_extra={'min_items': 1}),
+			),
+			__module__=AgentOutputCompactThinking.__module__,
+		)
+
+		return model
+
+	@staticmethod
 	def type_with_custom_actions_flash_mode(custom_actions: type[ActionModel]) -> type[AgentOutput]:
 		"""Extend actions with custom actions for flash mode - memory and action fields only"""
 

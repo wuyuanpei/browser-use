@@ -632,6 +632,30 @@ def _iframe_body_candidates(dom_tree: EnhancedDOMTreeNode | None) -> list[tuple[
 	return results
 
 
+_GENERIC_EDITOR_LABELS = frozenset({'div', 'body', 'html', 'p', 'section', 'article', 'editor', 'iframe body'})
+_GENERIC_EDITOR_HINTS = frozenset(
+	{
+		'正文',
+		'邮件正文',
+		'文章正文',
+		'内容',
+		'正文内容',
+		'编辑器',
+		'富文本',
+		'富文本编辑器',
+		'body',
+		'content',
+		'editor',
+		'main',
+		'message',
+		'compose',
+		'article',
+		'email body',
+		'mail body',
+	}
+)
+
+
 def resolve_rich_text_editor(
 	summary: BrowserStateSummary | None,
 	obs: Observation | None,
@@ -775,6 +799,14 @@ def resolve_rich_text_editor(
 			return matched[0], None
 		if len(matched) > 1:
 			editors = matched
+		elif len(editors) == 1 and (
+			editors[0].label.casefold() in _GENERIC_EDITOR_LABELS
+			or editors[0].label.casefold().endswith('(iframe body)')
+			or hint in _GENERIC_EDITOR_HINTS
+		):
+			# Single visible rich-text editor without matching DOM label (e.g. Draft.js <div contenteditable="true">
+			# whose placeholder lives in a sibling overlay, or unlabeled iframe body): accept generic hints directly.
+			return editors[0], None
 		else:
 			labels = ', '.join(f'"{ed.label}"' for ed in editors[:6])
 			return None, f'No rich-text editor matched field_hint="{field_hint}". Visible editors: {labels}.'

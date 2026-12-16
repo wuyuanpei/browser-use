@@ -460,3 +460,29 @@ async def test_tier0_quill_api_and_framework_paste_ignored_safe_refusal(jev_brow
 	# Original Slate DOM node MUST remain untouched!
 	preserved = await browser_eval(jev_browser, "document.querySelectorAll('#slate [data-slate-node]').length")
 	assert preserved == 2
+
+
+async def test_field_hint_accepts_single_unlabeled_editor(jev_browser, httpserver):
+	"""A single unlabeled editor (e.g. Draft.js <div contenteditable='true'>) accepts natural hints like '正文'."""
+	url = serve_page(
+		httpserver,
+		'/unlabeled-single',
+		"""
+		<div class="placeholder">请输入正文</div>
+		<div contenteditable="true" style="width:420px;height:140px;border:1px solid #888"></div>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	res = await execute_rich_text_edit(
+		jev_browser,
+		summary,
+		None,
+		mode='replace',
+		html_content='<p><b>一次命中</b></p>',
+		field_hint='正文',
+	)
+	assert res.ok and res.style_verified
+	text = await browser_eval(jev_browser, 'document.querySelector("[contenteditable]").innerText.trim()')
+	assert text == '一次命中'
+

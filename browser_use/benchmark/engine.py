@@ -27,6 +27,7 @@ from browser_use.llm.exceptions import ModelProviderError
 from .decision_guard import decision_validity, read_document, same_document, stale_disposition, target_guard
 from .models import PROVIDER, RunSettings, redact_secrets
 from .observation import READ_STATE, document_key, fingerprint, indexed_elements
+from .request_audit import attach_request_audit
 from .tasks import EnvironmentBlocked
 from .token_usage import TOKEN_FIELDS, token_usage
 
@@ -409,6 +410,7 @@ class BrowserUseRun:
 			system1_model=config['model'],
 			system1_base_url=config['base_url'],
 			execution_mode=settings.execution_mode,
+			jev_context_mode=settings.jev_context_mode,
 			screenshot_mode=settings.screenshot_policy == 'always',
 			screenshot_policy=settings.screenshot_policy,
 			candidate_pipeline=settings.effective_candidate_pipeline,
@@ -632,6 +634,9 @@ class BrowserUseRun:
 			thinking=False,
 		)
 		original = llm.ainvoke
+		active_call: ContextVar[dict[str, Any] | None] = ContextVar('benchmark_jev_cloud_call', default=None)
+		if settings.execution_mode == 'isolated':
+			attach_request_audit(llm, active_call)
 
 		async def traced(messages, output_format=None, **kwargs):
 			self._sync_planner_parse_feedback()
@@ -639,6 +644,7 @@ class BrowserUseRun:
 			role = self._model_role.get()
 			kind = role or PROVIDER
 			with self.model_call(kind, model=execution.model, request=request, **({'role': role} if role else {})) as record:
+				token = active_call.set(record)
 				try:
 					reply = await original(messages, output_format=output_format, **kwargs)
 				except ModelOutputFormatError as error:
@@ -654,6 +660,8 @@ class BrowserUseRun:
 					if isinstance(error.__cause__, APIStatusError):
 						record['http_status'] = error.__cause__.status_code
 					raise
+				finally:
+					active_call.reset(token)
 				record['response'] = reply.model_dump(mode='json', exclude_none=True)
 				return reply
 
@@ -680,6 +688,7 @@ class BrowserUseRun:
 				{
 					**bundle_updates,
 					'mode': settings.execution_mode,
+					'context_mode': settings.jev_context_mode,
 					'record_candidate_diagnostics': settings.record_candidate_diagnostics,
 					'checks': {'confidence': settings.confidence_check},
 					'screenshot_policy': settings.screenshot_policy,

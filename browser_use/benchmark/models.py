@@ -3,7 +3,7 @@
 import math
 import os
 from pathlib import Path
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, Self, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
@@ -22,6 +22,8 @@ DEFAULT_RUN_TIMEOUT_SECONDS = 345
 ExecutionMode = Literal['direct', 'isolated', 'collaborative']
 JevLatencyBundle = Literal['off', 'phase1']
 JEV_LATENCY_BUNDLE_ENV = 'BROWSER_USE_BENCHMARK_JEV_LATENCY_BUNDLE'
+JevContextMode = Literal['legacy', 'aligned']
+JEV_CONTEXT_MODE_ENV = 'BROWSER_USE_BENCHMARK_JEV_CONTEXT_MODE'
 DEBUG_PROFILE = 'debug'
 FINAL_REPORT_PROFILE = 'final_report'
 DEEPSEEK_URL = 'https://api.deepseek.com/v1'
@@ -84,6 +86,7 @@ class RunSettings(BaseModel):
 	confidence_check: Literal['enforce', 'record'] = 'record'
 	record_candidate_diagnostics: bool = True
 	jev_latency_bundle: JevLatencyBundle = 'phase1'
+	jev_context_mode: JevContextMode = 'legacy'
 	execution: ExecutionModel
 	evaluation: EvaluationModel
 	headless: bool
@@ -103,6 +106,12 @@ class RunSettings(BaseModel):
 	@classmethod
 	def _ignore_legacy_settings(cls, data: Any) -> Any:
 		return ignore_legacy_vision_escalation(data)
+
+	@model_validator(mode='after')
+	def _check_context(self) -> Self:
+		if self.jev_context_mode == 'aligned' and (self.execution_mode != 'isolated' or self.jev is None):
+			raise ValueError('aligned context requires isolated Jev execution')
+		return self
 
 	@computed_field
 	@property
@@ -153,7 +162,9 @@ def text_config() -> EvaluationModel:
 	reasoning: dict[str, Any] = (
 		{'thinking': {'type': 'disabled'}} if 'api.deepseek.com/' in base else {'reasoning': {'effort': 'low'}}
 	)
-	if os.getenv('TEXT_MODEL_REASONING') == 'none':
+	if os.getenv('TEXT_MODEL_REASONING') == 'disabled':
+		reasoning = {'thinking': {'type': 'disabled'}}
+	elif os.getenv('TEXT_MODEL_REASONING') == 'none':
 		reasoning = {'reasoning': {'enabled': False}}
 	return EvaluationModel(
 		model=os.getenv('TEXT_MODEL', 'deepseek-chat'),
@@ -219,6 +230,9 @@ def runtime_settings(
 	mode = 'direct' if mode is None else mode
 	if mode not in ('direct', 'isolated', 'collaborative'):
 		raise ValueError('execution_mode must be direct, isolated, or collaborative')
+	jev_context_mode = os.getenv(JEV_CONTEXT_MODE_ENV, '').strip().lower() or 'legacy'
+	if jev_context_mode not in ('legacy', 'aligned'):
+		raise ValueError('jev_context_mode must be legacy or aligned')
 	if provider not in (None, '', PROVIDER) and not (provider == 'jev' and mode != 'direct'):
 		raise ValueError('测试台使用 Browser Use 执行。')
 	policy = screenshot_policy if screenshot_policy is not None else 'always' if screenshot_mode else 'off'
@@ -277,6 +291,7 @@ def runtime_settings(
 		record_candidate_diagnostics=jev is not None
 		and os.getenv('BROWSER_USE_BENCHMARK_JEV_RECORD_CANDIDATES', 'true').strip().lower() not in {'0', 'false'},
 		jev_latency_bundle=latency_bundle,
+		jev_context_mode=jev_context_mode,
 		jev=jev,
 		execution=ExecutionModel(
 			model=endpoint.model, base_url=endpoint.base_url, api_key=endpoint.api_key, timeout=timeout, max_tokens=max_tokens

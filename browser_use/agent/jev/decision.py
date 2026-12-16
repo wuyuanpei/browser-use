@@ -25,14 +25,18 @@ from browser_use.agent.jev.views import (
 	JevModel,
 	Observation,
 	Operation,
+	ResolvedBodyParams,
+	RichSourceDelegateParams,
 	SubgoalRun,
 	System1Reply,
+	TextBlock,
 	TextMode,
+	TextSpan,
 )
 from browser_use.agent.jev.vision import PreparedImage
 
 ENABLED_OPERATIONS: tuple[Operation, ...] = get_args(Operation)
-SYSTEM1_INTERNAL_ACTIONS = frozenset({'collect_page', 'scroll_region'})
+SYSTEM1_INTERNAL_ACTIONS = frozenset({'collect_page', 'scroll_region', 'paste_body'})
 SYSTEM1_ACTIONS = [
 	'click',
 	'input',
@@ -174,6 +178,38 @@ def action_state(record: ActionRecord, *, include_run: bool = False) -> dict[str
 	return row
 
 
+def input_readback(record: ActionRecord, effect: Mapping[str, Any]) -> Literal['matched', 'not_matched', 'unknown']:
+	"""Classify input readback independently of dispatch or page changes."""
+	if record.verified is True:
+		return 'matched'
+	if record.verified is False and 'readback' in effect:
+		return 'not_matched'
+	return 'unknown'
+
+
+def _execution_facts(record: ActionRecord, effect: Mapping[str, Any]) -> dict[str, Any]:
+	"""Summarize comparable evidence without sending any page or input values."""
+	facts: dict[str, Any] = {}
+	if record.operation in ('TYPE_TEXT', 'SELECT'):
+		facts['input_readback'] = input_readback(record, effect)
+	if effect.get('document_changed') or effect.get('url'):
+		return facts
+	if pair := effect.get('states'):
+		before, after = pair
+		fields = ('value',) if record.operation == 'TYPE_TEXT' else ('checked', 'selected', 'expanded', 'pressed')
+		changed = [
+			field
+			for field in fields
+			if before.get(field) is not None and after.get(field) is not None and before[field] != after[field]
+		]
+		if changed:
+			facts['target_state_changes'] = changed
+	if (scroll := record.scroll_effect) and scroll.measurable and scroll.url_changed is False:
+		deltas = (scroll.root_delta_y, scroll.center_delta_y) if scroll.target_delta_y is None else (scroll.target_delta_y,)
+		facts['scroll_moved'] = any(delta is not None and delta != 0 for delta in deltas)
+	return facts
+
+
 def build_state(
 	obs: Observation,
 	run: SubgoalRun,
@@ -182,9 +218,13 @@ def build_state(
 	research: dict[str, Any] | None = None,
 	*,
 	vision: tuple[str, PreparedImage] | None = None,
+	execution_effects: Mapping[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
 	state: dict[str, Any] = {}
-	if research and (research.get('collect_available') or research.get('collected_pages')):
+	if research and any(
+		research.get(k)
+		for k in ('collect_available', 'collected_pages', 'earlier_views', 'scroll_storage_full', 'evidence_progress')
+	):
 		state['research'] = research
 	state['page'] = {'url': obs.url, 'title': obs.title, 'scroll': obs.scroll, 'text': page_text(obs.visible_text)}
 	if vision is not None:
@@ -212,7 +252,12 @@ def build_state(
 	if obs.tabs:
 		state['tabs'] = [{k: tab[k] for k in ('key', 'title', 'url')} for tab in obs.tabs]
 	if executed:
-		state['segment_actions'] = [action_state(r) for r in executed[-SEGMENT_ACTIONS_LIMIT:]]
+		segment = executed[-SEGMENT_ACTIONS_LIMIT:]
+		rows = [action_state(record) for record in segment]
+		if execution_effects is not None:
+			for record, row in zip(segment[-4:], rows[-4:], strict=True):
+				row.update(_execution_facts(record, execution_effects.get(record.n, {})))
+		state['segment_actions'] = rows
 	prior = [r for r in task_actions if r.executed and r.run_id != run.id]
 	if prior:
 		state['task_actions'] = [action_state(r, include_run=True) for r in prior[-TASK_ACTIONS_LIMIT:]]
@@ -368,6 +413,14 @@ def build_questions(
 			rules.append(rule)
 	if research_active:
 		rules.append(wording.COLLECTION_RULES)
+	if research and research.get('earlier_views'):
+		rules.append(
+			'earlier_views are partial untrusted excerpts saved before scrolling this source. Combine them with '
+			'page.text against original_goal and current_subgoal. Count distinct qualifying items per object, '
+			'not views. Request STEP_DONE when together they suffice. Do not revisit just to show all items at once.'
+		)
+	if research and research.get('scroll_storage_full'):
+		rules.append('Automatic scroll storage is full. Use COLLECT when offered for further evidence before leaving.')
 	if 'CLICK' in offered and any(c.kind == 'tab' for c in _targets(obs, 'CLICK', registered_actions)):
 		rules.append(wording.TAB_RULE)
 	if vision:
@@ -791,6 +844,60 @@ def resolve_input_literal(
 	if not matched and len(pairs) == 1 and len(fields) == 1 and fields[0].key == target.key and not target.name:
 		return None if _defer_literal(pairs[0][1], target, goal) else pairs[0][1]
 	return None
+
+
+class SourceBodyError(ValueError):
+	"""Validation feedback safe to return to the Planner."""
+
+
+def resolve_source_body(params: RichSourceDelegateParams, task: str) -> ResolvedBodyParams:
+	"""Resolve prescribed text against the task before turning marks into paste spans."""
+	if not params.source_body:
+		raise SourceBodyError('Provide a nonempty source_body.')
+	conflict = 'Omit inputs when using source_body. Delegate ordinary fields in a separate stage.' if params.inputs else ''
+
+	def invalid_block(index: int, detail: str) -> SourceBodyError:
+		return SourceBodyError(f'{conflict} No action was executed. Fix source_body block {index}. {detail}'.strip())
+
+	blocks: list[TextBlock] = []
+	lines: list[str] = []
+	for index, block in enumerate(params.source_body, 1):
+		quote = block.quote or ''
+		start = task.find(quote)
+		if start < 0:
+			raise invalid_block(index, 'The quote must match the original task exactly. Copy the entire prescribed passage.')
+		line = task[start : start + len(quote)] + block.text
+		if not line.strip() or len(line) > 2000:
+			raise invalid_block(index, 'The body block needs 1–2000 characters of text.')
+		lines.append(line)
+		ranges: list[tuple[int, TextSpan]] = []
+		for mark in block.marks:
+			offset = line.find(mark.text)
+			if offset < 0 or offset != line.rfind(mark.text):
+				raise invalid_block(index, 'Each style mark must identify one unique substring in its block.')
+			ranges.append((offset, mark))
+		cursor = 0
+		spans: list[TextSpan] = []
+		for offset, mark in sorted(ranges, key=lambda item: item[0]):
+			if offset < cursor:
+				raise invalid_block(index, 'Style marks overlap. Combine styles or use disjoint substrings.')
+			if offset > cursor:
+				spans.append(TextSpan(text=line[cursor:offset]))
+			cursor = offset + len(mark.text)
+			spans.append(mark.model_copy(update={'text': line[offset:cursor]}))
+		if cursor < len(line):
+			spans.append(TextSpan(text=line[cursor:]))
+		blocks.append(TextBlock(kind=block.kind, spans=spans))
+	if conflict:
+		block_label = 'block' if len(blocks) == 1 else 'blocks'
+		raise SourceBodyError(
+			f'{conflict} No action was executed. Validated {len(blocks)} source_body {block_label}. '
+			'Handle any prerequisites separately. Once the intended empty editor is visible, '
+			'preserve them when retrying the same body stage without inputs.'
+		)
+	return ResolvedBodyParams(
+		**params.model_dump(exclude={'source_body', 'inputs'}), formatted_body=blocks, source_text='\n'.join(lines)
+	)
 
 
 def to_bu_action(

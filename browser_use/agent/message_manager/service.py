@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Literal
 
 from browser_use.agent.message_manager.views import (
@@ -437,6 +438,7 @@ class MessageManager:
 		unavailable_skills_info: str | None = None,  # Information about skills that cannot be used yet
 		plan_description: str | None = None,  # Rendered plan for injection into agent state
 		skip_state_update: bool = False,
+		render_state: Callable[[str, str, str], str] | None = None,
 	) -> None:
 		"""Create single state message with all content"""
 
@@ -485,7 +487,7 @@ class MessageManager:
 		state_message = AgentMessagePrompt(
 			browser_state_summary=browser_state_summary,
 			file_system=self.file_system,
-			agent_history_description=self.agent_history_description,
+			agent_history_description=self.agent_history_description if render_state is None else '',
 			read_state_description=self.state.read_state_description,
 			task=self.task,
 			include_attributes=self.include_attributes,
@@ -503,7 +505,7 @@ class MessageManager:
 			unavailable_skills_info=unavailable_skills_info,
 			plan_description=plan_description,
 			include_image_src=self.include_image_src,
-		).get_user_message(effective_use_vision)
+		).get_user_message(effective_use_vision, render_state=render_state)
 
 		# Store state message text for history
 		self.last_state_message_text = state_message.text

@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SkipValidation, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from browser_use.dom.views import EnhancedDOMTreeNode
 from browser_use.llm.base import BaseChatModel
@@ -96,6 +97,7 @@ def resolve_candidate_pipeline(requested: CandidatePipeline | None, screenshot_p
 
 
 class JevSettings(JevModel):
+	context_mode: Literal['legacy', 'aligned'] = 'legacy'
 	mode: Literal['isolated', 'collaborative', 'off'] = 'isolated'
 	system1: Literal['jev', 'llm'] = 'jev'
 	# Jev backend
@@ -186,6 +188,8 @@ class JevSettings(JevModel):
 	def _disabled_settings(cls, data: Any) -> Any:
 		data = ignore_legacy_vision_escalation(data)
 		if isinstance(data, dict) and data.get('mode') == 'off':
+			if data.get('context_mode', 'legacy') != 'legacy':
+				raise ValueError('Aligned context requires isolated mode')
 			return {'mode': 'off'}
 		return data
 
@@ -199,6 +203,8 @@ class JevSettings(JevModel):
 
 	@model_validator(mode='after')
 	def _configured_backend(self) -> Self:
+		if self.context_mode == 'aligned' and self.mode != 'isolated':
+			raise ValueError('Aligned context requires isolated mode')
 		if self.screenshot_policy != 'off' and self.system1 != 'jev':
 			raise ValueError('Screenshot policy requires the Jev backend')
 		if self.system1 == 'llm' and self.system1_llm is None:
@@ -290,6 +296,120 @@ class FinishParams(JevModel):
 		default=None,
 		description='For a collected task, list unmet or unverified user requirements. Use [] when every requirement is supported.',
 	)
+
+
+class TextSpan(JevModel):
+	text: str = Field(min_length=1, max_length=2000, pattern=r'^[^\r\n]+$')
+	bold: bool = False
+	italic: bool = False
+	color: str | None = Field(default=None, pattern=r'^#[0-9a-fA-F]{6}$')
+	font_size_pt: float | None = Field(default=None, gt=0, le=200, strict=True)
+	font_family: str | None = Field(default=None, pattern=r'^[\p{L}\p{N}][\p{L}\p{N} _-]{0,63}$')
+
+
+class TextBlock(JevModel):
+	kind: Literal['paragraph', 'bullet', 'number'] = 'paragraph'
+	spans: list[TextSpan] = Field(min_length=1, max_length=32)
+
+
+class FormattedDelegateParams(DelegateSubgoalParamsSmart):
+	formatted_body: list[TextBlock] | None = Field(
+		default=None,
+		min_length=1,
+		max_length=40,
+		description='New rich-text body for one empty editor. Use a paragraph or one block per list item. '
+		'Each span has literal text and optional bold, italic, color (#RRGGBB), font_size_pt (points) '
+		'and font_family (one font name). Omit for ordinary fields.',
+	)
+
+
+class SourceBlock(JevModel):
+	kind: Literal['paragraph', 'bullet', 'number'] = 'paragraph'
+	quote: str | None = Field(
+		default=None,
+		min_length=1,
+		max_length=2000,
+		pattern=r'^[^\r\n]+$',
+		description='Entire verbatim passage from the user task without surrounding quotation marks. Checked against the task.',
+	)
+	text: str = Field(
+		default='',
+		max_length=2000,
+		pattern=r'^[^\r\n]*$',
+		description='Newly composed text only. Appended literally after quote if both are present.',
+	)
+	marks: list[TextSpan] = Field(
+		default_factory=list,
+		max_length=15,
+		description='Style only unique, non-overlapping substrings of this block. Combine all styles for the same substring.',
+	)
+
+
+class RichSourceDelegateParams(DelegateSubgoalParamsSmart):
+	inputs: str | None = Field(
+		default=None,
+		description='Omit when using source_body. Delegate ordinary fields separately using visible Label=value pairs.',
+	)
+	source_body: list[SourceBlock] | None = Field(
+		default=None,
+		min_length=1,
+		max_length=40,
+		description='Complete body of one empty rich editor. Use quote for prescribed text, text for additions. Omit inputs.',
+	)
+
+
+class ResolvedBodyParams(FormattedDelegateParams):
+	"""Internal reference for validating the rendered body independently of its styles."""
+
+	source_text: str
+
+
+class PasteBodyParams(JevModel):
+	index: int
+	text: str
+	clear: Literal[False] = False
+
+
+class SourceDelegateParams(DelegateSubgoalParamsSmart):
+	save_current: bool = Field(default=False, description='Save the current viewport as evidence before the next stage.')
+	read_across_scroll: bool = Field(
+		default=False,
+		description='Keep earlier views while scrolling to read one source. State the object, remaining items and conditions in completion.',
+	)
+
+
+class SourceProgressDelegateParams(SourceDelegateParams):
+	remaining_requirements: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(
+		default_factory=list,
+		description='Still-unverified requirements from the original task for this stage. Total text may not exceed 360 characters.',
+	)
+	evidence_ids: list[Annotated[str, Field(pattern=r'^p[1-9][0-9]*$', max_length=16)]] = Field(
+		default_factory=list,
+		max_length=4,
+		description='IDs of saved captures in this task. A reference does not establish that a requirement is met.',
+	)
+
+	@field_validator('remaining_requirements', 'evidence_ids', mode='before')
+	@classmethod
+	def _empty_progress_for_null(cls, value: Any) -> Any:
+		return [] if value is None else value
+
+	@field_validator('remaining_requirements')
+	@classmethod
+	def _remaining_requirements_total_length(cls, requirements: list[str]) -> list[str]:
+		max_length = 360
+		actual_length = sum(map(len, requirements))
+		if actual_length > max_length:
+			raise PydanticCustomError(
+				'requirements_total_length',
+				'Total requirement text has {actual_length} characters. The maximum is {max_length}.',
+				{'actual_length': actual_length, 'max_length': max_length},
+			)
+		return requirements
+
+
+class SourceFinishParams(FinishParams):
+	save_current: bool = Field(default=False, description='Save the current viewport as evidence for the answer.')
 
 
 class ScrollRegionParams(JevModel):
@@ -400,7 +520,7 @@ class ActionRecord(JevModel):
 	target_signature: str | None = None
 	status: ActionStatus = 'predicted'
 	error: str | None = None
-	verified: bool | None = None  # SELECT only: the chosen option was selected in the next observation (5.8)
+	verified: bool | None = None  # Selection or input readback, including requested styles for formatted paste.
 	page_changed: bool | None = None
 	field_value_changed: bool | None = Field(default=None, exclude=True)
 	stalled_click: bool = Field(default=False, exclude=True)

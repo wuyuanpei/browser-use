@@ -101,7 +101,8 @@ class ModelHelpers:
 		self, goal: str, run: SubgoalRun, obs: Observation, field: Candidate, actions: list[ActionRecord]
 	) -> str | None:
 		subgoal = run.params.model_dump(include={'objective', 'completion', 'inputs', 'text_mode'})
-		subgoal['text_mode'] = decision.resolve_text_mode(run.params.text_mode, field)
+		effective_mode = decision.resolve_text_mode(run.params.text_mode, field)
+		subgoal['text_mode'] = effective_mode
 		payload = {
 			'original_goal': goal,
 			'subgoal': subgoal,
@@ -119,9 +120,13 @@ class ModelHelpers:
 		)
 		if response.text is None:
 			return None
-		text = response.text.strip()
-		if text:
-			return text
+		stripped = response.text.strip()
+		if stripped:
+			if effective_mode == 'append':
+				if field.rich_text or field.tag == 'textarea':
+					return response.text.rstrip('\r\n')
+				return response.text.replace('\r', '').replace('\n', '')
+			return stripped
 		if run.params.text_mode == 'replace' and (field.value or '').strip():
 			return ''
 		return None

@@ -184,10 +184,12 @@ _VIEWPORT_BODY = (
 		centerPath.push(el.localName + ':' + index);
 	}
 	let centerEmbedded = false, centerEmbeddedOpaque = false;
+	let centerEmbeddedCanScrollDown = false, centerEmbeddedCanScrollUp = false;
 	let hit = gestureHit, hitDoc = document, hitX = gestureX, hitY = gestureY;
-	while (hit) {
+	for (let depth = 0; hit && depth < 16; depth++) {
 		if (hit.shadowRoot) {
 			centerEmbedded = centerEmbeddedOpaque = true;
+			centerEmbeddedCanScrollDown = centerEmbeddedCanScrollUp = true;
 			break;
 		}
 		if (!hit.matches('iframe,frame')) break;
@@ -200,18 +202,44 @@ _VIEWPORT_BODY = (
 		}
 		if (!childDoc?.defaultView) {
 			centerEmbeddedOpaque = true;
+			centerEmbeddedCanScrollDown = centerEmbeddedCanScrollUp = true;
 			break;
 		}
 		const rect = hit.getBoundingClientRect();
+		if (hit.offsetWidth > 0 && Math.abs(rect.width - hit.offsetWidth) > 2) {
+			centerEmbeddedOpaque = true;
+			centerEmbeddedCanScrollDown = centerEmbeddedCanScrollUp = true;
+			break;
+		}
+		const fWin = childDoc.defaultView;
+		const fHtml = childDoc.documentElement;
+		const fRoot = childDoc.scrollingElement || fHtml;
+		if (fRoot && (hit.getAttribute('scrolling') || '').toLowerCase() !== 'no') {
+			const fHtmlStyle = fHtml ? fWin.getComputedStyle(fHtml) : null;
+			const fFromBody = childDoc.body && fHtmlStyle && fHtmlStyle.overflowX === 'visible' && fHtmlStyle.overflowY === 'visible';
+			const fOverflowY = fFromBody ? fWin.getComputedStyle(childDoc.body).overflowY : (fHtmlStyle?.overflowY || '');
+			if (!/^(hidden|clip)$/.test(fOverflowY)) {
+				if (fRoot.scrollTop + fRoot.clientHeight < fRoot.scrollHeight - 2) centerEmbeddedCanScrollDown = true;
+				if (fRoot.scrollTop > 2) centerEmbeddedCanScrollUp = true;
+			}
+		}
 		hitX -= rect.left + hit.clientLeft;
 		hitY -= rect.top + hit.clientTop;
 		hitDoc = childDoc;
 		hit = hitDoc.elementFromPoint(hitX, hitY);
+		for (let el = hit; el && el !== fRoot; el = el.parentElement) {
+			if (el.scrollHeight > el.clientHeight + 2 && /^(auto|scroll|overlay)$/.test(fWin.getComputedStyle(el).overflowY)) {
+				if (el.scrollTop + el.clientHeight < el.scrollHeight - 2) centerEmbeddedCanScrollDown = true;
+				if (el.scrollTop > 2) centerEmbeddedCanScrollUp = true;
+			}
+		}
 	}
+	const centerEmbeddedScrollable = centerEmbeddedCanScrollDown || centerEmbeddedCanScrollUp;
 	const scrollDiagnostics = {rootOverflowY, centerY: gestureCenter?.scrollTop ?? null,
 		centerMatchesCandidate: gestureCenter === centerElement,
 		centerPath: gestureCenter ? centerPath.reverse().join('/') : null,
-		centerEmbedded, centerEmbeddedOpaque};
+		centerEmbedded, centerEmbeddedOpaque, centerEmbeddedScrollable,
+		centerEmbeddedCanScrollDown, centerEmbeddedCanScrollUp};
 	const viewport = {centerScroll: scrollAtCenter, url: location.href, title: document.title, document: performance.timeOrigin,
 		scroll: [scrollX, scrollY], text: lines.join('\n').slice(0, LIMIT), links, viewport: {width: vw, height: vh},
 		scrollDiagnostics};
@@ -719,21 +747,26 @@ def _rgb_color_name(r: int, g: int, b: int) -> str:
 
 
 async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNode) -> str | None:
-	"""Read a concise, bounded summary of inline formatting runs and lists inside a rich-text editor."""
+	"""Read a concise, bounded summary of active caret style, inline formatting runs, links, lists, tables, and images."""
 	raw = await _read_node_value(
 		browser,
 		node,
 		"""function() {
 			if (!this.isConnected) return null;
 			const root = this;
-			const rootStyle = getComputedStyle(root);
+			const doc = root.ownerDocument || document;
+			const win = doc.defaultView || window;
+			const rootStyle = win.getComputedStyle(root);
 			const rootColor = rootStyle.color || '';
+			const rootBg = rootStyle.backgroundColor || '';
 			const rootSize = rootStyle.fontSize || '';
-			const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+			const rootFont = (rootStyle.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim();
+			const isTransparent = (c) => !c || c === 'transparent' || /rgba\\([^)]*,\\s*0(?:\\.0+)?\\s*\\)/.test(c);
+			const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
 			const runs = [];
 			let visited = 0;
 			let totalChars = 0;
-			while (visited < 120 && totalChars < 300) {
+			while (visited < 140 && totalChars < 320) {
 				const tn = walker.nextNode();
 				if (!tn) break;
 				visited += 1;
@@ -741,24 +774,68 @@ async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNo
 				if (!txt) continue;
 				const el = tn.parentElement;
 				if (!el) continue;
-				if (el.closest('li')) continue;
-				const cs = getComputedStyle(el);
+				if (el.closest('[contenteditable="false"],[aria-hidden="true"]')) continue;
+				const cs = win.getComputedStyle(el);
+				if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') continue;
 				const fw = parseInt(cs.fontWeight, 10);
 				const bold = (!isNaN(fw) && fw >= 600) || cs.fontWeight === 'bold' || Boolean(el.closest('b, strong'));
 				const italic = cs.fontStyle === 'italic' || cs.fontStyle === 'oblique' || Boolean(el.closest('i, em'));
+				const deco = (cs.textDecorationLine || cs.textDecoration || '').toLowerCase();
+				const underline = deco.includes('underline') || Boolean(el.closest('u'));
+				const strike = deco.includes('line-through') || Boolean(el.closest('s, del, strike'));
 				const color = cs.color && cs.color !== rootColor ? cs.color : '';
+				const bg = cs.backgroundColor && !isTransparent(cs.backgroundColor) && cs.backgroundColor !== rootBg ? cs.backgroundColor : '';
 				const size = cs.fontSize && cs.fontSize !== rootSize ? cs.fontSize : '';
+				const ff = (cs.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim();
+				const font = ff && ff !== rootFont ? ff : '';
+				const anchor = el.closest('a[href]');
+				const link = anchor ? (anchor.getAttribute('href') || '').trim().slice(0, 80) : '';
+				const headingEl = el.closest('h1, h2, h3, h4, h5, h6');
+				const heading = headingEl ? headingEl.tagName.toLowerCase() : '';
+				const inList = Boolean(el.closest('li'));
+				if (inList && !bold && !italic && !underline && !strike && !color && !bg && !size && !font && !link && !heading) continue;
 				const last = runs[runs.length - 1];
-				if (last && last.b === bold && last.i === italic && last.c === color && last.s === size) {
+				if (last && last.b === bold && last.i === italic && last.u === underline && last.st === strike && last.c === color && last.bg === bg && last.s === size && last.f === font && last.l === link && last.h === heading) {
 					last.t += txt;
 				} else {
-					runs.push({b: bold, i: italic, c: color, s: size, t: txt});
+					runs.push({b: bold, i: italic, u: underline, st: strike, c: color, bg, s: size, f: font, l: link, h: heading, t: txt});
 				}
 				totalChars += txt.length;
 			}
 			const ul = Array.from(root.querySelectorAll('ul li')).map(li => (li.innerText || '').trim()).filter(Boolean).slice(0, 6);
 			const ol = Array.from(root.querySelectorAll('ol li')).map(li => (li.innerText || '').trim()).filter(Boolean).slice(0, 6);
-			return JSON.stringify({runs: runs.slice(0, 8), ul, ol});
+			const tables = Array.from(root.querySelectorAll('table')).slice(0, 3).map(tb => {
+				const rows = tb.querySelectorAll('tr');
+				const cols = rows.length ? Math.max(...Array.from(rows).map(r => r.querySelectorAll('td,th').length)) : 0;
+				return [rows.length, cols];
+			});
+			const imgs = root.querySelectorAll('img').length;
+			let caret = null;
+			try {
+				const sel = doc.getSelection();
+				if (sel && sel.rangeCount > 0 && sel.anchorNode && root.contains(sel.anchorNode)) {
+					const ancestor = sel.anchorNode.nodeType === Node.ELEMENT_NODE ? sel.anchorNode : sel.anchorNode.parentElement;
+					if (ancestor) {
+						const cs = win.getComputedStyle(ancestor);
+						const qState = (cmd) => { try { return Boolean(doc.queryCommandState(cmd)); } catch { return false; } };
+						const qVal = (cmd) => { try { return String(doc.queryCommandValue(cmd) || '').trim(); } catch { return ''; } };
+						const fw = parseInt(cs.fontWeight, 10);
+						const cb = qState('bold') || (!isNaN(fw) && fw >= 600) || cs.fontWeight === 'bold';
+						const ci = qState('italic') || cs.fontStyle === 'italic' || cs.fontStyle === 'oblique';
+						const cu = qState('underline') || (cs.textDecorationLine || '').includes('underline');
+						const cst = qState('strikeThrough') || (cs.textDecorationLine || '').includes('line-through');
+						const qColor = qVal('foreColor');
+						const cc = (qColor && qColor !== rootColor) ? qColor : (cs.color && cs.color !== rootColor ? cs.color : '');
+						const csize = cs.fontSize && cs.fontSize !== rootSize ? cs.fontSize : '';
+						const cff = (cs.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim();
+						const cfont = cff && cff !== rootFont ? cff : '';
+						if (cb || ci || cu || cst || cc || csize || cfont) {
+							caret = {b: cb, i: ci, u: cu, st: cst, c: cc, s: csize, f: cfont};
+						}
+					}
+				}
+			} catch {}
+			return JSON.stringify({runs: runs.slice(0, 8), ul, ol, tables, imgs, caret});
 		}""",
 	)
 	if not raw:
@@ -770,21 +847,68 @@ async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNo
 	runs = data.get('runs') or []
 	ul = data.get('ul') or []
 	ol = data.get('ol') or []
-	has_styled = any(r.get('b') or r.get('i') or r.get('c') or r.get('s') for r in runs)
-	if not has_styled and not ul and not ol:
+	tables = data.get('tables') or []
+	imgs = int(data.get('imgs') or 0)
+	caret = data.get('caret')
+	has_styled = any(
+		r.get('b')
+		or r.get('i')
+		or r.get('u')
+		or r.get('st')
+		or r.get('c')
+		or r.get('bg')
+		or r.get('s')
+		or r.get('f')
+		or r.get('l')
+		or r.get('h')
+		for r in runs
+	)
+	if not has_styled and not ul and not ol and not tables and not imgs and not caret:
 		return None
 	parts: list[str] = []
+	if isinstance(caret, dict):
+		ctags: list[str] = []
+		if caret.get('b'):
+			ctags.append('bold')
+		if caret.get('i'):
+			ctags.append('italic')
+		if caret.get('u'):
+			ctags.append('underline')
+		if caret.get('st'):
+			ctags.append('strike')
+		if caret.get('c'):
+			rgb = _parse_css_rgb(str(caret['c']))
+			ctags.append(f'color={_rgb_color_name(*rgb)}' if rgb else f'color={caret["c"]}')
+		if caret.get('s'):
+			ctags.append(f'size={caret["s"]}')
+		if caret.get('f'):
+			ctags.append(f'font={_short(str(caret["f"]), 24)}')
+		if ctags:
+			parts.append(f'caret=[{"+".join(ctags)}]')
 	for run in runs:
 		tags: list[str] = []
+		if run.get('h'):
+			tags.append(str(run['h']))
 		if run.get('b'):
 			tags.append('bold')
 		if run.get('i'):
 			tags.append('italic')
+		if run.get('u'):
+			tags.append('underline')
+		if run.get('st'):
+			tags.append('strike')
 		if run.get('c'):
 			rgb = _parse_css_rgb(run['c'])
 			tags.append(f'color={_rgb_color_name(*rgb)}' if rgb else f'color={run["c"]}')
+		if run.get('bg'):
+			rgb = _parse_css_rgb(run['bg'])
+			tags.append(f'bg={_rgb_color_name(*rgb)}' if rgb else f'bg={run["bg"]}')
 		if run.get('s'):
 			tags.append(f'size={run["s"]}')
+		if run.get('f'):
+			tags.append(f'font={_short(str(run["f"]), 24)}')
+		if run.get('l'):
+			tags.append(f'link={_short(str(run["l"]), 40)}')
 		label = '+'.join(tags) if tags else 'plain'
 		text = _short(str(run.get('t') or ''), 60)
 		if text:
@@ -795,7 +919,11 @@ async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNo
 	if ol:
 		items = ', '.join(f'"{_short(item, 30)}"' for item in ol)
 		parts.append(f'ordered_list({len(ol)})=[{items}]')
-	return '; '.join(parts)[:320] or None
+	if tables:
+		parts.append('tables=[' + ', '.join(f'{r}x{c}' for r, c in tables) + ']')
+	if imgs:
+		parts.append(f'images={imgs}')
+	return '; '.join(parts)[:420] or None
 
 
 def is_date_range_input(node: EnhancedDOMTreeNode) -> bool:
@@ -1601,7 +1729,29 @@ def _describe_unlabeled_icons(clicks: list[Candidate], nodes: dict[int, Enhanced
 				field.context['icon_hint'] = hint
 
 
-_TOOLBAR_ACTIVE_TOKENS = frozenset({'active', 'is-active', 'ql-active', 'btn-active', 'pressed', 'is-pressed'})
+_TOOLBAR_ACTIVE_TOKENS = frozenset(
+	{
+		'active',
+		'is-active',
+		'ql-active',
+		'btn-active',
+		'pressed',
+		'is-pressed',
+		'selected',
+		'is-selected',
+		'checked',
+		'cke_button_on',
+		'tox-tbtn--enabled',
+		'w-e-active',
+		'ui-split-btn-selected',
+		'ui-btn-selected',
+		'btn-selected',
+	}
+)
+_TOOLBAR_ACTIVE_TOKEN_RE = re.compile(r'(?:^|[-_])(active|pressed|selected|checked|enabled)(?:$|[-_])', re.IGNORECASE)
+_COLOR_CONTROL_RE = re.compile(r'(?:color|forecolor|backcolor|hilite|highlight|颜色|色)', re.IGNORECASE)
+_BORDER_BOTTOM_COLOR_RE = re.compile(r'border-bottom(?:-color)?\s*:\s*([^;]+)', re.IGNORECASE)
+_FILL_STYLE_RE = re.compile(r'\bfill\s*:\s*([^;]+)', re.IGNORECASE)
 _CSS_HASH_CLASS_RE = re.compile(r'^(?:css|sc|emotion)-[0-9a-zA-Z]+$|^(?=.*\d)[A-Za-z0-9]{12,}$|^[A-Za-z0-9]{18,}$')
 
 
@@ -1615,26 +1765,86 @@ def _is_toolbar_scope(node: EnhancedDOMTreeNode) -> bool:
 	)
 
 
+def _node_has_active_toolbar_attr(node: EnhancedDOMTreeNode) -> bool:
+	attrs = node.attributes
+	if attrs.get('aria-pressed') == 'true' or attrs.get('aria-selected') == 'true' or attrs.get('data-active') == 'true':
+		return True
+	if (attrs.get('data-state') or '').lower() in {'on', 'active', 'checked'}:
+		return True
+	tokens = {part.lower() for part in attrs.get('class', '').split()}
+	return bool(tokens & _TOOLBAR_ACTIVE_TOKENS or any(_TOOLBAR_ACTIVE_TOKEN_RE.search(t) for t in tokens))
+
+
+def _extract_toolbar_indicator_rgb(node: EnhancedDOMTreeNode) -> tuple[int, int, int] | None:
+	"""Read an active color indicator bar (background/border-bottom/svg fill) inside a color toolbar button."""
+	for elem in (node, *list(_descendants(node))[:12]):
+		style = elem.attributes.get('style') or ''
+		for pat in (_BG_STYLE_RE, _BORDER_BOTTOM_COLOR_RE, _FILL_STYLE_RE):
+			if m := pat.search(style):
+				if rgb := _parse_css_rgb(m.group(1)):
+					return rgb
+		if fill := elem.attributes.get('fill'):
+			if rgb := _parse_css_rgb(fill):
+				return rgb
+		styles = elem.snapshot_node.computed_styles if elem.snapshot_node else None
+		if styles:
+			for prop in ('border-bottom-color', 'background-color'):
+				if rgb := _parse_css_rgb(styles.get(prop)):
+					# Ignore neutral white/near-white toolbar chrome backgrounds.
+					if rgb[0] < 235 or rgb[1] < 235 or rgb[2] < 235:
+						return rgb
+	return None
+
+
 def _describe_toolbar_toggles(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
-	"""Expose toggle pressed state on toolbar buttons using explicit active classes or homogeneous CSS-in-JS state diffs."""
+	"""Expose toggle pressed state, current color indicator, and split-button ownership on toolbar controls."""
 	scopes: dict[int, list[tuple[Candidate, EnhancedDOMTreeNode]]] = defaultdict(list)
+	split_groups: dict[int, list[tuple[Candidate, EnhancedDOMTreeNode]]] = defaultdict(list)
 	for field in clicks:
-		if field.index is None or 'pressed' in field.states:
+		if field.index is None or field.editable:
 			continue
 		node = nodes[field.index]
-		if node.tag_name != 'button' and field.role != 'button':
+		if node.tag_name not in {'button', 'div', 'span', 'a', 'li'} and field.role != 'button':
 			continue
 		matching_scopes = [parent for parent in _control_ancestors(node) if _is_toolbar_scope(parent)]
 		if not matching_scopes:
 			continue
-		# Prefer the outermost toolbar container so sub-sections (e.g. a 2-button bold/italic group)
-		# compare against the full toolbar baseline rather than flipping majority when both are active.
 		scope = matching_scopes[-1]
-		tokens = {part.lower() for part in node.attributes.get('class', '').split()}
-		if tokens & _TOOLBAR_ACTIVE_TOKENS:
-			field.states['pressed'] = True
+		if node.parent is not None and any(
+			kw in node.parent.attributes.get('class', '').lower() for kw in ('split-btn', 'splitbutton', 'split_btn')
+		):
+			split_groups[id(node.parent)].append((field, node))
+		if 'pressed' not in field.states:
+			if _node_has_active_toolbar_attr(node) or any(
+				_node_has_active_toolbar_attr(child) for child in node.children[:3] if child.tag_name != '#text'
+			):
+				field.states['pressed'] = True
+			else:
+				scopes[id(scope)].append((field, node))
+		label_blob = f'{field.name} {field.context.get("icon_hint", "")} {node.attributes.get("class", "")}'
+		if _COLOR_CONTROL_RE.search(label_blob) and 'current_color' not in field.context:
+			if rgb := _extract_toolbar_indicator_rgb(node):
+				cname = _rgb_color_name(*rgb)
+				field.context['current_color'] = f'{cname} (#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x})'
+
+	# Propagate split-button group labels (e.g. parent title="字体颜色" -> unlabeled dropdown sibling).
+	for members in split_groups.values():
+		if len(members) != 2:
 			continue
-		scopes[id(scope)].append((field, node))
+		parent = members[0][1].parent
+		parent_label = ''
+		if parent is not None:
+			for attr in ('title', 'aria-label', 'data-tooltip'):
+				if val := _short(parent.attributes.get(attr), 40):
+					parent_label = val
+					break
+		named = next((f.name for f, _ in members if f.name), '')
+		owner_label = parent_label or named
+		if not owner_label:
+			continue
+		for field, _ in members:
+			if not field.name and 'toolbar_control' not in field.context:
+				field.context['toolbar_control'] = owner_label
 
 	for group in scopes.values():
 		if len(group) < 3:
@@ -1644,7 +1854,7 @@ def _describe_toolbar_toggles(clicks: list[Candidate], nodes: dict[int, Enhanced
 			list
 		)
 		for field, node in group:
-			if not field.rect or not field.name:
+			if not field.rect or (not field.name and not field.context.get('unlabeled')):
 				continue
 			classes = node.attributes.get('class', '').split()
 			if not classes:
@@ -1658,62 +1868,137 @@ def _describe_toolbar_toggles(clicks: list[Candidate], nodes: dict[int, Enhanced
 			if len(peers) < 3:
 				continue
 			sig_counts = Counter(sig for _, _, sig in peers)
-			if len(sig_counts) < 2:
-				continue
-			default_sig, default_n = sig_counts.most_common(1)[0]
-			if default_n < 2 or default_n / len(peers) < 0.55:
-				continue
-			for field, _, sig in peers:
-				field.states['pressed'] = sig != default_sig
+			if len(sig_counts) >= 2:
+				default_sig, default_n = sig_counts.most_common(1)[0]
+				if default_n >= 2 and default_n / len(peers) >= 0.55:
+					for field, _, sig in peers:
+						field.states['pressed'] = sig != default_sig
+					continue
+			# Fallback for CSS-in-JS / inline-styled homogeneous toolbar toggles with identical class names.
+			style_sigs: list[tuple[Candidate, tuple[str, str]]] = []
+			for field, node, _ in peers:
+				cs = node.snapshot_node.computed_styles if node.snapshot_node else None
+				if cs:
+					style_sigs.append((field, (cs.get('background-color') or '', cs.get('color') or '')))
+			if len(style_sigs) == len(peers):
+				st_counts = Counter(st for _, st in style_sigs)
+				if len(st_counts) >= 2:
+					default_st, default_n = st_counts.most_common(1)[0]
+					if default_n >= 2 and default_n / len(peers) >= 0.65:
+						for field, st in style_sigs:
+							if st != default_st:
+								field.states['pressed'] = True
 
 
 def _swatch_rgb(node: EnhancedDOMTreeNode) -> tuple[int, int, int] | None:
-	"""Extract an opaque swatch RGB color from the element or its immediate inner swatch child."""
-	candidates = [node, *(child for child in node.children[:2] if child.tag_name != '#text')]
-	for elem in candidates:
+	"""Extract an opaque swatch RGB color from the element or up to 3 levels of inner swatch children."""
+	queue: list[tuple[EnhancedDOMTreeNode, int]] = [(node, 0)]
+	seen = 0
+	while queue and seen < 8:
+		elem, depth = queue.pop(0)
+		seen += 1
 		style = elem.attributes.get('style') or ''
-		if m := _BG_STYLE_RE.search(style):
-			if rgb := _parse_css_rgb(m.group(1)):
+		for pat in (_BG_STYLE_RE, _FILL_STYLE_RE):
+			if m := pat.search(style):
+				if rgb := _parse_css_rgb(m.group(1)):
+					return rgb
+		if fill := elem.attributes.get('fill'):
+			if rgb := _parse_css_rgb(fill):
 				return rgb
 		styles = elem.snapshot_node.computed_styles if elem.snapshot_node else None
 		if styles:
 			if rgb := _parse_css_rgb(styles.get('background-color')):
 				return rgb
+		if depth < 3:
+			for child in elem.children[:2]:
+				if child.tag_name != '#text':
+					queue.append((child, depth + 1))
 	return None
 
 
 def _describe_color_swatches(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
-	"""Annotate small unlabeled color-palette swatch controls with semantic color names and hex codes."""
-	by_parent: dict[int, list[tuple[Candidate, EnhancedDOMTreeNode, tuple[int, int, int]]]] = defaultdict(list)
-	tagged: list[tuple[Candidate, tuple[int, int, int]]] = []
+	"""Annotate small color-palette swatch controls with semantic color names, hex codes, and selected state."""
+	by_parent: dict[int, list[tuple[Candidate, EnhancedDOMTreeNode, tuple[int, int, int], bool]]] = defaultdict(list)
+	tagged: list[tuple[Candidate, tuple[int, int, int], bool]] = []
+	palette_groups: dict[int, list[tuple[Candidate, bool]]] = defaultdict(list)
 	for field in clicks:
-		if field.name or field.index is None or not field.rect or field.editable:
+		if field.index is None or not field.rect or field.editable:
+			continue
+		if field.name and _parse_css_rgb(field.name) is None:
 			continue
 		w, h = field.rect['w'], field.rect['h']
 		if not (8 <= w <= 48 and 8 <= h <= 48 and max(w, h) <= 2.2 * min(w, h)):
 			continue
 		node = nodes[field.index]
-		if any(child.tag_name == 'svg' for child in _descendants(node)):
-			continue
+		has_svg = any(child.tag_name == 'svg' for child in _descendants(node))
 		rgb = _swatch_rgb(node)
 		if rgb is None:
 			continue
 		anc_classes = ' '.join(
 			part for elem in (node, *list(_control_ancestors(node))[:2]) if (part := elem.attributes.get('class', ''))
 		).lower()
-		if any(kw in anc_classes for kw in ('color', 'palette', 'swatch')):
-			tagged.append((field, rgb))
-		elif node.parent is not None:
-			by_parent[id(node.parent)].append((field, node, rgb))
-	for group in by_parent.values():
-		if len(group) >= 4 and len({rgb for _, _, rgb in group}) >= 3:
-			for field, _, rgb in group:
-				tagged.append((field, rgb))
-	for field, (r, g, b) in tagged:
+		is_palette_anc = any(kw in anc_classes for kw in ('color', 'palette', 'swatch'))
+		if is_palette_anc:
+			tagged.append((field, rgb, has_svg))
+			if node.parent is not None:
+				palette_groups[id(node.parent)].append((field, has_svg))
+		elif not has_svg and node.parent is not None:
+			by_parent[id(node.parent)].append((field, node, rgb, has_svg))
+	for pid, group in by_parent.items():
+		if len(group) >= 4 and len({rgb for _, _, rgb, _ in group}) >= 3:
+			for field, _, rgb, has_svg in group:
+				tagged.append((field, rgb, has_svg))
+				palette_groups[pid].append((field, has_svg))
+	for group in palette_groups.values():
+		svg_items = [field for field, has_svg in group if has_svg]
+		if len(group) >= 4 and len(svg_items) == 1 and 'selected' not in svg_items[0].states:
+			svg_items[0].states['selected'] = True
+	for field, (r, g, b), _ in tagged:
 		name = _rgb_color_name(r, g, b)
 		field.context['color'] = f'{name} (#{r:02x}{g:02x}{b:02x})'
 		if 'icon_hint' not in field.context:
 			field.context['icon_hint'] = name
+
+
+def _describe_table_grid_cells(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
+	"""Annotate uniform unlabeled rectangular grid pickers (e.g. insert-table MxN cell grids) with 1-based rxc labels."""
+	by_scope: dict[int, list[Candidate]] = defaultdict(list)
+	for field in clicks:
+		if field.name or field.index is None or not field.rect or field.editable or field.context.get('color'):
+			continue
+		w, h = field.rect['w'], field.rect['h']
+		if not (10 <= w <= 38 and 10 <= h <= 38 and max(w, h) <= 1.8 * min(w, h)):
+			continue
+		node = nodes[field.index]
+		if any(child.tag_name == 'svg' for child in _descendants(node)):
+			continue
+		parent = node.parent
+		if parent is not None and parent.tag_name == 'tr' and parent.parent is not None:
+			scope = parent.parent
+		else:
+			scope = parent
+		if scope is not None:
+			by_scope[id(scope)].append(field)
+	for group in by_scope.values():
+		if len(group) < 9:
+			continue
+		rows: list[list[Candidate]] = []
+		for item in sorted(group, key=lambda c: (c.rect['y'], c.rect['x'])):  # type: ignore[index]
+			if rows and abs(item.rect['y'] - rows[-1][0].rect['y']) <= 3:  # type: ignore[index]
+				rows[-1].append(item)
+			else:
+				rows.append([item])
+		if len(rows) < 3:
+			continue
+		col_counts = {len(r) for r in rows}
+		if len(col_counts) != 1 or next(iter(col_counts)) < 3:
+			continue
+		for r_idx, row in enumerate(rows, 1):
+			row.sort(key=lambda c: c.rect['x'])  # type: ignore[index]
+			for c_idx, cell in enumerate(row, 1):
+				cell.context['grid_cell'] = f'{r_idx}x{c_idx}'
+				if 'icon_hint' not in cell.context:
+					cell.context['icon_hint'] = f'table {r_idx}x{c_idx}'
 
 
 def _item_shape(node: EnhancedDOMTreeNode) -> tuple[str, str | None, tuple[str, ...] | None]:
@@ -2236,13 +2521,18 @@ def _option_text(node: EnhancedDOMTreeNode) -> str:
 
 
 async def selected_option(
-	browser_session: BrowserSession, node: EnhancedDOMTreeNode, *, live: bool = False
-) -> tuple[int, str] | None:
+	browser_session: BrowserSession,
+	node: EnhancedDOMTreeNode,
+	*,
+	live: bool = False,
+	include_value: bool = False,
+) -> tuple[int, str] | tuple[int, str, str] | None:
 	"""Read the one-based selection, allowing change handlers to settle for verification."""
 	if not live:
 		for ordinal, option in enumerate(_options(node), 1):
 			if _states(option).get('selected'):
-				return ordinal, _option_text(option)
+				text = _option_text(option)
+				return (ordinal, text, option.attributes.get('value') or text) if include_value else (ordinal, text)
 	# Collapsed native selects can omit option AX nodes. Read the DOM property rather
 	# than the selected HTML attribute, which describes the initial selection.
 	try:
@@ -2263,7 +2553,8 @@ async def selected_option(
 							if (waitForChange) await new Promise(resolve => setTimeout(resolve, 100));
 							if (!this.isConnected || this.selectedIndex < 0) return null;
 							const index = this.selectedIndex;
-							return [index + 1, this.options[index].text];
+							const opt = this.options[index];
+							return [index + 1, opt.text, opt.value];
 						}
 					""",
 					'arguments': [{'value': live}],
@@ -2273,8 +2564,13 @@ async def selected_option(
 				session_id=cdp.session_id,
 			)
 			value = result['result'].get('value')
-			if isinstance(value, list) and len(value) == 2:
-				return int(value[0]), ' '.join(str(value[1]).split())
+			if isinstance(value, list) and len(value) >= 2:
+				ordinal = int(value[0])
+				text = ' '.join(str(value[1]).split())
+				if include_value:
+					opt_val = str(value[2]) if len(value) >= 3 and value[2] is not None else text
+					return ordinal, text, opt_val
+				return ordinal, text
 		finally:
 			await cdp.cdp_client.send.Runtime.releaseObject(params={'objectId': object_id}, session_id=cdp.session_id)
 	except Exception as exc:
@@ -2436,6 +2732,32 @@ def _viewport_rect(node: EnhancedDOMTreeNode, width: int, height: int) -> dict[s
 	return {'x': left, 'y': top, 'w': right - left, 'h': bottom - top}
 
 
+def _rich_text_value(node: EnhancedDOMTreeNode, limit: int = 120) -> str:
+	"""Extract bounded visible text inside a contenteditable node, skipping aria-hidden/placeholder nodes."""
+	parts: list[str] = []
+	chars = 0
+	visited = 0
+	stack = list(reversed(node.children))
+	while stack and visited < 200 and chars < limit + 16:
+		cur = stack.pop()
+		visited += 1
+		if cur.tag_name == '#text':
+			cleaned = re.sub(r'[\u200b-\u200d\ufeff]', '', cur.node_value or '')
+			if cleaned.strip():
+				parts.append(cleaned)
+				chars += len(cleaned)
+			continue
+		attrs = cur.attributes
+		if attrs.get('aria-hidden') == 'true' or 'hidden' in attrs:
+			continue
+		classes = attrs.get('class', '').lower()
+		if 'placeholder' in classes:
+			continue
+		if cur.children:
+			stack.extend(reversed(cur.children))
+	return ' '.join(' '.join(parts).split())[:limit]
+
+
 def _element(
 	index: int,
 	node: EnhancedDOMTreeNode,
@@ -2462,9 +2784,10 @@ def _element(
 			or kind in _TEXT_INPUTS
 			or states.get('editable')
 			or content_editable
-			or (tag != 'select' and role in {'textbox', 'searchbox', 'combobox'})
+			or (tag != 'select' and role in {'textbox', 'searchbox'})
 		)
 	)
+	rich_text = editable and tag not in {'input', 'textarea'} and bool(content_editable or states.get('editable'))
 	try:
 		href = urljoin(url, attrs['href']) if attrs.get('href') else None
 	except ValueError:
@@ -2490,6 +2813,11 @@ def _element(
 		risky_effect = rules.risky_effect(
 			role, name, settings.risky_action_labels, action_hint=action_hint, in_nav=_in_navigation(node)
 		)
+	field_value: str | None = None
+	if tag in {'textarea', 'input'}:
+		field_value = '***' if kind == 'password' else attrs.get('value', '')[:120]
+	elif rich_text:
+		field_value = _rich_text_value(node)
 	return Candidate(
 		key=str(index),
 		kind='element',
@@ -2498,7 +2826,7 @@ def _element(
 		name=name,
 		tag=tag,
 		input_type=kind,
-		value=('***' if kind == 'password' else attrs.get('value', '')[:120]) if tag in {'textarea', 'input'} else None,
+		value=field_value,
 		states=states,
 		placeholder=placeholder,
 		aria_label=attrs.get('aria-label'),
@@ -2507,7 +2835,7 @@ def _element(
 		rect=_viewport_rect(node, width, height),
 		click_path=(id(node), *(id(parent) for parent in _control_ancestors(node))),
 		editable=editable,
-		rich_text=editable and tag not in {'input', 'textarea'} and bool(content_editable or states.get('editable')),
+		rich_text=rich_text,
 		is_submit=rules.is_ordinary_submit(tag, kind, attrs.get('type'), bool(form_key or 'form' in attrs)),
 		risky_effect=risky_effect,
 		form_key=form_key,
@@ -2577,11 +2905,18 @@ def fingerprint(obs: Observation) -> str:
 	]
 	if obs.scroll_regions:
 		payload.append([(r.key, r.scroll_top, r.scroll_height, r.client_height) for r in obs.scroll_regions])
+	if obs.editor_format:
+		payload.append(obs.editor_format)
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def progress_lines(text: str) -> list[str]:
 	return [re.sub(r'\d+', '#', line) for line in rules.content_lines(text)]
+
+
+def normalize_editor_format(fmt: str) -> str:
+	"""Mask ticking digits only inside quoted text payloads while preserving font sizes, lists, tables, and image counts."""
+	return re.sub(r'"[^"]*"', lambda m: re.sub(r'\d+', '#', m.group(0)), fmt)
 
 
 def meaningful_fingerprint(obs: Observation) -> str:
@@ -2609,6 +2944,8 @@ def meaningful_fingerprint(obs: Observation) -> str:
 		progress_lines(obs.visible_text),
 		controls,
 	]
+	if obs.editor_format:
+		payload.append(normalize_editor_format(obs.editor_format))
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
@@ -2637,7 +2974,7 @@ def progress_state_key(obs: Observation) -> str:
 				c.href,
 				c.value,
 				_result_states(c),
-				[c.context.get(k) for k in ('row', 'table_row', 'table_column', 'group')],
+				[c.context.get(k) for k in ('row', 'table_row', 'table_column', 'group', 'current_color')],
 				c.option_text,
 			],
 			sort_keys=True,
@@ -2646,7 +2983,7 @@ def progress_state_key(obs: Observation) -> str:
 		for c in items
 	)
 	regions = [(r.key, r.scroll_top // 10) for r in obs.scroll_regions]
-	payload = [
+	payload: list[Any] = [
 		obs.url,
 		re.sub(r'\d+', '#', obs.title),
 		obs.scroll.get('y', 0) // 10,
@@ -2655,6 +2992,8 @@ def progress_state_key(obs: Observation) -> str:
 		progress_lines(obs.visible_text),
 		controls,
 	]
+	if obs.editor_format:
+		payload.append(normalize_editor_format(obs.editor_format))
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -2770,10 +3109,19 @@ async def _read_can_go_back(browser_session: BrowserSession) -> bool:
 		return False
 
 
-async def observe(browser_session: BrowserSession, summary: BrowserStateSummary, settings: JevSettings, step: int) -> Observation:
+async def observe(
+	browser_session: BrowserSession,
+	summary: BrowserStateSummary,
+	settings: JevSettings,
+	step: int,
+	*,
+	preferred_rich_text: tuple[str, int] | None = None,
+) -> Observation:
 	go_back_task = asyncio.create_task(_read_can_go_back(browser_session))
 	try:
-		return await _observe_body(browser_session, summary, settings, step, go_back_task)
+		return await _observe_body(
+			browser_session, summary, settings, step, go_back_task, preferred_rich_text=preferred_rich_text
+		)
 	finally:
 		if not go_back_task.done():
 			go_back_task.cancel()
@@ -2785,6 +3133,8 @@ async def _observe_body(
 	settings: JevSettings,
 	step: int,
 	go_back_task: asyncio.Task[bool],
+	*,
+	preferred_rich_text: tuple[str, int] | None = None,
 ) -> Observation:
 	pipeline = settings.effective_candidate_pipeline
 	rendered = summary.jev_viewport
@@ -2824,15 +3174,18 @@ async def _observe_body(
 	center_id = rendered.get('centerBackendNodeId')
 	diagnostics = rendered.get('scrollDiagnostics') or {}
 	root_overflow_y = diagnostics.get('rootOverflowY')
-	center_embedded = diagnostics.get('centerEmbedded', False)
-	center_embedded_opaque = diagnostics.get('centerEmbeddedOpaque', False)
-	center_y = diagnostics.get('centerY')
-	suppress_page = (
-		root_overflow_y in ('hidden', 'clip')
-		and rendered.get('centerScroll') is None
-		and center_y is None
-		and not center_embedded
+	center_embedded = bool(diagnostics.get('centerEmbedded', False))
+	center_embedded_opaque = bool(diagnostics.get('centerEmbeddedOpaque', False))
+	center_embedded_can_down = bool(diagnostics.get('centerEmbeddedCanScrollDown', center_embedded))
+	center_embedded_can_up = bool(diagnostics.get('centerEmbeddedCanScrollUp', center_embedded))
+	center_embedded_scrollable = bool(
+		diagnostics.get('centerEmbeddedScrollable', center_embedded_can_down or center_embedded_can_up)
 	)
+	center_y = diagnostics.get('centerY')
+	root_locked = root_overflow_y in ('hidden', 'clip') and rendered.get('centerScroll') is None and center_y is None
+	suppress_page_down = root_locked and not center_embedded_opaque and not center_embedded_can_down
+	suppress_page_up = root_locked and not center_embedded_opaque and not center_embedded_can_up
+	suppress_page = suppress_page_down and suppress_page_up
 	scroll_observation = None
 	if target_id and (document := rendered.get('document')) is not None and (position := rendered.get('scroll')):
 		scroll_observation = ScrollObservation(
@@ -2845,13 +3198,15 @@ async def _observe_body(
 			center_y=center_y,
 			center_embedded=center_embedded,
 			center_embedded_opaque=center_embedded_opaque,
-			page_suppressed=suppress_page and (above > 0 or below > 0),
+			center_embedded_scrollable=center_embedded_scrollable,
+			center_embedded_can_scroll_down=center_embedded_can_down,
+			center_embedded_can_scroll_up=center_embedded_can_up,
+			page_suppressed=(suppress_page_up and above > 0) or (suppress_page_down and below > 0),
 		)
-	if not suppress_page:
-		if center_up or above > 0:
-			candidates['SCROLL_UP'].append(page)
-		if center_down or below > 0:
-			candidates['SCROLL_DOWN'].append(page)
+	if not suppress_page_up and (center_up or above > 0):
+		candidates['SCROLL_UP'].append(page)
+	if not suppress_page_down and (center_down or below > 0):
+		candidates['SCROLL_DOWN'].append(page)
 	regions: list[ScrollRegion] = []
 	indexed_scrollables = {
 		n.backend_node_id
@@ -2878,7 +3233,7 @@ async def _observe_body(
 			candidates['SCROLL_UP'].append(candidate)
 		if record.scroll_top + record.client_height < record.scroll_height:
 			candidates['SCROLL_DOWN'].append(candidate)
-	if suppress_page and not indexed_scrollables and not regions:
+	if suppress_page and not center_embedded and not indexed_scrollables and not regions:
 		if above > 0:
 			candidates['SCROLL_UP'].append(page)
 		if below > 0:
@@ -2961,6 +3316,31 @@ async def _observe_body(
 	_describe_unlabeled_icons(clicks, summary.dom_state.selector_map)
 	_describe_toolbar_toggles(clicks, summary.dom_state.selector_map)
 	_describe_color_swatches(clicks, summary.dom_state.selector_map)
+	_describe_table_grid_cells(clicks, summary.dom_state.selector_map)
+	editor_format: str | None = None
+	editor_format_node: tuple[str, int] | None = None
+	if not summary.state_error:
+		rt_candidates = [c for c in candidates['TYPE_TEXT'] if c.rich_text and c.index is not None]
+		if rt_candidates:
+
+			def _rt_rank(c: Candidate) -> tuple[bool, bool, int]:
+				n = summary.dom_state.selector_map.get(c.index) if c.index is not None else None
+				matches_preferred = bool(
+					preferred_rich_text is not None and n is not None and (n.target_id, n.backend_node_id) == preferred_rich_text
+				)
+				return (
+					bool(c.states.get('focused')),
+					matches_preferred,
+					(c.rect['w'] * c.rect['h']) if c.rect else 0,
+				)
+
+			primary_rt = max(rt_candidates, key=_rt_rank)
+			rt_node = summary.dom_state.selector_map.get(primary_rt.index) if primary_rt.index is not None else None
+			if rt_node is not None:
+				editor_format = await read_rich_text_format(browser_session, rt_node)
+				editor_format_node = (rt_node.target_id, rt_node.backend_node_id)
+				if editor_format:
+					primary_rt.context['editor_format'] = editor_format[:220]
 	tabs: list[dict[str, str]] = []
 	for tab in summary.tabs:
 		if tab.target_id != browser_session.agent_focus_target_id:
@@ -2994,6 +3374,8 @@ async def _observe_body(
 		is_pdf=summary.is_pdf_viewer,
 		state_error=summary.state_error,
 		unselectable_options=unselectable,
+		editor_format=editor_format,
+		editor_format_node=editor_format_node,
 		fingerprint='',
 	)
 	obs.fingerprint = fingerprint(obs)

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
-from browser_use.agent.jev import decision, diagnostics, pruning, rules, scroll_regions, state
+from browser_use.agent.jev import decision, diagnostics, pruning, rich_text, rules, scroll_regions, state
 from browser_use.agent.jev.backends import (
 	REQUEST_SCOPED_IMAGE_REJECTIONS,
 	JevBackend,
@@ -55,6 +55,7 @@ from browser_use.agent.jev.views import (
 	DelegateSubgoalParams,
 	DelegateSubgoalParamsSmart,
 	DiagnosticOmission,
+	EditRichTextParams,
 	FinalBrowserObservation,
 	FinishParams,
 	Handback,
@@ -371,6 +372,7 @@ class JevExecutor:
 		self.runs: list[SubgoalRun] = []
 		self._first_run = 0
 		self.task_actions: list[ActionRecord] = []
+		self._planner_actions: list[dict[str, Any]] = []
 		self.last_observation: Observation | None = None
 		self._routed_target: tuple[int, str | None] | None = None
 		self._routed_observation: BrowserStateSummary | None = None
@@ -480,6 +482,7 @@ class JevExecutor:
 		self._budget_started = monotonic()
 		self._first_run = len(self.runs)
 		self._first_capture = len(self.captures.records)
+		self._planner_actions.clear()
 		self._progress_urls.clear()
 		self._stalled_pages.clear()
 		self._no_progress_runs = 0
@@ -536,6 +539,7 @@ class JevExecutor:
 		delegate_model = DelegateSubgoalParamsSmart if self.settings.screenshot_policy == 'smart' else DelegateSubgoalParams
 		models = {
 			'delegate_subgoal': delegate_model,
+			'edit_rich_text': EditRichTextParams,
 			'finish': FinishParams,
 			'collect_page': CollectPageParams,
 			'scroll_region': ScrollRegionParams,
@@ -552,6 +556,14 @@ class JevExecutor:
 		)
 		async def delegate_subgoal(params: DelegateSubgoalParams, browser_session: BrowserSession):
 			return await self.delegate(params, browser_session)
+
+		@registry.action(
+			'Atomically write, append, or locally edit formatted content inside a visible rich-text editor, with immediate style verification.',
+			param_model=EditRichTextParams,
+			terminates_sequence=True,
+		)
+		async def edit_rich_text(params: EditRichTextParams, browser_session: BrowserSession):
+			return await self.edit_rich_text(params, browser_session)
 
 		@registry.action(
 			'End the task. A separate helper writes the final answer from the saved pages and the history.',
@@ -594,6 +606,54 @@ class JevExecutor:
 				except Exception as error:
 					logger.debug('Region scroll failed: %s', error)
 			return ActionResult(error=f'Could not scroll {params.key}: the region is gone, blocked, or at its limit.')
+
+	async def edit_rich_text(self, params: EditRichTextParams, browser_session: BrowserSession) -> ActionResult:
+		preferred = self._last_rich_text_field.node if self._last_rich_text_field is not None else None
+		result = await rich_text.execute_rich_text_edit(
+			browser_session,
+			self._routed_observation,
+			self.last_observation,
+			mode=params.mode,
+			html_content=params.html,
+			target_text=params.target_text,
+			occurrence=params.occurrence,
+			field_hint=params.field_hint,
+			preferred_node=preferred,
+		)
+		self.trace.write(
+			'planner_rich_text_edit',
+			self.step,
+			mode=params.mode,
+			editor=result.editor_label,
+			engine=result.engine,
+			write_path=result.write_path,
+			ok=result.ok,
+			text_verified=result.text_verified,
+			style_verified=result.style_verified,
+			stripped_or_remapped=result.stripped_or_remapped,
+			error=result.error,
+		)
+		if not result.ok:
+			return ActionResult(error=result.error or 'edit_rich_text failed.')
+		captured = state.captured_document(self._routed_observation) if self._routed_observation is not None else None
+		if result.node is not None and captured is not None:
+			self._last_rich_text_field = _TypedField(captured, result.node)
+		self._last_rich_text_format = result.rich_text_format
+		self._no_progress_runs = 0
+		self._planner_actions.append(
+			{
+				'run': 'planner',
+				'operation': f'EDIT_RICH_TEXT({params.mode})',
+				'target': result.editor_label[:120],
+				'text': result.summary_text[:300],
+				'result': 'ok',
+				'page_changed': True,
+			}
+		)
+		return ActionResult(
+			extracted_content=result.summary_text,
+			long_term_memory=result.summary_text,
+		)
 
 	def _refuse(self, reason: str, detail: str, identity: str) -> ActionResult:
 		self.trace.write('delegate_refused', self.step, reason=reason, identity=identity)
@@ -698,6 +758,30 @@ class JevExecutor:
 			if error:
 				return ActionResult(error=error)
 		url = await browser_session.get_current_page_url()
+		selected_rt_node = None
+		if params.select_text:
+			preferred = self._last_rich_text_field.node if self._last_rich_text_field is not None else None
+			sel_res = await rich_text.select_rich_text_substring(
+				browser_session,
+				self._routed_observation,
+				self.last_observation,
+				params.select_text,
+				occurrence=params.select_occurrence,
+				preferred_node=preferred,
+			)
+			self.trace.write(
+				'planner_select_text',
+				self.step,
+				run_id=run_id,
+				ok=sel_res.ok,
+				editor=sel_res.editor_label,
+				engine=sel_res.engine,
+				selected=sel_res.selected_text[:120],
+				error=sel_res.error,
+			)
+			if not sel_res.ok:
+				return self._refuse('select_text_failed', sel_res.error or 'Could not select requested text.', identity)
+			selected_rt_node = sel_res.node
 		run = SubgoalRun(
 			id=run_id,
 			params=params,
@@ -718,12 +802,16 @@ class JevExecutor:
 		self.runs.append(run)
 		self._last_candidate_limit_omitted = 0
 		self._selected_field = None
+		if selected_rt_node is not None:
+			captured = state.captured_document(self._routed_observation) if self._routed_observation is not None else None
+			if captured is not None:
+				self._last_rich_text_field = _TypedField(captured, selected_rt_node)
 		prev_rt_url = (
 			self._last_rich_text_field.document[2]
 			if self._last_rich_text_field is not None
 			else (previous.start_url if previous is not None else None)
 		)
-		if (
+		if selected_rt_node is None and (
 			previous is None
 			or params.start_tab is not None
 			or prev_rt_url is None
@@ -2758,10 +2846,13 @@ class JevExecutor:
 			remaining -= len(text)
 			if not remaining:
 				break
+		action_history = [decision.action_state(a, include_run=True) for a in self.task_actions if a.executed]
+		if self._planner_actions:
+			action_history.extend(self._planner_actions)
 		payload = {
 			'original_goal': agent.task,
 			'collected_pages': [r.model_dump(include={'id', 'url', 'title', 'text', 'summary'}) for r in self.captures.records],
-			'action_history': [decision.action_state(a, include_run=True) for a in self.task_actions if a.executed],
+			'action_history': action_history,
 			'observation_history': list(reversed(recent)),
 			'last_page': last_page,
 			'completion_review': {'success': result.success, 'reason': reason},

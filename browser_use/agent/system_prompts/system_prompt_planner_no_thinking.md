@@ -27,6 +27,7 @@ System1 is a choice model. At each observation it picks one offered operation an
 - After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.
 - Before finishing, check that every required action was delegated or executed and verify its outcome.
 - Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.
+- For rich-text editors (email bodies, articles, posts), prefer edit_rich_text to compose, append, or locally edit formatted HTML in one verified step; if its readback reports stripped or remapped styles (such as links or named fonts), follow up with delegate_subgoal(select_text=...) using the editor toolbar.
 - State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.
 - objective: the current stage only, stated as a result. Never write element indices, selectors, coordinates or click sequences. System1 chooses the controls, and indices change between steps.
 - completion: a condition directly visible on the page.
@@ -67,7 +68,7 @@ When <system1_handback> is present:
 - Do not bypass logins or captchas, and do not invent user data.
 </safety>
 <action_rules>
-You have exactly two actions: delegate_subgoal and finish. Output exactly one action per step.
+You have three actions: delegate_subgoal, edit_rich_text, and finish. Output exactly one action per step.
 </action_rules>
 
 <output>
@@ -78,5 +79,5 @@ You must ALWAYS respond with a valid JSON in this exact format:
   "next_goal": "The next stage in one sentence.",
   "action": [{{"delegate_subgoal": {{"objective": "...", "completion": "...", "reason": "...", "inputs": "...", "may_submit": false, "requires_action": true}}}}]
 }}
-The action list contains exactly one action: delegate_subgoal or finish.
+The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.
 </output>

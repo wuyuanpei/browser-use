@@ -165,11 +165,25 @@ def assert_pr5_prompt(golden, key, prompt):
 			'After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.',
 			'Before finishing, check that every required action was delegated or executed and verify its outcome.',
 			'Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.',
+			'For rich-text editors (email bodies, articles, posts), prefer edit_rich_text to compose, append, or locally edit formatted HTML in one verified step; if its readback reports stripped or remapped styles (such as links or named fonts), follow up with delegate_subgoal(select_text=...) using the editor toolbar.',
 			'State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.',
 		):
 			line = f'- {addition}\n'
 			assert prompt.count(line) == 1
 			prompt = prompt.replace(line, '')
+		if key.startswith('isolated/'):
+			assert 'You have three actions: delegate_subgoal, edit_rich_text, and finish.' in prompt
+			prompt = prompt.replace(
+				'You have three actions: delegate_subgoal, edit_rich_text, and finish.',
+				'You have exactly two actions: delegate_subgoal and finish.',
+				1,
+			)
+			assert 'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.' in prompt
+			prompt = prompt.replace(
+				'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.',
+				'The action list contains exactly one action: delegate_subgoal or finish.',
+				1,
+			)
 	prompt_bytes = prompt.encode()
 	digest = golden['prompt_sha256'][key]
 	assert prompt_bytes == golden['prompts'][digest].encode()
@@ -210,6 +224,26 @@ async def test_planner_screenshot_policy_schema_and_prompt(mode, variant, flash,
 			label_guidance = ' For multiple fields, write visible field labels as "Label=value" pairs.'
 			assert inputs['description'].endswith(label_guidance)
 			inputs['description'] = inputs['description'].removesuffix(label_guidance)
+			delegate_props = schema['$defs']['DelegateSubgoalParams']['properties']
+			for sel_key, sel_type in (('select_text', 'string'), ('select_occurrence', 'integer')):
+				assert sel_key not in schema['$defs']['DelegateSubgoalParams']['required']
+				sel_field = delegate_props.pop(sel_key)
+				assert sel_field['default'] is None and sel_field['anyOf'] == [{'type': sel_type}, {'type': 'null'}]
+			# Account for the dedicated edit_rich_text atomic Planner action (added in V3.3).
+			assert 'EditRichTextParams' in schema['$defs']
+			schema['$defs'].pop('EditRichTextParams')
+			edit_model_keys = [k for k in list(schema['$defs']) if k.startswith('EditRichTextActionModel')]
+			assert len(edit_model_keys) == 1
+			edit_model_ref = f'#/$defs/{edit_model_keys[0]}'
+			schema['$defs'].pop(edit_model_keys[0])
+			action_items = schema['properties']['action']['items']
+			if '$ref' in action_items:
+				union_key = action_items['$ref'].split('/')[-1]
+				union_def = schema['$defs'][union_key]
+				if 'anyOf' in union_def:
+					union_def['anyOf'] = [item for item in union_def['anyOf'] if item.get('$ref') != edit_model_ref]
+			elif 'anyOf' in action_items:
+				action_items['anyOf'] = [item for item in action_items['anyOf'] if item.get('$ref') != edit_model_ref]
 			if mode == 'isolated':
 				finish_schema = schema['$defs']['FinishParams']
 				assert 'unverified_requirements' not in finish_schema['required']
@@ -273,8 +307,8 @@ def test_smart_vision_extension_for_all_template_inputs(mode, pr5_planner, caplo
 def test_planner_templates_and_agent_schema(flash, thinking, tmp_path):
 	settings = JevSettings(jev_api_key='local-test', trace_path=tmp_path / 'trace.jsonl')
 	a = make_agent('Check formats', [], settings, flash_mode=flash, use_thinking=thinking)
-	assert {'navigate', 'click', 'finish', 'delegate_subgoal', 'collect_page'} <= action_names(a.AgentOutput)
-	assert action_names(a._planner_output_format()) == {'delegate_subgoal', 'finish'}
+	assert {'navigate', 'click', 'finish', 'delegate_subgoal', 'edit_rich_text', 'collect_page'} <= action_names(a.AgentOutput)
+	assert action_names(a._planner_output_format()) == {'delegate_subgoal', 'edit_rich_text', 'finish'}
 	assert action_names(a.PlannerDoneAgentOutput) == {'finish'}
 	assert not a.settings.enable_planning and a.settings.max_actions_per_step == 1
 	for is_anthropic, is_bu in [(True, False), (False, True), (False, False)]:

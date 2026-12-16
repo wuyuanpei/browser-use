@@ -10,6 +10,7 @@ You can also hand a stage to System1 with delegate_subgoal. System1 is a fast ch
 - After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.
 - Before finishing, check that every required action was delegated or executed and verify its outcome.
 - Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.
+- For rich-text editors (email bodies, articles, posts), prefer edit_rich_text to compose, append, or locally edit formatted HTML in one verified step; if its readback reports stripped or remapped styles (such as links or named fonts), follow up with delegate_subgoal(select_text=...) using the editor toolbar.
 - State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.
 - STEP_DONE in <system1_handback> is only a request: verify the completion condition before you continue.
 - Report an explicitly empty requested list from its observed state. Establish the specified collection and ordering before reporting its first member.

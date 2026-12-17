@@ -394,7 +394,7 @@ async def test_framework_paste_strip_detection_and_select_text_bridge_e2e(jev_br
 	assert any('link href=https://www.zhihu.com/ stripped' in s for s in edit_ev['stripped_or_remapped'])
 
 	sel_ev = next(e for e in events if e['event'] == 'planner_select_text')
-	assert sel_ev['ok'] is True and sel_ev['selected'] == '知乎网站'
+	assert sel_ev['ok'] is True and sel_ev['selected_length'] == len('知乎网站') and 'selected' not in sel_ev
 
 	# Verify System1 request received selected_text in current_subgoal and saw the Bubble Menu button!
 	assert fake.requests[0]['state']['current_subgoal']['selected_text'] == '知乎网站'
@@ -486,3 +486,278 @@ async def test_field_hint_accepts_single_unlabeled_editor(jev_browser, httpserve
 	text = await browser_eval(jev_browser, 'document.querySelector("[contenteditable]").innerText.trim()')
 	assert text == '一次命中'
 
+
+async def test_cross_tab_delegate_select_text_never_clicks_stale_iframe(jev_browser, httpserver, tmp_path):
+	"""Switching tabs via delegate_subgoal(start_tab=..., select_text=...) must refresh DOM and never click stale iframe coords."""
+	import pytest
+
+	from browser_use.agent.jev.views import DelegateSubgoalParams, EditRichTextParams
+
+	with pytest.raises(ValueError):
+		EditRichTextParams(mode='delete_text', target_text='x', occurrence=0, reason='invalid')
+	with pytest.raises(ValueError):
+		DelegateSubgoalParams(objective='o', completion='c', reason='r', select_text='x', select_occurrence=0)
+
+	tab_a_url = serve_page(
+		httpserver,
+		'/tab-a',
+		"""
+		<body style="margin:0;padding:0">
+		<iframe id="frame-a" title="Tab A iframe" style="position:fixed;left:20px;top:20px;width:300px;height:120px;border:1px solid #888"
+			srcdoc="<body><p>Tab A initial</p><script>document.designMode='on'</script></body>"></iframe>
+		</body>
+		""",
+	)
+	tab_b_url = serve_page(
+		httpserver,
+		'/tab-b',
+		"""
+		<body style="margin:0;padding:0">
+		<button id="trap-btn" style="position:fixed;left:20px;top:20px;width:300px;height:120px"
+			onclick="window.__trapClicks = (window.__trapClicks || 0) + 1">Trap Button</button>
+		<div id="ed-b" contenteditable="true" style="position:fixed;left:20px;top:180px;width:360px;height:100px;border:1px solid #888">
+			Tab B target phrase
+		</div>
+		<button id="fmt-b" style="position:fixed;left:20px;top:300px"
+			onclick="window.__fmtSelected = window.getSelection().toString()">Format</button>
+		</body>
+		""",
+	)
+
+	await jev_browser.navigate_to(tab_a_url)
+	await jev_browser.navigate_to(tab_b_url, new_tab=True)
+	tabs = await jev_browser.get_tabs()
+	tab_a_id = next(t.target_id for t in tabs if '/tab-a' in t.url)
+	tab_b_id = next(t.target_id for t in tabs if '/tab-b' in t.url)
+	# Switch back to Tab A as the starting tab
+	from browser_use.browser.events import SwitchTabEvent
+
+	await jev_browser.event_bus.dispatch(SwitchTabEvent(target_id=tab_a_id))
+
+	trace_path = tmp_path / 'cross_tab_trace.jsonl'
+	fake = FakeJev(httpserver, [{'operation': 'STEP_DONE'}])
+	planner_replies = [
+		_planner_edit_rich_text(
+			mode='replace',
+			html='<p><b>Tab A updated</b></p>',
+		),
+		_subgoal(
+			'Select target on Tab B',
+			'Selected target on Tab B',
+			start_tab=tab_b_id[-4:],
+			select_text='target',
+			requires_action=False,
+		),
+		_finish(reason='Verified cross-tab selection'),
+	]
+	agent = _make_agent(
+		'Edit Tab A then select on Tab B.',
+		planner_replies,
+		JevSettings(
+			jev_base_url=httpserver.url_for('/'),
+			jev_api_key='local-test',
+			screenshot_policy='off',
+			trace_path=trace_path,
+			answer_llm=create_mock_llm(['{"text":"Done."}']),
+		),
+		browser_session=jev_browser,
+	)
+	history = await agent.run(max_steps=8)
+	assert history.is_done() and history.is_successful() and not fake.errors
+
+	assert jev_browser.agent_focus_target_id == tab_b_id
+	trap_clicks = await browser_eval(jev_browser, 'window.__trapClicks || 0')
+	selected_b = await browser_eval(jev_browser, 'window.getSelection().toString()')
+	assert trap_clicks == 0, f'Stale Tab A iframe blur click hit Tab B trap button ({trap_clicks} times)!'
+	assert selected_b == 'target'
+
+	# Verify trace logs selected_length rather than raw selected substring
+	events = [json.loads(line) for line in trace_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+	sel_events = [e for e in events if e.get('event') == 'planner_select_text']
+	assert len(sel_events) == 1
+	assert sel_events[0]['ok'] is True
+	assert sel_events[0]['selected_length'] == len('target')
+	assert 'selected' not in sel_events[0]
+
+
+async def test_prosemirror_multiline_replace_and_insert_no_double_paragraphs(jev_browser, httpserver):
+	"""Multiline plain replace_text & insert_after must create exactly one paragraph break per newline in ProseMirror."""
+	url = serve_page(
+		httpserver,
+		'/prosemirror-enter',
+		"""
+		<div id="pm" class="ProseMirror" contenteditable="true" style="width:420px;height:180px;border:1px solid #888"><p>开头 旧内容 结尾</p></div>
+		<script>
+		const pm = document.getElementById('pm');
+		pm.addEventListener('keydown', (e) => {
+			if (e.key !== 'Enter') return;
+			e.preventDefault();
+			const sel = window.getSelection();
+			if (!sel || !sel.rangeCount) return;
+			const r = sel.getRangeAt(0);
+			r.deleteContents();
+			const p = (r.startContainer.nodeType === 1 ? r.startContainer : r.startContainer.parentElement).closest('p');
+			if (!p) return;
+			const afterRange = document.createRange();
+			afterRange.setStart(r.startContainer, r.startOffset);
+			afterRange.setEndAfter(p.lastChild || p);
+			const tail = afterRange.extractContents();
+			const nextP = document.createElement('p');
+			nextP.appendChild(tail);
+			p.after(nextP);
+			const caret = document.createRange();
+			caret.setStart(nextP, 0);
+			caret.collapse(true);
+			sel.removeAllRanges();
+			sel.addRange(caret);
+		});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+
+	r1 = await execute_rich_text_edit(
+		jev_browser,
+		summary,
+		None,
+		mode='replace_text',
+		target_text='旧内容',
+		html_content='第一行\n第二行',
+	)
+	assert r1.ok and r1.text_verified
+	paras1 = await browser_eval(jev_browser, "Array.from(document.querySelectorAll('#pm p')).map(p => p.innerText.trim())")
+	assert len(paras1) == 2, f'Expected 2 paragraphs after 1 newline, got {paras1}'
+	assert '第一行' in paras1[0] and '第二行' in paras1[1]
+
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	r2 = await execute_rich_text_edit(
+		jev_browser,
+		summary,
+		None,
+		mode='insert_after',
+		target_text='第二行',
+		html_content='\n第三行',
+	)
+	assert r2.ok and r2.text_verified
+	paras2 = await browser_eval(jev_browser, "Array.from(document.querySelectorAll('#pm p')).map(p => p.innerText.trim())")
+	assert len(paras2) == 3, f'Expected 3 paragraphs after 2nd newline, got {paras2}'
+	assert '第三行' in paras2[2]
+
+
+async def test_replace_failure_preserves_original_content_ce_and_quill(jev_browser, httpserver):
+	"""Failed replace on contenteditable or Quill must never wipe existing content."""
+	ce_url = serve_page(
+		httpserver,
+		'/ce-fail-replace',
+		"""
+		<div id="ce" contenteditable="true" style="width:400px;height:120px">Preserve CE body</div>
+		<script>
+		document.execCommand = () => false;
+		Range.prototype.createContextualFragment = () => { throw new Error('blocked fragment'); };
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(ce_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	ce_res = await execute_rich_text_edit(jev_browser, summary, None, mode='replace', html_content='<p>New body</p>')
+	assert not ce_res.ok
+	ce_after = await browser_eval(jev_browser, "document.getElementById('ce').innerText.trim()")
+	assert ce_after == 'Preserve CE body'
+
+	quill_url = serve_page(
+		httpserver,
+		'/quill-fail-replace',
+		"""
+		<div class="ql-container"><div id="q" class="ql-editor" contenteditable="true" style="width:400px;height:120px"><p>Preserve Quill body</p></div></div>
+		<script>
+		const el = document.getElementById('q');
+		let delta = { ops: [{ insert: 'Preserve Quill body\\n' }] };
+		el.__quill = {
+			getContents() { return JSON.parse(JSON.stringify(delta)); },
+			setContents(d) { delta = d; el.innerHTML = '<p>' + d.ops.map(o => o.insert).join('').trim() + '</p>'; },
+			setText(t) { delta = { ops: [{ insert: t }] }; el.innerHTML = t ? '<p>' + t + '</p>' : ''; },
+			clipboard: {
+				dangerouslyPasteHTML() { throw new Error('quill paste rejected'); }
+			}
+		};
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(quill_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	q_res = await execute_rich_text_edit(jev_browser, summary, None, mode='replace', html_content='<p>New Quill</p>')
+	assert not q_res.ok
+	q_after = await browser_eval(jev_browser, "document.getElementById('q').innerText.trim()")
+	assert q_after == 'Preserve Quill body'
+
+
+async def test_false_positive_guards_delete_prefix_truncation_and_zero_occurrence(jev_browser, httpserver):
+	"""Guard against Backspace-blocked delete, pre-existing 24-char prefix paste_ignored, >60-char truncation, and occurrence=0."""
+	# 1) Backspace blocked -> delete_text MUST fail
+	blk_url = serve_page(
+		httpserver,
+		'/blocked-backspace',
+		"""
+		<div id="ed" contenteditable="true" style="width:400px;height:120px">Keep this sentence intact</div>
+		<script>
+		const ed = document.getElementById('ed');
+		ed.addEventListener('keydown', (e) => { if (e.key === 'Backspace') e.preventDefault(); });
+		ed.addEventListener('beforeinput', (e) => { if ((e.inputType || '').startsWith('delete')) e.preventDefault(); });
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(blk_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	zero_res = await execute_rich_text_edit(
+		jev_browser, summary, None, mode='delete_text', target_text='sentence', occurrence=0
+	)
+	assert not zero_res.ok and 'invalid' in (zero_res.error or '').lower()
+
+	del_res = await execute_rich_text_edit(jev_browser, summary, None, mode='delete_text', target_text='sentence')
+	assert not del_res.ok and not del_res.text_verified
+	assert await browser_eval(jev_browser, "document.getElementById('ed').innerText.trim()") == 'Keep this sentence intact'
+
+	# 2) Pre-existing 24+ char prefix in strict framework editor ignoring paste -> MUST fail as paste_ignored
+	prefix_text = 'Shared leading prefix more than twenty four characters long'
+	pfx_url = serve_page(
+		httpserver,
+		'/prefix-ignored',
+		f"""
+		<div id="sl" data-slate-editor="true" contenteditable="true" style="width:420px;height:120px">
+			<div data-slate-node="element"><span data-slate-node="text">{prefix_text} OLD_SUFFIX</span></div>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(pfx_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	pfx_res = await execute_rich_text_edit(
+		jev_browser, summary, None, mode='replace', html_content=f'<p>{prefix_text} NEW_SUFFIX_REQUIRED</p>'
+	)
+	assert not pfx_res.ok and pfx_res.write_path == 'paste_ignored'
+
+	# 3) Truncating editor that keeps only first 70 chars of a 120-char write -> MUST fail text_verified
+	long_payload = 'A' * 65 + ' MUST_KEEP_TAIL_TOKEN_9876543210'
+	trunc_url = serve_page(
+		httpserver,
+		'/truncating-editor',
+		"""
+		<div id="tr" class="public-DraftEditor-content" contenteditable="true" style="width:420px;height:120px">
+			<div data-block="true"><span data-offset-key="a-0-0">init</span></div>
+		</div>
+		<script>
+		const tr = document.getElementById('tr');
+		tr.addEventListener('paste', (e) => {
+			e.preventDefault();
+			const txt = (e.clipboardData.getData('text/plain') || '').slice(0, 70);
+			tr.innerHTML = '<div data-block="true"><span data-offset-key="b-0-0">' + txt + '</span></div>';
+		});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(trunc_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	trunc_res = await execute_rich_text_edit(
+		jev_browser, summary, None, mode='replace', html_content=f'<p>{long_payload}</p>'
+	)
+	assert not trunc_res.ok and not trunc_res.text_verified

@@ -219,6 +219,13 @@ class DelegateSubgoalParams(JevModel):
 		description='Optional 1-based occurrence of select_text (or -1 for last) when the substring appears more than once.',
 	)
 
+	@field_validator('select_occurrence')
+	@classmethod
+	def _validate_select_occurrence(cls, value: int | None) -> int | None:
+		if value is not None and (value == 0 or value < -1):
+			raise ValueError('select_occurrence must be >= 1 or -1 (0 is invalid).')
+		return value
+
 	@model_validator(mode='before')
 	@classmethod
 	def _recover_missing_reason(cls, data: Any) -> Any:
@@ -266,6 +273,7 @@ class EditRichTextParams(JevModel):
 	)
 	html: str | None = Field(
 		default=None,
+		max_length=100_000,
 		description=(
 			'Safe HTML or plain text to write (omit only for delete_text). Prefer single-quoted attributes inside JSON '
 			"(e.g. style='color:#ff9900;font-size:15pt'). Allowed tags: b/strong, i/em, u, s, span, font, p, div, br, "
@@ -276,6 +284,7 @@ class EditRichTextParams(JevModel):
 	)
 	target_text: str | None = Field(
 		default=None,
+		max_length=2_000,
 		description='Exact existing substring to locate for replace_text, delete_text, insert_before, or insert_after.',
 	)
 	occurrence: int | None = Field(
@@ -284,11 +293,19 @@ class EditRichTextParams(JevModel):
 	)
 	field_hint: str | None = Field(
 		default=None,
+		max_length=200,
 		description='Optional label hint (e.g. "正文") only when multiple rich-text editors are visible.',
 	)
 	reason: str = Field(
 		description='Why this rich-text edit now and what requirements it satisfies. Use the language of the task.',
 	)
+
+	@field_validator('occurrence')
+	@classmethod
+	def _validate_occurrence(cls, value: int | None) -> int | None:
+		if value is not None and (value == 0 or value < -1):
+			raise ValueError('occurrence must be >= 1 or -1 (0 is invalid).')
+		return value
 
 	@model_validator(mode='before')
 	@classmethod

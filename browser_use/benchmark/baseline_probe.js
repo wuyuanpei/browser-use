@@ -65,23 +65,28 @@
   };
   const collectRichEditors = () => {
     const found = [];
-    for (const e of document.querySelectorAll('[contenteditable="true"]')) {
-      if (rendered(e) && !e.parentElement?.isContentEditable) found.push({editor: e, doc: document, frame: null});
-    }
-    for (const iframe of document.querySelectorAll('iframe')) {
-      if (!rendered(iframe)) continue;
-      try {
-        const idoc = iframe.contentDocument;
-        if (!idoc || !idoc.body) continue;
-        if (idoc.designMode === 'on' || idoc.body.isContentEditable) {
-          found.push({editor: idoc.body, doc: idoc, frame: iframe});
-        } else {
-          for (const e of idoc.querySelectorAll('[contenteditable="true"]')) {
-            if (renderedIn(e, idoc) && !e.parentElement?.isContentEditable) found.push({editor: e, doc: idoc, frame: iframe});
-          }
+    const scanDoc = (doc, frame, depth) => {
+      if (!doc || depth > 3 || found.length >= 8) return;
+      const checkVis = frame ? (el => renderedIn(el, doc)) : rendered;
+      if (frame && doc.body && (doc.designMode === 'on' || doc.body.isContentEditable)) {
+        found.push({editor: doc.body, doc, frame});
+      } else {
+        for (const e of doc.querySelectorAll('[contenteditable="true"]')) {
+          if (found.length >= 8) break;
+          if (checkVis(e) && !e.parentElement?.isContentEditable) found.push({editor: e, doc, frame});
         }
-      } catch (_) {}
-    }
+      }
+      if (depth >= 3 || found.length >= 8) return;
+      for (const iframe of doc.querySelectorAll('iframe')) {
+        if (found.length >= 8) break;
+        if (!checkVis(iframe)) continue;
+        try {
+          const idoc = iframe.contentDocument;
+          if (idoc && idoc.body) scanDoc(idoc, iframe, depth + 1);
+        } catch (_) {}
+      }
+    };
+    scanDoc(document, null, 0);
     return found.slice(0, 8);
   };
   const richText = collectRichEditors().map(({editor, doc, frame}) => {
@@ -131,9 +136,9 @@
         .map(item => bounded((item.innerText || '').trim(), 300, 'rich_text.list_item')));
     const links = [...editor.querySelectorAll('a[href]')].filter(a => renderedIn(a, doc)).slice(0, 20)
       .map(a => ({text: bounded((a.innerText || '').trim(), 200, 'rich_text.link_text'), href: (a.getAttribute('href') || '').trim().slice(0, 300)}));
-    const tables = [...editor.querySelectorAll('table')].filter(t => renderedIn(t, doc)).slice(0, 6)
+    const tables = [...editor.querySelectorAll('table')].filter(t => renderedIn(t, doc)).slice(0, 4)
       .map(tbl => [...tbl.querySelectorAll('tr')].slice(0, 20)
-        .map(tr => [...tr.querySelectorAll('th,td')].slice(0, 12).map(td => bounded((td.innerText || '').trim(), 200, 'rich_text.table_cell'))));
+        .map(tr => [...tr.querySelectorAll('th,td')].slice(0, 10).map(td => bounded((td.innerText || '').trim(), 120, 'rich_text.table_cell'))));
     const editorLabel = frame
       ? (explicitLabel(frame)?.label || frame.getAttribute('title') || frame.getAttribute('name') || 'iframe body')
       : (explicitLabel(editor)?.label || null);

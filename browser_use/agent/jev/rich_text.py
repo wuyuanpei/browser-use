@@ -292,6 +292,8 @@ class _WhitelistSanitizer(HTMLParser):
 			return
 		if tag not in ALLOWED_TAGS:
 			return
+		if tag not in VOID_TAGS and len(self.tag_stack) >= 64:
+			return
 		self.saw_allowed_tag = True
 		if tag in BLOCK_TAGS:
 			self.has_block_markup = True
@@ -377,7 +379,7 @@ class _WhitelistSanitizer(HTMLParser):
 		while len(self.tag_stack) > match_idx:
 			popped, _ = self.tag_stack.pop()
 			self.out.append(f'</{popped}>')
-			if popped in BLOCK_TAGS and self.plain_parts and not self.plain_parts[-1].endswith('\n'):
+			if popped in (BLOCK_TAGS | {'td', 'th'}) and self.plain_parts and not self.plain_parts[-1].endswith('\n'):
 				self.plain_parts.append('\n')
 			if popped in (BLOCK_TAGS | {'td', 'th'}):
 				self._run_break = True
@@ -464,9 +466,12 @@ class _WhitelistSanitizer(HTMLParser):
 					self.table_cells.append(cell_text)
 
 
+MAX_RICH_HTML_CHARS = 100_000
+
+
 def sanitize_rich_html(raw: str) -> SanitizedHtml:
 	"""Rebuild HTML strictly from the allowed whitelist and extract semantic style expectations."""
-	raw = raw or ''
+	raw = (raw or '')[:MAX_RICH_HTML_CHARS]
 	has_html_tags = any(m.group(1).lower() in (ALLOWED_TAGS | DROP_SUBTREE_TAGS) for m in _HTML_TAG_PROBE_RE.finditer(raw))
 	if not has_html_tags:
 		escaped = html.escape(raw, quote=False).replace('\r\n', '\n').replace('\r', '\n')
@@ -664,11 +669,21 @@ def resolve_rich_text_editor(
 	preferred_node: EnhancedDOMTreeNode | None = None,
 	dom_tree: EnhancedDOMTreeNode | None = None,
 	extra_editors: list[ResolvedEditor] | None = None,
+	active_target_id: str | None = None,
 ) -> tuple[ResolvedEditor | None, str | None]:
 	"""Zero-index resolution of the target rich-text editor from live selector_map / Observation / DOM tree."""
 	selector_map = summary.dom_state.selector_map if (summary is not None and summary.dom_state) else {}
 	if not selector_map and dom_tree is None and not extra_editors:
 		return None, 'No DOM snapshot is available to locate a rich-text editor.'
+
+	def _belongs_to_active_tab(node: EnhancedDOMTreeNode, frame: EnhancedDOMTreeNode | None) -> bool:
+		if not active_target_id:
+			return True
+		if frame is not None:
+			return not frame.target_id or frame.target_id == active_target_id
+		if _node_inside_iframe(node):
+			return True
+		return not node.target_id or node.target_id == active_target_id
 
 	raw_editors: list[ResolvedEditor] = []
 	seen_keys: set[tuple[str | None, int]] = set()
@@ -689,10 +704,12 @@ def resolve_rich_text_editor(
 			if node is None:
 				continue
 			key = (node.target_id, node.backend_node_id)
+			frame = node_to_iframe.get(key) or _enclosing_iframe(node)
+			if not _belongs_to_active_tab(node, frame):
+				continue
 			if key in seen_keys:
 				continue
 			seen_keys.add(key)
-			frame = node_to_iframe.get(key) or _enclosing_iframe(node)
 			rect = _effective_rect(node, frame)
 			area = float(cand.rect['w'] * cand.rect['h']) if cand.rect else (float(rect.width * rect.height) if rect else 0.0)
 			label = cand.name or cand.placeholder or _node_editor_label(node, iframe_node=frame)
@@ -713,6 +730,8 @@ def resolve_rich_text_editor(
 			continue
 		key = (node.target_id, node.backend_node_id)
 		frame = node_to_iframe.get(key) or _enclosing_iframe(node)
+		if not _belongs_to_active_tab(node, frame):
+			continue
 		if node.is_visible is False and frame is None:
 			continue
 		rect = _effective_rect(node, frame)
@@ -735,7 +754,7 @@ def resolve_rich_text_editor(
 
 	# Scan dom_tree for iframe editors whose empty <body> (e.g. designMode="on") was omitted from selector_map.
 	for inner_node, frame, confirmed in _iframe_body_candidates(dom_tree):
-		if not confirmed:
+		if not confirmed or not _belongs_to_active_tab(inner_node, frame):
 			continue
 		key = (inner_node.target_id, inner_node.backend_node_id)
 		if key in seen_keys:
@@ -756,6 +775,8 @@ def resolve_rich_text_editor(
 
 	if extra_editors:
 		for ed in extra_editors:
+			if not _belongs_to_active_tab(ed.node, ed.iframe_node):
+				continue
 			key = (ed.node.target_id, ed.node.backend_node_id)
 			if key not in seen_keys:
 				seen_keys.add(key)
@@ -1037,6 +1058,9 @@ const locateTargetRange = (host, targetText, occurrence) => {
 		const preview = (host.innerText || '').trim().slice(0, 180);
 		return { ok: false, error: `Target text "${targetText.slice(0, 60)}" not found in editor. Current text preview: "${preview}"` };
 	}
+	if (occurrence === 0 || (typeof occurrence === 'number' && occurrence < -1)) {
+		return { ok: false, error: `occurrence=${occurrence} is invalid; pass >= 1 or -1 for last.` };
+	}
 	if (matches.length > 1 && (occurrence === null || occurrence === undefined)) {
 		return {
 			ok: false,
@@ -1044,7 +1068,7 @@ const locateTargetRange = (host, targetText, occurrence) => {
 			matchCount: matches.length,
 		};
 	}
-	const chosenIdx = (occurrence === -1) ? matches.length - 1 : ((occurrence || 1) - 1);
+	const chosenIdx = (occurrence === -1) ? matches.length - 1 : ((occurrence === null || occurrence === undefined ? 1 : occurrence) - 1);
 	if (chosenIdx < 0 || chosenIdx >= matches.length) {
 		return { ok: false, error: `occurrence=${occurrence} out of range; found ${matches.length} match(es).` };
 	}
@@ -1098,6 +1122,8 @@ _WRITE_HTML_JS = (
 	const engine = detectEngine(host);
 	const isFw = isFrameworkEngine(engine);
 	const beforeText = (host.innerText || '').replace(/\u200b/g, '').trim();
+	const beforeNormText = normalizeSearchStr(host.innerText || '');
+	const beforeHtml = host.innerHTML;
 	const savedScroll = saveScrollState(host);
 
 	const moveCaretEnd = () => {
@@ -1119,6 +1145,7 @@ _WRITE_HTML_JS = (
 		sel.addRange(range);
 	};
 
+	let tier0Error = null;
 	const tryTier0Native = () => {
 		try {
 			if (engine === 'tinymce' && win.tinymce && win.tinymce.activeEditor) {
@@ -1135,14 +1162,28 @@ _WRITE_HTML_JS = (
 			}
 			const quill = host.__quill || (host.parentElement && host.parentElement.__quill);
 			if (quill && quill.clipboard && typeof quill.clipboard.dangerouslyPasteHTML === 'function') {
-				if (mode === 'replace') {
-					quill.setText('');
-					quill.clipboard.dangerouslyPasteHTML(0, sanitizedHtml, 'user');
-				} else {
-					const len = typeof quill.getLength === 'function' ? Math.max(0, quill.getLength() - 1) : 0;
-					quill.clipboard.dangerouslyPasteHTML(len, sanitizedHtml, 'user');
+				const prevDelta = typeof quill.getContents === 'function' ? quill.getContents() : null;
+				const prevQuillHtml = host.innerHTML;
+				try {
+					if (mode === 'replace') {
+						quill.setText('');
+						quill.clipboard.dangerouslyPasteHTML(0, sanitizedHtml, 'user');
+					} else {
+						const len = typeof quill.getLength === 'function' ? Math.max(0, quill.getLength() - 1) : 0;
+						quill.clipboard.dangerouslyPasteHTML(len, sanitizedHtml, 'user');
+					}
+					return 'tier0_quill';
+				} catch (qErr) {
+					if (mode === 'replace') {
+						if (prevDelta && typeof quill.setContents === 'function') {
+							try { quill.setContents(prevDelta, 'silent'); } catch (_) {}
+						} else if (prevQuillHtml && host.innerHTML !== prevQuillHtml) {
+							try { host.innerHTML = prevQuillHtml; } catch (_) {}
+						}
+					}
+					tier0Error = `Quill ${mode} failed (original content preserved): ${qErr && qErr.message ? qErr.message : String(qErr)}`;
+					return null;
 				}
-				return 'tier0_quill';
 			}
 			if (host.ckeditorInstance && typeof host.ckeditorInstance.setData === 'function') {
 				if (mode === 'replace') {
@@ -1168,18 +1209,23 @@ _WRITE_HTML_JS = (
 					return 'tier0_prosemirror';
 				}
 			}
-		} catch (_) {}
+		} catch (t0Err) {
+			tier0Error = t0Err && t0Err.message ? t0Err.message : String(t0Err);
+		}
 		return null;
 	};
 
 	focusHostSafe(host);
 	let writePath = tryTier0Native();
+	if (!writePath && tier0Error) {
+		restoreScrollState(savedScroll);
+		return JSON.stringify({ ok: false, engine, writePath: 'tier0_failed', error: tier0Error });
+	}
 
 	if (!writePath && !isFw) {
-		// Tier 1: DOM-owned contenteditable / designMode iframe -> execCommand('insertHTML')
+		// Tier 1: DOM-owned contenteditable / designMode iframe -> atomic execCommand('insertHTML') without destructive pre-delete.
 		if (mode === 'replace') {
 			selectAllHost();
-			try { doc.execCommand('delete', false); } catch (_) {}
 		} else {
 			moveCaretEnd();
 		}
@@ -1192,13 +1238,19 @@ _WRITE_HTML_JS = (
 				const sel = win.getSelection();
 				if (sel && sel.rangeCount > 0) {
 					const r = sel.getRangeAt(0);
-					r.deleteContents();
 					const frag = r.createContextualFragment(sanitizedHtml);
+					r.deleteContents();
 					r.insertNode(frag);
 					r.collapse(false);
 					inserted = true;
 				}
-			} catch (_) {}
+			} catch (_) {
+				// Restore original HTML on failed Range replacement so content is never lost.
+				try { host.innerHTML = beforeHtml; } catch (__) {}
+			}
+		}
+		if (!inserted && host.innerHTML !== beforeHtml) {
+			try { host.innerHTML = beforeHtml; } catch (_) {}
 		}
 		if (inserted) {
 			writePath = 'tier1_insertHTML';
@@ -1229,10 +1281,13 @@ _WRITE_HTML_JS = (
 		} catch (_) {}
 		await waitFrames(win, 2);
 		const afterPaste = (host.innerText || '').replace(/\u200b/g, '').trim();
-		const needleSample = normalizeSearchStr(plainText).trim().slice(0, 24);
-		const normAfter = normalizeSearchStr(afterPaste);
-		const changed = (afterPaste !== beforeText) || (needleSample && normAfter.includes(needleSample));
-		if (changed) {
+		const afterHtml = host.innerHTML;
+		const normAfter = normalizeSearchStr(afterPaste).trim();
+		const normBefore = normalizeSearchStr(beforeText).trim();
+		const normPlain = normalizeSearchStr(plainText).trim();
+		const domChanged = (afterHtml !== beforeHtml) || (normAfter !== normBefore);
+		const exactIdempotentReplace = (mode === 'replace') && normPlain.length > 0 && normAfter === normPlain;
+		if (domChanged || exactIdempotentReplace) {
 			writePath = 'tier2a_synthetic_paste';
 		} else {
 			restoreScrollState(savedScroll);
@@ -1259,6 +1314,8 @@ _WRITE_HTML_JS = (
 		writePath,
 		health,
 		placeholderVisible,
+		beforeNormText,
+		htmlChanged: host.innerHTML !== beforeHtml,
 		afterText: (host.innerText || '').trim().slice(0, 600),
 		error: health.ok ? null : `Framework structure check failed after write (${health.detail}).`,
 	});
@@ -1337,6 +1394,8 @@ _PREP_LOCAL_RANGE_JS = (
 		chosenOccurrence: loc.chosenOccurrence,
 		spansFullLi,
 		touchesStyledInline,
+		beforeNormText: normalizeSearchStr(host.innerText || ''),
+		beforeHtmlLen: (host.innerHTML || '').length,
 		rootStyle: {
 			color: rootStyle.color || 'rgb(0, 0, 0)',
 			fontSize: rootStyle.fontSize || '',
@@ -1371,6 +1430,7 @@ _APPLY_AT_SELECTION_HTML_JS = (
 		payloadHtml = `<span style="${parts.join('; ')}">${sanitizedHtml}</span>`;
 	}
 
+	const beforeHtml = host.innerHTML;
 	let writePath = null;
 	if (!isFw) {
 		// On non-framework CE with resetRootStyle, move collapsed range outside trailing styled inline wrappers first.
@@ -1417,7 +1477,7 @@ _APPLY_AT_SELECTION_HTML_JS = (
 		} catch (_) {}
 		await waitFrames(win, 2);
 		const afterText = (host.innerText || '').replace(/\u200b/g, '');
-		if (afterText !== beforeText) {
+		if (afterText !== beforeText || host.innerHTML !== beforeHtml) {
 			writePath = 'tier2a_synthetic_paste_at_selection';
 		}
 	}
@@ -1427,6 +1487,7 @@ _APPLY_AT_SELECTION_HTML_JS = (
 		ok: Boolean(writePath),
 		engine,
 		writePath: writePath || 'failed',
+		htmlChanged: host.innerHTML !== beforeHtml,
 		health: frameworkHealth(host, engine),
 	});
 }"""
@@ -1608,62 +1669,125 @@ _VERIFY_RICH_TEXT_JS = (
 	}
 
 	const fullLiveText = normalizeSearchStr(host.innerText || '');
+	const flatLiveText = fullLiveText.replace(/\n/g, ' ').replace(/\s+/g, ' ').trim();
 	const stripped = [];
 	let textVerified = true;
+
+	const findCoveringNodes = (needle) => {
+		const exact = liveNodes.filter(ln => ln.text.includes(needle) || (needle.length >= 2 && needle.includes(ln.text) && ln.text.length >= Math.min(needle.length, 4)));
+		if (exact.some(ln => ln.text.includes(needle))) return exact.filter(ln => ln.text.includes(needle));
+		// Handle runs split across multiple adjacent text nodes (e.g. long paragraph or soft-wrapped nodes).
+		const flatNeedle = needle.replace(/\s+/g, ' ').trim();
+		for (let i = 0; i < liveNodes.length; i++) {
+			let acc = '';
+			const span = [];
+			for (let j = i; j < Math.min(liveNodes.length, i + 12); j++) {
+				acc = acc ? `${acc} ${liveNodes[j].text}` : liveNodes[j].text;
+				span.push(liveNodes[j]);
+				const accTight = span.map(s => s.text).join('');
+				if (acc.includes(flatNeedle) || accTight.includes(flatNeedle.replace(/\s+/g, ''))) {
+					return span;
+				}
+			}
+		}
+		return exact;
+	};
+
+	const containsFull = (needle) => {
+		const norm = normalizeSearchStr(needle).trim();
+		if (!norm) return true;
+		if (fullLiveText.includes(norm)) return true;
+		const flatNeedle = norm.replace(/\n/g, ' ').replace(/\s+/g, ' ').trim();
+		return Boolean(flatNeedle && flatLiveText.includes(flatNeedle));
+	};
+
+	// Verify full plain-text lines are present (prevents truncation false positives beyond 60 chars or run caps).
+	if (exp.plainText) {
+		const expectedLines = normalizeSearchStr(exp.plainText).split('\n').map(l => l.trim()).filter(Boolean);
+		for (const line of expectedLines) {
+			if (!containsFull(line)) {
+				textVerified = false;
+				stripped.push(`text missing or truncated: "${line.slice(0, 80)}"`);
+				break;
+			}
+		}
+	}
+
+	// Verify additive/local modes actually changed editor content (prevents pre-existing text from faking success).
+	const mode = exp.mode || '';
+	const beforeNormText = typeof exp.beforeNormText === 'string' ? exp.beforeNormText : null;
+	if (textVerified && beforeNormText !== null && (mode === 'append' || mode === 'insert_before' || mode === 'insert_after')) {
+		const expectedNorm = normalizeSearchStr(exp.plainText || '').trim();
+		if (expectedNorm) {
+			const beforeCount = findAllMatches(beforeNormText, expectedNorm).length;
+			const afterCount = findAllMatches(fullLiveText, expectedNorm).length;
+			if (fullLiveText === beforeNormText && afterCount <= beforeCount && !exp.htmlChanged) {
+				textVerified = false;
+				stripped.push(`editor text unchanged after ${mode} (write may have been ignored)`);
+			}
+		}
+	} else if (textVerified && beforeNormText !== null && mode === 'replace_text') {
+		const tgtNorm = normalizeSearchStr(exp.targetText || '').trim();
+		const newNorm = normalizeSearchStr(exp.plainText || '').trim();
+		if (tgtNorm && newNorm && tgtNorm !== newNorm && fullLiveText === beforeNormText && !exp.htmlChanged) {
+			textVerified = false;
+			stripped.push('editor text unchanged after replace_text (write may have been ignored)');
+		}
+	}
 
 	for (const run of (exp.runs || [])) {
 		const needle = normalizeSearchStr(run.text || '').trim();
 		if (!needle) continue;
-		const sample = needle.slice(0, 60);
-		if (!fullLiveText.includes(sample)) {
+		const label = needle.slice(0, 60);
+		if (!containsFull(needle)) {
 			textVerified = false;
-			stripped.push(`text missing: "${sample}"`);
+			stripped.push(`text missing: "${label}"`);
 			continue;
 		}
-		// Match live nodes covering this run's text.
-		const covering = liveNodes.filter(ln => ln.text.includes(sample) || sample.includes(ln.text));
+		// Match live nodes covering this run's full text.
+		const covering = findCoveringNodes(needle);
 		if (!covering.length) continue;
 
 		if (run.bold && !covering.some(c => c.bold)) {
-			stripped.push(`bold stripped on "${sample}" — use delegate_subgoal(select_text="${sample}") with Bold toolbar button`);
+			stripped.push(`bold stripped on "${label}" — use delegate_subgoal(select_text="${label}") with Bold toolbar button`);
 		}
 		if (run.italic && !covering.some(c => c.italic)) {
-			stripped.push(`italic stripped on "${sample}" — use delegate_subgoal(select_text="${sample}") with Italic toolbar button`);
+			stripped.push(`italic stripped on "${label}" — use delegate_subgoal(select_text="${label}") with Italic toolbar button`);
 		}
 		if (run.underline && !covering.some(c => c.underline)) {
-			stripped.push(`underline stripped on "${sample}" — use delegate_subgoal(select_text="${sample}") with Underline toolbar button`);
+			stripped.push(`underline stripped on "${label}" — use delegate_subgoal(select_text="${label}") with Underline toolbar button`);
 		}
 		if (run.strike && !covering.some(c => c.strike)) {
-			stripped.push(`strikethrough stripped on "${sample}"`);
+			stripped.push(`strikethrough stripped on "${label}"`);
 		}
 		if (run.color) {
 			const wantRgb = normColor(run.color);
 			if (wantRgb && !covering.some(c => rgbClose(c.color, wantRgb))) {
-				stripped.push(`color ${run.color} stripped/remapped on "${sample}" — use delegate_subgoal(select_text="${sample}") with toolbar color control`);
+				stripped.push(`color ${run.color} stripped/remapped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar color control`);
 			}
 		}
 		if (run.bg) {
 			const wantBg = normColor(run.bg);
 			if (wantBg && !covering.some(c => rgbClose(c.bg, wantBg))) {
-				stripped.push(`background-color ${run.bg} stripped on "${sample}"`);
+				stripped.push(`background-color ${run.bg} stripped on "${label}"`);
 			}
 		}
 		if (run.fontSize) {
 			const wantPx = normSizePx(run.fontSize);
 			if (wantPx && !covering.some(c => c.fontSize !== null && Math.abs(c.fontSize - wantPx) <= Math.max(1.5, wantPx * 0.1))) {
-				stripped.push(`font-size ${run.fontSize} stripped/remapped on "${sample}" — use delegate_subgoal(select_text="${sample}") with toolbar font-size dropdown`);
+				stripped.push(`font-size ${run.fontSize} stripped/remapped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar font-size dropdown`);
 			}
 		}
 		if (run.fontFamily) {
 			const wantFam = fontGroupOf(run.fontFamily);
 			if (wantFam && !covering.some(c => fontGroupOf(c.fontFamily) === wantFam)) {
-				stripped.push(`font-family ${run.fontFamily} stripped/remapped on "${sample}" — use delegate_subgoal(select_text="${sample}") with toolbar font dropdown`);
+				stripped.push(`font-family ${run.fontFamily} stripped/remapped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar font dropdown`);
 			}
 		}
 		if (run.href) {
 			const wantHref = normUrl(run.href);
 			if (!covering.some(c => c.href && normUrl(c.href) === wantHref)) {
-				stripped.push(`link href=${run.href} stripped on "${sample}" — use delegate_subgoal(select_text="${sample}") with toolbar link button`);
+				stripped.push(`link href=${run.href} stripped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar link button`);
 			}
 		}
 	}
@@ -1702,6 +1826,23 @@ _VERIFY_RICH_TEXT_JS = (
 		placeholderVisible,
 		textLength: fullLiveText.trim().length,
 	});
+}"""
+)
+
+_COUNT_TARGET_MATCHES_JS = (
+	'function(targetText) {'
+	+ _JS_SHARED_HELPERS
+	+ r"""
+	const host = resolveHost(this);
+	if (!host) return -1;
+	const needle = normalizeSearchStr(targetText).trim();
+	if (!needle) return 0;
+	const idx = buildRangeIndex(host);
+	let matches = findAllMatches(idx.text, needle);
+	if (!matches.length && needle.includes(' ')) {
+		matches = findAllMatches(idx.text.replace(/\n/g, ' '), needle.replace(/\n/g, ' '));
+	}
+	return matches.length;
 }"""
 )
 
@@ -1759,6 +1900,13 @@ async def _dispatch_iframe_blur_click(
 		target_id = browser.agent_focus_target_id
 		if not target_id:
 			return
+		if frame_node.target_id and frame_node.target_id != target_id:
+			logger.debug(
+				'Iframe blur-commit click skipped: iframe target %s != active tab %s',
+				frame_node.target_id,
+				target_id,
+			)
+			return
 		cdp = await browser.get_or_create_cdp_session(target_id, focus=False)
 		x = rect.x + min(rect.width / 2, 40.0)
 		y = rect.y + min(rect.height / 2, 24.0)
@@ -1782,12 +1930,14 @@ async def _resolve_rich_text_editor_async(
 ) -> tuple[ResolvedEditor | None, str | None]:
 	watchdog = getattr(browser, '_dom_watchdog', None)
 	dom_tree = getattr(watchdog, 'enhanced_dom_tree', None)
+	active_target_id = browser.agent_focus_target_id
 	editor, resolve_err = resolve_rich_text_editor(
 		summary,
 		obs,
 		field_hint=field_hint,
 		preferred_node=preferred_node,
 		dom_tree=dom_tree,
+		active_target_id=active_target_id,
 	)
 	if editor is not None or dom_tree is None:
 		return editor, resolve_err
@@ -1796,6 +1946,8 @@ async def _resolve_rich_text_editor_async(
 	probed: list[ResolvedEditor] = []
 	for body_node, frame, confirmed in _iframe_body_candidates(dom_tree):
 		if confirmed:
+			continue
+		if active_target_id and frame.target_id and frame.target_id != active_target_id:
 			continue
 		try:
 			is_editable = await _call_on_node(
@@ -1829,6 +1981,7 @@ async def _resolve_rich_text_editor_async(
 		preferred_node=preferred_node,
 		dom_tree=dom_tree,
 		extra_editors=probed,
+		active_target_id=active_target_id,
 	)
 
 
@@ -1860,12 +2013,18 @@ async def _cdp_insert_text(browser: BrowserSession, node: EnhancedDOMTreeNode, t
 	lines = text.replace('\r\n', '\n').replace('\r', '\n').split('\n')
 	for idx, segment in enumerate(lines):
 		if idx > 0:
+			# Use a single linked keyDown(Enter, text='\r') + keyUp(Enter) without a separate 'char' event
+			# so frameworks (ProseMirror/Draft/Slate) that preventDefault() on keydown do not split paragraphs twice.
 			await send.Input.dispatchKeyEvent(
-				params={'type': 'rawKeyDown', 'key': 'Enter', 'code': 'Enter', 'windowsVirtualKeyCode': 13, 'nativeVirtualKeyCode': 13},
-				session_id=session_id,
-			)
-			await send.Input.dispatchKeyEvent(
-				params={'type': 'char', 'text': '\r', 'unmodifiedText': '\r'},
+				params={
+					'type': 'keyDown',
+					'key': 'Enter',
+					'code': 'Enter',
+					'windowsVirtualKeyCode': 13,
+					'nativeVirtualKeyCode': 13,
+					'text': '\r',
+					'unmodifiedText': '\r',
+				},
 				session_id=session_id,
 			)
 			await send.Input.dispatchKeyEvent(
@@ -1912,6 +2071,20 @@ async def execute_rich_text_edit(
 		return RichTextEditResult(ok=False, error=resolve_err or 'Rich-text editor not found.')
 
 	node = editor.node
+	if occurrence is not None and (occurrence == 0 or occurrence < -1):
+		return RichTextEditResult(
+			ok=False,
+			editor_label=editor.label,
+			node=node,
+			error=f'occurrence={occurrence} is invalid; pass >= 1 or -1 for last.',
+		)
+	if html_content is not None and len(html_content) > MAX_RICH_HTML_CHARS:
+		return RichTextEditResult(
+			ok=False,
+			editor_label=editor.label,
+			node=node,
+			error=f'html content exceeds maximum length ({MAX_RICH_HTML_CHARS} chars).',
+		)
 	if mode in {'replace', 'append', 'replace_text', 'insert_before', 'insert_after'}:
 		if html_content is None or html_content == '':
 			return RichTextEditResult(ok=False, editor_label=editor.label, node=node, error=f'mode="{mode}" requires non-empty html content.')
@@ -1933,6 +2106,9 @@ async def execute_rich_text_edit(
 
 	engine = ''
 	write_path = ''
+	before_norm_text: str | None = None
+	before_match_count = 0
+	html_changed = False
 
 	try:
 		if mode in {'replace', 'append'}:
@@ -1947,6 +2123,8 @@ async def execute_rich_text_edit(
 			data = json.loads(raw_res) if isinstance(raw_res, str) else {}
 			engine = str(data.get('engine') or '')
 			write_path = str(data.get('writePath') or '')
+			before_norm_text = data.get('beforeNormText') if isinstance(data.get('beforeNormText'), str) else None
+			html_changed = bool(data.get('htmlChanged'))
 			if not data.get('ok'):
 				return RichTextEditResult(
 					ok=False,
@@ -1972,6 +2150,8 @@ async def execute_rich_text_edit(
 			is_fw = bool(prep.get('isFramework'))
 			touches_styled = bool(prep.get('touchesStyledInline'))
 			root_style = prep.get('rootStyle') or {}
+			before_norm_text = prep.get('beforeNormText') if isinstance(prep.get('beforeNormText'), str) else None
+			before_match_count = int(prep.get('matchCount') or 0)
 
 			if mode == 'delete_text':
 				await _cdp_press_backspace(browser, node)
@@ -1983,7 +2163,7 @@ async def execute_rich_text_edit(
 			elif mode == 'replace_text':
 				assert sanitized is not None
 				if sanitized.is_plain_text:
-					await _cdp_press_backspace(browser, node)
+					# Atomic selection replacement: Input.insertText / Enter replaces the active range without destructive pre-delete.
 					await _cdp_insert_text(browser, node, sanitized.plain_text)
 					write_path = 'cdp_replace_plain'
 				else:
@@ -1992,6 +2172,7 @@ async def execute_rich_text_edit(
 					)
 					apply_data = json.loads(apply_raw) if isinstance(apply_raw, str) else {}
 					write_path = str(apply_data.get('writePath') or '')
+					html_changed = bool(apply_data.get('htmlChanged'))
 					if not apply_data.get('ok'):
 						return RichTextEditResult(
 							ok=False,
@@ -2013,6 +2194,7 @@ async def execute_rich_text_edit(
 						browser, node, _APPLY_AT_SELECTION_HTML_JS, [sanitized.html, sanitized.plain_text, True, root_style]
 					)
 					apply_data = json.loads(apply_raw) if isinstance(apply_raw, str) else {}
+					html_changed = bool(apply_data.get('htmlChanged'))
 					if apply_data.get('ok'):
 						write_path = f"{apply_data.get('writePath')}_style_breakout"
 					elif is_fw:
@@ -2032,6 +2214,7 @@ async def execute_rich_text_edit(
 					)
 					apply_data = json.loads(apply_raw) if isinstance(apply_raw, str) else {}
 					write_path = str(apply_data.get('writePath') or '')
+					html_changed = bool(apply_data.get('htmlChanged'))
 					if not apply_data.get('ok'):
 						return RichTextEditResult(
 							ok=False,
@@ -2048,6 +2231,11 @@ async def execute_rich_text_edit(
 		style_verified = True
 		if sanitized is not None and mode != 'delete_text':
 			expectations = {
+				'mode': mode,
+				'beforeNormText': before_norm_text,
+				'htmlChanged': html_changed,
+				'plainText': sanitized.plain_text,
+				'targetText': target_text or '',
 				'runs': [r.to_js_dict() for r in sanitized.runs],
 				'ulItems': sanitized.ul_items,
 				'olItems': sanitized.ol_items,
@@ -2067,10 +2255,24 @@ async def execute_rich_text_edit(
 			if ver.get('engine'):
 				engine = str(ver['engine'])
 		elif mode == 'delete_text':
-			# Verify deleted text count decreased (readback live text).
-			live_text = await jev_state.typed_target_value(browser, node)
-			text_verified = live_text is not None
+			# Verify target_text match count actually decreased after Backspace.
+			after_count = await _call_on_node(
+				browser,
+				node,
+				_COUNT_TARGET_MATCHES_JS,
+				[target_text or ''],
+				await_promise=False,
+			)
+			if isinstance(after_count, int) and after_count >= 0 and before_match_count > 0:
+				text_verified = after_count < before_match_count
+			else:
+				text_verified = False
 			style_verified = text_verified
+			if not text_verified:
+				stripped.append(
+					f'delete_text did not remove "{(target_text or "")[:60]}" '
+					f'(match count stayed {after_count}/{before_match_count})'
+				)
 
 		rt_format = await jev_state.read_rich_text_format(browser, node)
 		parts = [
@@ -2128,6 +2330,8 @@ async def select_rich_text_substring(
 	preferred_node: EnhancedDOMTreeNode | None = None,
 ) -> RichTextSelectResult:
 	"""Select an exact substring inside a rich-text editor using Range-Prefix + paired synthetic mouse events."""
+	if occurrence is not None and (occurrence == 0 or occurrence < -1):
+		return RichTextSelectResult(ok=False, error=f'occurrence={occurrence} is invalid; pass >= 1 or -1 for last.')
 	editor, resolve_err = await _resolve_rich_text_editor_async(
 		browser, summary, obs, field_hint=field_hint, preferred_node=preferred_node
 	)

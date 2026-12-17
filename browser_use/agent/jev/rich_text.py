@@ -109,11 +109,15 @@ ALLOWED_STYLE_PROPS: frozenset[str] = frozenset(
 	}
 )
 _UNSAFE_CSS_RE = re.compile(r'(?:url\s*\(|expression\s*\(|var\s*\(|@import|behavior\s*:|javascript\s*:|\\|[<>])', re.IGNORECASE)
-_SAFE_FONT_SIZE_RE = re.compile(r'^(?:\d+(?:\.\d+)?(?:px|pt|em|rem|%)|xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)$', re.IGNORECASE)
+_SAFE_FONT_SIZE_RE = re.compile(
+	r'^(?:\d+(?:\.\d+)?(?:px|pt|em|rem|%)|xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)$', re.IGNORECASE
+)
 _SAFE_FONT_WEIGHT_RE = re.compile(r'^(?:normal|bold|bolder|lighter|[1-9]00)$', re.IGNORECASE)
 _SAFE_FONT_STYLE_RE = re.compile(r'^(?:normal|italic|oblique)$', re.IGNORECASE)
 _SAFE_TEXT_ALIGN_RE = re.compile(r'^(?:left|right|center|justify|start|end)$', re.IGNORECASE)
-_SAFE_TEXT_DECORATION_RE = re.compile(r'^(?:none|underline|line-through|underline\s+line-through|line-through\s+underline)$', re.IGNORECASE)
+_SAFE_TEXT_DECORATION_RE = re.compile(
+	r'^(?:none|underline|line-through|underline\s+line-through|line-through\s+underline)$', re.IGNORECASE
+)
 _SAFE_COLOR_RE = re.compile(
 	r'^(?:#[0-9a-f]{3,8}|rgba?\(\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?(?:\s*,\s*\d*\.?\d+)?\s*\)|[a-z]{3,20})$',
 	re.IGNORECASE,
@@ -809,7 +813,9 @@ def resolve_rich_text_editor(
 		hint = ' '.join(field_hint.casefold().split())
 		matched = []
 		for ed in editors:
-			attr_blob = ' '.join((ed.node.attributes or {}).get(k, '') for k in ('aria-label', 'placeholder', 'title', 'id', 'class'))
+			attr_blob = ' '.join(
+				(ed.node.attributes or {}).get(k, '') for k in ('aria-label', 'placeholder', 'title', 'id', 'class')
+			)
 			if ed.iframe_node is not None:
 				attr_blob += ' ' + ' '.join(
 					(ed.iframe_node.attributes or {}).get(k, '') for k in ('aria-label', 'title', 'name', 'id', 'class')
@@ -1960,11 +1966,18 @@ async def _dispatch_iframe_blur_click(
 		cdp = await browser.get_or_create_cdp_session(target_id, focus=False)
 		x = rect.x + min(rect.width / 2, 40.0)
 		y = rect.y + min(rect.height / 2, 24.0)
-		for etype, clicks in (('mouseMoved', 0), ('mousePressed', 1), ('mouseReleased', 1)):
-			params: dict[str, Any] = {'type': etype, 'x': x, 'y': y}
-			if etype != 'mouseMoved':
-				params.update(button='left', clickCount=clicks)
-			await cdp.cdp_client.send.Input.dispatchMouseEvent(params=params, session_id=cdp.session_id)
+		await cdp.cdp_client.send.Input.dispatchMouseEvent(
+			params={'type': 'mouseMoved', 'x': x, 'y': y},
+			session_id=cdp.session_id,
+		)
+		await cdp.cdp_client.send.Input.dispatchMouseEvent(
+			params={'type': 'mousePressed', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1},
+			session_id=cdp.session_id,
+		)
+		await cdp.cdp_client.send.Input.dispatchMouseEvent(
+			params={'type': 'mouseReleased', 'x': x, 'y': y, 'button': 'left', 'clickCount': 1},
+			session_id=cdp.session_id,
+		)
 		await asyncio.sleep(0.04)
 	except Exception as exc:
 		logger.debug('Iframe blur-commit click skipped: %s', exc)
@@ -2047,7 +2060,13 @@ async def _cdp_press_backspace(browser: BrowserSession, node: EnhancedDOMTreeNod
 	cdp = await browser.cdp_client_for_node(node)
 	send, session_id = cdp.cdp_client.send, cdp.session_id
 	await send.Input.dispatchKeyEvent(
-		params={'type': 'rawKeyDown', 'key': 'Backspace', 'code': 'Backspace', 'windowsVirtualKeyCode': 8, 'nativeVirtualKeyCode': 8},
+		params={
+			'type': 'rawKeyDown',
+			'key': 'Backspace',
+			'code': 'Backspace',
+			'windowsVirtualKeyCode': 8,
+			'nativeVirtualKeyCode': 8,
+		},
 		session_id=session_id,
 	)
 	await send.Input.dispatchKeyEvent(
@@ -2078,7 +2097,13 @@ async def _cdp_insert_text(browser: BrowserSession, node: EnhancedDOMTreeNode, t
 				session_id=session_id,
 			)
 			await send.Input.dispatchKeyEvent(
-				params={'type': 'keyUp', 'key': 'Enter', 'code': 'Enter', 'windowsVirtualKeyCode': 13, 'nativeVirtualKeyCode': 13},
+				params={
+					'type': 'keyUp',
+					'key': 'Enter',
+					'code': 'Enter',
+					'windowsVirtualKeyCode': 13,
+					'nativeVirtualKeyCode': 13,
+				},
 				session_id=session_id,
 			)
 		if segment:
@@ -2137,10 +2162,14 @@ async def execute_rich_text_edit(
 		)
 	if mode in {'replace', 'append', 'replace_text', 'insert_before', 'insert_after'}:
 		if html_content is None or html_content == '':
-			return RichTextEditResult(ok=False, editor_label=editor.label, node=node, error=f'mode="{mode}" requires non-empty html content.')
+			return RichTextEditResult(
+				ok=False, editor_label=editor.label, node=node, error=f'mode="{mode}" requires non-empty html content.'
+			)
 	if mode in {'replace_text', 'delete_text', 'insert_before', 'insert_after'}:
 		if not (target_text or '').strip():
-			return RichTextEditResult(ok=False, editor_label=editor.label, node=node, error=f'mode="{mode}" requires non-empty target_text.')
+			return RichTextEditResult(
+				ok=False, editor_label=editor.label, node=node, error=f'mode="{mode}" requires non-empty target_text.'
+			)
 
 	if editor.is_iframe:
 		await _dispatch_iframe_blur_click(browser, node, iframe_node=editor.iframe_node)
@@ -2246,7 +2275,7 @@ async def execute_rich_text_edit(
 					apply_data = json.loads(apply_raw) if isinstance(apply_raw, str) else {}
 					html_changed = bool(apply_data.get('htmlChanged'))
 					if apply_data.get('ok'):
-						write_path = f"{apply_data.get('writePath')}_style_breakout"
+						write_path = f'{apply_data.get("writePath")}_style_breakout'
 					elif is_fw:
 						await _cdp_insert_text(browser, node, sanitized.plain_text)
 						write_path = 'cdp_insert_plain_fallback'

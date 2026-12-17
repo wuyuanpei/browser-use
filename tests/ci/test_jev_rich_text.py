@@ -24,9 +24,7 @@ def _subgoal(objective: str, completion: str, **extra) -> str:
 			'evaluation_previous_goal': 'ok',
 			'memory': 'delegate',
 			'next_goal': objective,
-			'action': [
-				{'delegate_subgoal': {'objective': objective, 'completion': completion, 'reason': 'proceed', **extra}}
-			],
+			'action': [{'delegate_subgoal': {'objective': objective, 'completion': completion, 'reason': 'proceed', **extra}}],
 		},
 		ensure_ascii=False,
 	)
@@ -76,14 +74,14 @@ def _planner_edit_rich_text(**params) -> str:
 def test_sanitize_rich_html_allows_safe_formatting_links_and_tables():
 	raw = (
 		"<div style='font-size:15pt; font-family: KaiTi; position: fixed' onclick='alert(1)'>"
-		"<span>奥创</span><span>：这是一封</span>"
+		'<span>奥创</span><span>：这是一封</span>'
 		"<span style='color:#ff9900; background:url(javascript:1)'>会议邮件</span> 2026-12-16"
-		"</div>"
-		"<ul><li><b>第一项</b></li><li><i>第二项</i></li></ul>"
-		"<ol><li>步骤一</li></ol>"
+		'</div>'
+		'<ul><li><b>第一项</b></li><li><i>第二项</i></li></ul>'
+		'<ol><li>步骤一</li></ol>'
 		"<p><a href='https://www.zhihu.com/' onmouseover='evil()'>知乎网站</a> "
 		"<a href='javascript:alert(1)'>恶意链接</a></p>"
-		"<table><tr><td>人物要立住</td><td>冲突要抓人</td></tr></table>"
+		'<table><tr><td>人物要立住</td><td>冲突要抓人</td></tr></table>'
 		"<script>window.pwned=1</script><svg><path d='M0 0'/></svg>"
 	)
 	san = sanitize_rich_html(raw)
@@ -140,10 +138,10 @@ async def test_edit_rich_text_compose_and_local_edits_in_chromium(jev_browser, h
 		html_content=(
 			"<div style='font-size:15pt'>奥创：这是一封"
 			"<span style='color:#ff9900'>会议邮件</span> 2026-12-16</div>"
-			"<ul><li>人物要立住</li><li>冲突要抓人</li></ul>"
-			"<ol><li>张三</li><li>李四</li></ol>"
+			'<ul><li>人物要立住</li><li>冲突要抓人</li></ul>'
+			'<ol><li>张三</li><li>李四</li></ol>'
 			"<p><a href='https://www.zhihu.com/'>知乎网站</a></p>"
-			"<table><tr><td>列1</td><td>列2</td></tr></table>"
+			'<table><tr><td>列1</td><td>列2</td></tr></table>'
 		),
 	)
 	assert res.ok, res.error
@@ -280,7 +278,7 @@ async def test_designmode_iframe_blur_commit_and_baseline_probe(jev_browser, htt
 		html_content=(
 			"<div style='font-size:16pt;font-family:KaiTi'>正文 "
 			"<span style='color:#ff9900'>重点</span></div>"
-			"<ol><li>张三</li><li>李四</li></ol>"
+			'<ol><li>张三</li><li>李四</li></ol>'
 		),
 	)
 	assert res.ok and res.text_verified and res.style_verified, res.summary_text
@@ -432,9 +430,7 @@ async def test_tier0_quill_api_and_framework_paste_ignored_safe_refusal(jev_brow
 	)
 	await jev_browser.navigate_to(quill_url)
 	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
-	q_res = await execute_rich_text_edit(
-		jev_browser, summary, None, mode='replace', html_content='<p><b>Quill Native</b></p>'
-	)
+	q_res = await execute_rich_text_edit(jev_browser, summary, None, mode='replace', html_content='<p><b>Quill Native</b></p>')
 	assert q_res.ok and q_res.write_path == 'tier0_quill' and q_res.style_verified
 	calls = await browser_eval(jev_browser, 'window.__quillCalls')
 	assert calls == [['setText', ''], ['paste', 0, 'user']]
@@ -451,9 +447,7 @@ async def test_tier0_quill_api_and_framework_paste_ignored_safe_refusal(jev_brow
 	)
 	await jev_browser.navigate_to(strict_url)
 	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
-	s_res = await execute_rich_text_edit(
-		jev_browser, summary, None, mode='replace', html_content='<p>Should not clobber</p>'
-	)
+	s_res = await execute_rich_text_edit(jev_browser, summary, None, mode='replace', html_content='<p>Should not clobber</p>')
 	assert not s_res.ok
 	assert s_res.write_path == 'paste_ignored'
 	assert 'OS clipboard fallback is disabled' in (s_res.error or '')
@@ -724,9 +718,7 @@ async def test_false_positive_guards_delete_prefix_truncation_and_zero_occurrenc
 	)
 	await jev_browser.navigate_to(blk_url)
 	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
-	zero_res = await execute_rich_text_edit(
-		jev_browser, summary, None, mode='delete_text', target_text='sentence', occurrence=0
-	)
+	zero_res = await execute_rich_text_edit(jev_browser, summary, None, mode='delete_text', target_text='sentence', occurrence=0)
 	assert not zero_res.ok and 'invalid' in (zero_res.error or '').lower()
 
 	del_res = await execute_rich_text_edit(jev_browser, summary, None, mode='delete_text', target_text='sentence')
@@ -772,9 +764,7 @@ async def test_false_positive_guards_delete_prefix_truncation_and_zero_occurrenc
 	)
 	await jev_browser.navigate_to(trunc_url)
 	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
-	trunc_res = await execute_rich_text_edit(
-		jev_browser, summary, None, mode='replace', html_content=f'<p>{long_payload}</p>'
-	)
+	trunc_res = await execute_rich_text_edit(jev_browser, summary, None, mode='replace', html_content=f'<p>{long_payload}</p>')
 	assert not trunc_res.ok and not trunc_res.text_verified
 
 	# 4) Editor that ignores select-all on replace and appends NEW onto OLD -> MUST fail mode-exact verification

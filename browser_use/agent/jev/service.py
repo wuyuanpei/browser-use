@@ -796,9 +796,7 @@ class JevExecutor:
 		selected_rt_node = None
 		selected_rt_summary = None
 		if params.select_text:
-			sel_summary, sel_obs, preferred = await self._fresh_rich_text_context(
-				browser_session, force_refresh=navigated
-			)
+			sel_summary, sel_obs, preferred = await self._fresh_rich_text_context(browser_session, force_refresh=navigated)
 			sel_res = await rich_text.select_rich_text_substring(
 				browser_session,
 				sel_summary,

@@ -352,7 +352,7 @@ class EditRichTextParams(JevModel):
 		if isinstance(data, dict) and (
 			data.get('reason') is None or isinstance(data['reason'], str) and not data['reason'].strip()
 		):
-			fallback = f"edit_rich_text({data.get('mode', 'edit')})"
+			fallback = f'edit_rich_text({data.get("mode", "edit")})'
 			return {**data, 'reason': fallback}
 		return data
 

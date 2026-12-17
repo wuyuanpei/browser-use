@@ -1,4 +1,4 @@
-"""Ultron knowledge at the boundary between Planner, System1 and local tools."""
+"""Route Jev task knowledge to Planner, System1 and local tools."""
 
 import asyncio
 import json
@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, create_model, field_validator
 
-from browser_use.agent.jev.ultron_skills import SkillSession, clean_name
+from browser_use.agent.jev.skill_catalog import SkillSession, clean_name
 from browser_use.agent.jev.views import JevModel
 from browser_use.agent.views import ActionResult
 from browser_use.browser.session import BrowserSession
@@ -19,7 +19,7 @@ from browser_use.llm.messages import ContentPartImageParam, ContentPartTextParam
 if TYPE_CHECKING:
 	from browser_use.agent.jev.service import JevExecutor
 
-VERSION = '74245143705abf648e4a9b4aa6399d1a44a650b8'
+SKILL_CATALOG_VERSION = '74245143705abf648e4a9b4aa6399d1a44a650b8'
 
 
 class Selection(BaseModel):
@@ -132,7 +132,7 @@ def invented_markup(text: str, task: str) -> bool:
 
 
 def _editor_guide(text: str, rich: bool, executor: bool) -> str:
-	"""Project Ultron's rich-fill examples onto operations this recipient can actually perform."""
+	"""Adapt rich-text examples to the operations available to each Jev role."""
 	body = (
 		'delegate source_body alone on the empty editor (pass literal blocks with marks, never HTML)'
 		if rich
@@ -140,7 +140,7 @@ def _editor_guide(text: str, rich: bool, executor: bool) -> str:
 	)
 	if executor:
 		body = 'use a Planner-supplied formatted body when available. Ordinary TYPE_TEXT inserts only literal text'
-	# The bundled rich-fill example and its indented HTML/append options belong to the Ultron API.
+	# The editor accepts plain text or structured blocks. Remove unsupported HTML examples.
 	text = re.sub(r'Example rich fill:\n(?:[ \t]+[^\n]*\n)+', body + '.\n', text)
 	text = _RICH_FILL.sub(body, text)
 	text = text.replace('write with ' + body, body)
@@ -268,7 +268,7 @@ class SkillRuntime:
 		ex.trace.write(
 			'skill_opening',
 			ex.step,
-			version=VERSION,
+			version=SKILL_CATALOG_VERSION,
 			image=use_image,
 			image_rejected=image_rejected,
 			fallback=picks is None or bool(requested and len(unknown) == len(requested)),

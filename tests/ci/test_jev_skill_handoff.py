@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from browser_use.agent.jev.decision import Decision, build_state
+from browser_use.agent.jev.skill_catalog import SkillSession
 from browser_use.agent.jev.skill_runtime import Opening, adapt, invented_markup
-from browser_use.agent.jev.ultron_skills import SkillSession
 from browser_use.agent.jev.views import Candidate, JevSettings, Observation
 from tests.ci.test_jev_agent_integration import make_agent
 
@@ -53,7 +53,7 @@ def test_missing_wrong_and_empty_refs():
 
 @pytest.fixture
 def executor(tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_ULTRON_SKILLS', '1')
+	monkeypatch.setenv('JEV_SKILLS', '1')
 	monkeypatch.setenv('JEV_COST_PILOT', 'RichSource')
 	agent = make_agent(
 		'Insert the link Example with destination https://example.org/ into the article.',
@@ -235,7 +235,7 @@ async def test_disabled_skills_preserve_literal_route(tmp_path, monkeypatch):
 	field, obs = observation()
 	obs.candidates['TYPE_TEXT'] = [field]
 	choice = Decision(operation='TYPE_TEXT', operation_probability=1, target=field)
-	monkeypatch.delenv('JEV_ULTRON_SKILLS', raising=False)
+	monkeypatch.delenv('JEV_SKILLS', raising=False)
 	off_agent = make_agent(
 		'Insert the link Example with destination https://example.org/ into the article.',
 		[],

@@ -1,4 +1,4 @@
-"""Ultron 7424514 skill catalog, selection, loading, search, and macro expansion core."""
+"""Jev skill catalog, chapter selection, search and URL templates."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ _CJK_RUN = re.compile(r'[\u4e00-\u9fff]+')
 _URL_HOST = re.compile(r'^[a-z][a-z0-9+.-]*://([^/?#:]+)', re.IGNORECASE)
 _ENCODE_URI_SAFE = "-_.!~*'()"
 
-BUILTIN_SKILL_DIR = Path(__file__).resolve().parent / 'ultron_builtin'
+BUILTIN_SKILL_DIR = Path(__file__).resolve().parent / 'builtin_skills'
 
 
 @dataclass(slots=True)
@@ -783,12 +783,12 @@ def _parse_part_number(raw: str) -> int:
 
 
 def _js_length(text: str) -> int:
-	# Ultron budgets UTF-16 code units, including both halves of a supplementary character.
+	# Count UTF-16 code units to keep the opening budget stable for supplementary characters.
 	return len(text.encode('utf-16-le', errors='surrogatepass')) // 2
 
 
 class SkillSession:
-	"""Per-task Ultron 7424514 skill selection, loading, search, and macro session."""
+	"""Track loaded Jev skill sections and available templates for one task."""
 
 	def __init__(self, store: SkillStore | None = None) -> None:
 		self._store: SkillStore = store if store is not None else _default_skill_store()

@@ -24,19 +24,19 @@ OPEN = json.dumps({'decision': True, 'skills': PICKS})
 
 
 def test_opt_in_only(monkeypatch, tmp_path):
-	monkeypatch.delenv('JEV_ULTRON_SKILLS', raising=False)
+	monkeypatch.delenv('JEV_SKILLS', raising=False)
 	baseline = make_agent('Draft', [], JevSettings(jev_api_key='test', trace_path=tmp_path / 'trace.jsonl'))
 	assert baseline._jev is not None
 	assert not baseline._jev.skills
 	assert 'skill_load' not in baseline.tools.registry.registry.actions
 	assert 'selector' not in baseline._jev.usage_by_role()
-	monkeypatch.setenv('JEV_ULTRON_SKILLS', '1')
+	monkeypatch.setenv('JEV_SKILLS', '1')
 	with pytest.raises(ValueError, match='aligned isolated'):
 		make_agent('Draft', [], JevSettings(jev_api_key='test', trace_path=tmp_path / 'trace.jsonl'))
 
 
 async def test_live_delegation_and_supplement(httpserver, tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_ULTRON_SKILLS', '1')
+	monkeypatch.setenv('JEV_SKILLS', '1')
 	monkeypatch.setenv('JEV_COST_PILOT', 'RichSource')
 	url = serve_page(
 		httpserver,
@@ -90,7 +90,7 @@ async def test_live_delegation_and_supplement(httpserver, tmp_path, monkeypatch)
 
 
 async def test_skills_keep_finish_and_usage(httpserver, tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_ULTRON_SKILLS', '1')
+	monkeypatch.setenv('JEV_SKILLS', '1')
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
 	detail = serve_page(httpserver, '/detail', '<h1>Detail</h1>')
 	url = serve_page(httpserver, '/evidence', '<h1>Confirmed</h1><a href="/detail">Detail</a>')
@@ -202,7 +202,7 @@ async def test_skills_keep_finish_and_usage(httpserver, tmp_path, monkeypatch):
 
 
 async def test_selector_retries_rejected_image_and_counts_both_calls(httpserver, tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_ULTRON_SKILLS', '1')
+	monkeypatch.setenv('JEV_SKILLS', '1')
 	agent = make_agent('Search', [], settings(httpserver, tmp_path))
 	ex = agent._jev
 	assert ex is not None and ex.skills is not None
@@ -222,7 +222,7 @@ async def test_selector_retries_rejected_image_and_counts_both_calls(httpserver,
 
 
 async def test_session_scope_and_navigation(httpserver, tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_ULTRON_SKILLS', '1')
+	monkeypatch.setenv('JEV_SKILLS', '1')
 	agent = make_agent('Find posts', [OPEN], settings(httpserver, tmp_path))
 	ex = agent._jev
 	assert ex is not None
@@ -263,7 +263,7 @@ async def test_session_scope_and_navigation(httpserver, tmp_path, monkeypatch):
 
 
 async def test_editor_operations(jev_browser, httpserver, tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_ULTRON_SKILLS', '1')
+	monkeypatch.setenv('JEV_SKILLS', '1')
 	agent = make_agent('Inspect', [], settings(httpserver, tmp_path), browser_session=jev_browser)
 	url = serve_page(
 		httpserver,

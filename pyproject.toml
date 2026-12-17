@@ -184,7 +184,7 @@ include = [
 	"browser_use/agent/system_prompts/*.md",
     "browser_use/cli_templates/*.py",
     "browser_use/skills/**/*.md",
-    "browser_use/agent/jev/ultron_builtin/*/SKILL.md",
+    "browser_use/agent/jev/builtin_skills/*/SKILL.md",
     "browser_use/py.typed",
     "browser_use/dom/**/*.js",
     "browser_use/benchmark/*.json",

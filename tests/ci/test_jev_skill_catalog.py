@@ -1,10 +1,10 @@
-"""Unit tests for Ultron 7424514 skill catalog, selection, loading, search, and macro core."""
+"""Test Jev skill selection, loading, search and URL templates."""
 
 from typing import Any
 
 import pytest
 
-from browser_use.agent.jev.ultron_skills import (
+from browser_use.agent.jev.skill_catalog import (
 	OPENING_SKILL_CHARS,
 	SKILLS_OUTPUT_FIELD,
 	SkillSession,

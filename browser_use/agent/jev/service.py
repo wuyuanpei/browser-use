@@ -485,9 +485,9 @@ class JevExecutor:
 			and agent.settings.override_system_message is None
 		)
 		self.skills = None
-		if os.getenv('JEV_ULTRON_SKILLS') == '1':
+		if os.getenv('JEV_SKILLS') == '1':
 			if not layout:
-				raise ValueError('JEV_ULTRON_SKILLS requires aligned isolated mode without sensitive_data or a system override.')
+				raise ValueError('JEV_SKILLS requires aligned isolated mode without sensitive_data or a system override.')
 			self.skills = skill_runtime.SkillRuntime(self)
 		for model in self.helpers.models.values():
 			agent.token_cost_service.register_llm(model)

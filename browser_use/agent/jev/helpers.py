@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
@@ -38,6 +39,17 @@ class SummaryReply(BaseModel):
 class AnswerReply(BaseModel):
 	model_config = ConfigDict(extra='forbid')
 	text: str = Field(min_length=1, max_length=ANSWER_LIMIT)
+
+	def with_links(self, links: dict[str, dict[str, str]]) -> str:
+		"""Expand only references known to this answer, and enforce the limit after substitution."""
+
+		def resolve(match: re.Match[str]) -> str:
+			link = links.get(match[1])
+			if not link:
+				raise ValueError('Unknown capture link')
+			return f'{link["text"]} ({link["url"]})'
+
+		return AnswerReply(text=re.sub(r'\[\[(p\d+\.\d+)\]\]', resolve, self.text)).text
 
 
 class RiskAuthorization(BaseModel):
@@ -177,15 +189,21 @@ class ModelHelpers:
 			return ClickTargetReply.model_validate_json(response.completion)
 		return ClickTargetReply.model_validate(response.completion)
 
-	async def answer(self, payload: dict) -> str:
+	async def answer(self, payload: dict, *, links: dict[str, dict[str, str]] | None = None) -> str:
 		async with asyncio.timeout(self.settings.answer_timeout):
 			prompt = self.settings.answer_prompt or prompts.ANSWER_PROMPT
+			if links:
+				prompt += (
+					'\nOnly when item links are requested, use [[key]] in place of the item name and URL, '
+					'using the exact key from link_refs. Each key expands to the observed label and URL. '
+					'Keys are not ranks. A link does not establish its destination content or date.'
+				)
 			for attempt in (1, 2):
 				try:
 					response = await self._call('answer', prompt, payload, AnswerReply, attempt)
 					if not response.text.strip():
 						raise ValueError('Empty final answer')
-					return response.text
+					return response.with_links(links) if links else response.text
 				except (ValidationError, ValueError, ModelOutputFormatError):
 					if attempt == 2:
 						raise

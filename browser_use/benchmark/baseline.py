@@ -277,6 +277,7 @@ class BaselineManager:
 			snapshot.setdefault('vision_escalation', row['vision_escalation'])
 		# 老归档只在返回对象中补默认值，不迁移或覆写原始文件。
 		snapshot.setdefault('execution_mode', row.get('execution_mode', 'direct'))
+		snapshot.setdefault('jev_context_mode', row.get('jev_context_mode', 'legacy'))
 		snapshot.setdefault('model_profile', row.get('model_profile', DEBUG_PROFILE))
 		for field in ('text_model', 'text_model_base_url'):
 			if field in row:
@@ -406,6 +407,7 @@ class BaselineManager:
 					system1_provider=config['provider'],
 					text_calls=0,
 					execution_mode=settings.execution_mode,
+					jev_context_mode=settings.jev_context_mode,
 					jev_model=jev_model,
 					screenshot_mode=settings.screenshot_policy == 'always',
 					screenshot_policy=settings.screenshot_policy,
@@ -442,6 +444,7 @@ class BaselineManager:
 				scoring_seconds=DEFAULT_RUN_TIMEOUT_SECONDS,
 				system1=config,
 				execution_mode=settings.execution_mode,
+				jev_context_mode=settings.jev_context_mode,
 				planner=settings.execution.public() if settings.jev is not None else None,
 				jev_model=jev_model,
 				screenshot_mode=settings.screenshot_policy == 'always',
@@ -484,6 +487,9 @@ class BaselineManager:
 					'llm_timeout_seconds': settings.effective_llm_timeout_seconds,
 				},
 				'execution_mode': settings.execution_mode,
+				'jev_context_mode': settings.jev_context_mode,
+				'jev_latency_bundle': settings.jev_latency_bundle,
+				'planner_max_tokens': settings.execution.max_tokens,
 				'jev_model': jev_model,
 				'screenshot_mode': batch['screenshot_mode'],
 				'screenshot_policy': settings.screenshot_policy,
@@ -571,6 +577,7 @@ class BaselineManager:
 			'direct_value_inputs',
 			'merged_choices',
 			'execution_mode',
+			'jev_context_mode',
 			'system1_provider',
 			'jev_model',
 			'model_profile',
@@ -654,6 +661,11 @@ class BaselineManager:
 			f'旧档案未判定：{stats["legacy_unknown"]}（旧方法共 {stats["legacy"]} 次）',
 			'',
 			f'执行模式：{batch.get("execution_mode", "direct")}',
+			*(
+				[f'Planner 上下文 `{batch.get("jev_context_mode", "legacy")}`']
+				if batch.get('execution_mode') == 'isolated'
+				else []
+			),
 			'',
 			'本工作台每步只执行 1 个动作（原生 Browser Use 默认最多 5 个），可能增加模型调用和耗时。',
 			'',

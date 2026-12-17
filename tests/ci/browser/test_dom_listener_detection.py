@@ -23,7 +23,10 @@ async def browser_session():
 	await session.kill()
 
 
-async def test_listener_detection_preserves_small_pages_and_skips_cdp_fanout(httpserver, browser_session: BrowserSession):
+@pytest.mark.parametrize('legacy', [False, True], ids=['deep', 'legacy'])
+async def test_listener_detection_preserves_small_pages_and_skips_cdp_fanout(
+	httpserver, browser_session: BrowserSession, legacy: bool
+):
 	"""Direct listeners remain indexed normally, but listener-heavy pages do not flood CDP."""
 	small_listener_count = 3
 	overflow_listener_count = _MAX_JS_CLICK_LISTENER_ELEMENTS + 1
@@ -55,6 +58,8 @@ async def test_listener_detection_preserves_small_pages_and_skips_cdp_fanout(htt
 
 	async def counted_send_raw(method, params=None, session_id=None):
 		cdp_calls[method] += 1
+		if legacy and method == 'Runtime.evaluate' and params and 'serializationOptions' in params:
+			raise ValueError('Invalid parameters: serializationOptions')
 		return await original_send_raw(method=method, params=params, session_id=session_id)
 
 	cdp_session.cdp_client.send_raw = counted_send_raw
@@ -66,13 +71,14 @@ async def test_listener_detection_preserves_small_pages_and_skips_cdp_fanout(htt
 		if node.attributes.get('id', '').startswith('custom-')
 	}
 	assert small_ids == {f'custom-{index}' for index in range(small_listener_count)}
-	assert cdp_calls['DOM.describeNode'] == small_listener_count
+	assert cdp_calls['DOM.describeNode'] == (small_listener_count if legacy else 0)
 
 	await browser_session.navigate_to(httpserver.url_for('/many-listeners'))
 	cdp_calls.clear()
 	overflow_state = await browser_session.get_browser_state_summary(include_screenshot=False)
 
 	assert overflow_state.dom_state is not None
+	assert not any(node.attributes.get('id', '').startswith('custom-') for node in overflow_state.dom_state.selector_map.values())
 	assert cdp_calls['DOM.describeNode'] == 0
 
 

@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from cdp_use.cdp.accessibility.commands import GetFullAXTreeReturns
 from cdp_use.cdp.accessibility.types import AXNode
@@ -405,9 +405,8 @@ class DomService:
 		js_click_listener_backend_ids: set[int] = set()
 		result_object_id: str | None = None
 		try:
-			js_listener_result = await cdp_session.cdp_client.send.Runtime.evaluate(
-				params={
-					'expression': """
+			params: dict[str, Any] = {
+				'expression': """
 					(() => {
 						const vw = innerWidth, vh = innerHeight;
 						const native = 'a,button,input,select,textarea,summary,option,label';
@@ -454,14 +453,36 @@ class DomService:
 						return explicit.concat(inferred).slice(0, limit);
 					})()
 					"""
-					% _MAX_JS_CLICK_LISTENER_ELEMENTS,
-					'includeCommandLineAPI': True,  # enables getEventListeners()
-					'returnByValue': False,  # Return object references, not values
-				},
-				session_id=cdp_session.session_id,
-			)
-
-			result_object_id = js_listener_result.get('result', {}).get('objectId')
+				% _MAX_JS_CLICK_LISTENER_ELEMENTS,
+				'includeCommandLineAPI': True,  # enables getEventListeners()
+				'returnByValue': False,
+			}
+			# Chromium can return every node's backend id with the array in a single reply.
+			# Keep the object handle path for endpoints without deep node serialization.
+			evaluate = cdp_session.cdp_client.send.Runtime.evaluate
+			try:
+				js_listener_result = await evaluate(
+					params={
+						**params,
+						'serializationOptions': {
+							'serialization': 'deep',
+							'maxDepth': 2,
+							'additionalParameters': {'maxNodeDepth': 0},
+						},
+					},
+					session_id=cdp_session.session_id,
+				)
+			except Exception as exc:
+				if not any(word in str(exc).lower() for word in ('serialization', 'maxnodedepth', 'invalid parameters')):
+					raise
+				js_listener_result = await evaluate(params=params, session_id=cdp_session.session_id)
+			remote = js_listener_result.get('result', {})
+			result_object_id = remote.get('objectId')
+			items = remote.get('deepSerializedValue', {}).get('value')
+			if isinstance(items, list):
+				ids = [(item.get('value') or {}).get('backendNodeId') for item in items]
+				if all(type(node_id) is int and node_id > 0 for node_id in ids):
+					return set(cast(list[int], ids)), (time.time() - start) * 1000
 			if result_object_id:
 				array_props = await cdp_session.cdp_client.send.Runtime.getProperties(
 					params={

@@ -17,7 +17,7 @@ from browser_use.llm.views import ChatInvokeUsage
 from browser_use.tokens.service import TokenCost
 
 logger = logging.getLogger(__name__)
-Role = Literal['planner', 'system1', 'text', 'summary', 'answer', 'risk', 'other']
+Role = Literal['planner', 'system1', 'text', 'summary', 'answer', 'risk', 'selector', 'other']
 
 
 _planner_feedback_scope = ContextVar('jev_planner_feedback_scope', default=False)
@@ -95,6 +95,8 @@ class UsageLedger:
 		completion = usage.completion_tokens if usage else None
 		cached = usage.prompt_cached_tokens if usage else None
 		cost = await self._price(model, usage)
+		if role == 'selector' and role not in self.roles:
+			self.roles[role] = RoleUsage()
 		self.roles[role].record(prompt=prompt, completion=completion, cached=cached, latency=latency, cost=cost)
 		self.trace.write(
 			'llm_call',

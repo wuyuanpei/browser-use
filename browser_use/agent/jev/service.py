@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
-from browser_use.agent.jev import decision, diagnostics, pruning, rules, scroll_regions, state
+from browser_use.agent.jev import decision, diagnostics, pruning, rules, scroll_regions, skill_runtime, state
 from browser_use.agent.jev.backends import (
 	REQUEST_SCOPED_IMAGE_REJECTIONS,
 	JevBackend,
@@ -478,6 +478,17 @@ class JevExecutor:
 		self._finalize_lock = asyncio.Lock()
 		self.usage = UsageLedger(agent.token_cost_service, self.trace)
 		self.helpers = ModelHelpers(settings, agent.llm, self.invoke_llm, agent.settings.llm_timeout or 60)
+		layout = (
+			self.planner_context is not None
+			and settings.mode == 'isolated'
+			and not agent.sensitive_data
+			and agent.settings.override_system_message is None
+		)
+		self.skills = None
+		if os.getenv('JEV_ULTRON_SKILLS') == '1':
+			if not layout:
+				raise ValueError('JEV_ULTRON_SKILLS requires aligned isolated mode without sensitive_data or a system override.')
+			self.skills = skill_runtime.SkillRuntime(self)
 		for model in self.helpers.models.values():
 			agent.token_cost_service.register_llm(model)
 		if settings.system1_llm is not None:
@@ -548,6 +559,8 @@ class JevExecutor:
 	def on_new_task(self):
 		"""Start a new delegation history, reopening the backend after a completed run."""
 		self._budget_started = monotonic()
+		if self.skills:
+			self.skills.reset()
 		if self.planner_context is not None:
 			self.planner_context = PlannerContext()
 			self._handback_message = None
@@ -606,6 +619,9 @@ class JevExecutor:
 		if role == 'planner':
 			self._planner_attempt += 1
 			kwargs.setdefault('attempt', self._planner_attempt)
+		if role == 'planner' and self.skills and not self.finish_only and messages and isinstance(messages[0].content, str):
+			system = messages[0].model_copy(update={'content': skill_runtime.planner_prompt(messages[0].content)})
+			messages = [system, *messages[1:]]
 		return await self.usage.invoke(self.step if step is None else step, role, llm, messages, **kwargs)
 
 	async def _invoke_system1(self, llm, messages, **kwargs):
@@ -618,6 +634,9 @@ class JevExecutor:
 			delegate_model = SourceProgressDelegateParams if self.execution_feedback else SourceDelegateParams
 		if self.formatted_input:
 			delegate_model = RichSourceDelegateParams if self.rich_source else FormattedDelegateParams
+		if self.skills:
+			self._delegate_base = delegate_model
+			delegate_model = skill_runtime.with_refs(delegate_model)
 		finish_model = SourceFinishParams if self.save_current else FinishParams
 		models = {
 			'delegate_subgoal': delegate_model,
@@ -627,10 +646,15 @@ class JevExecutor:
 		}
 		if self.formatted_input:
 			models['paste_body'] = PasteBodyParams
+		if self.skills:
+			models.update(skill_runtime.ACTIONS)
 		for name, model in models.items():
 			existing = registry.registry.actions.get(name)
 			if name in registry.exclude_actions or (existing and existing.param_model is not model):
 				raise ValueError(f'Jev action "{name}" is excluded or conflicts with a registered action')
+
+		if self.skills:
+			self.skills.register(registry)
 
 		@registry.action(
 			'Hand one stage of the task to System1, which performs all page actions of that stage.',
@@ -836,6 +860,9 @@ class JevExecutor:
 
 	async def delegate(self, params: DelegateSubgoalParams, browser_session: BrowserSession) -> ActionResult:
 		data = params.model_dump()
+		refs = data.pop('skill_refs', None)
+		if self.skills and hasattr(params, 'skill_refs'):
+			params = self._delegate_base.model_validate(data)
 		truncated = []
 		for name, limit in SUBGOAL_FIELD_LIMITS.items():
 			if data.get(name) and len(data[name]) > limit:
@@ -945,7 +972,11 @@ class JevExecutor:
 			if error:
 				return ActionResult(error=error)
 		url = await browser_session.get_current_page_url()
+		knowledge = ''
+		if self.skills and refs:
+			refs, knowledge = self.skills.resolve(refs)
 		run = SubgoalRun(
+			skill_refs=refs,
 			id=run_id,
 			params=params,
 			identity=identity,
@@ -1002,7 +1033,7 @@ class JevExecutor:
 			review_delegation=run.review_delegation,
 			previous_handback_reason=previous_reason,
 		)
-		return ActionResult(long_term_memory=f'Delegated {run.id} to System1: {params.objective}')
+		return ActionResult(long_term_memory=f'Delegated {run.id} to System1: {params.objective}{knowledge}')
 
 	async def _drain_summary_tasks(self, *, timeout: float | None = 15.0, cancel_remaining: bool = False) -> None:
 		pending = [task for task in self._summary_tasks if not task.done()]
@@ -1192,6 +1223,8 @@ class JevExecutor:
 		if include_screenshot is None:
 			run = self.active_run
 			include_screenshot = bool(run and self._vision_wanted(run))
+			if self.skills and self.skills.opening is None and self.settings.screenshot_policy != 'off':
+				include_screenshot = True
 		cached = self._reusable_delegate_state
 		self._reusable_delegate_state = None
 		if cached is not None and self.settings.reuse_state_after_delegate:
@@ -1337,6 +1370,8 @@ class JevExecutor:
 		)
 		if context.experiment in ('outline', 'AB', 'Source'):
 			frame = planner_outline(frame, summary.dom_state.selector_map)
+		if self.skills and self.skills.opening:
+			request += '\n<task_skills>\n' + self.skills.opening + '\n</task_skills>\n'
 		return context.render(
 			request,
 			agent_state,
@@ -1751,7 +1786,11 @@ class JevExecutor:
 					source = 'source_body'
 			else:
 				text = decision.resolve_input_literal(
-					run.params.inputs, target, obs.candidates['TYPE_TEXT'], goal=self.agent.task
+					run.params.inputs,
+					target,
+					obs.candidates['TYPE_TEXT'],
+					goal=self.agent.task,
+					skills_enabled=bool(self.skills and (target.rich_text or target.input_type == 'url')),
 				)
 				source = 'inputs_literal' if text is not None else 'text_helper'
 			self.trace.write('text_value_source', self.step, run_id=run.id, target_key=target.key, source=source)
@@ -1766,6 +1805,27 @@ class JevExecutor:
 				return (
 					'text_unavailable',
 					f'The text helper could not determine a value for {target.element()}. Put the exact value into inputs, or obtain it first.',
+				), None
+			if self.skills and (
+				(target.rich_text and skill_runtime.invented_markup(text, self.agent.task))
+				or (
+					source in {'text_helper', 'inputs_literal'}
+					and (target.rich_text or target.input_type == 'url')
+					and decision.unrequested_link_bundle(text, self.agent.task, inputs=run.params.inputs)
+				)
+			):
+				self.trace.write('skill_plain_text_blocked', self.step, run_id=run.id, source=source)
+				if target.rich_text:
+					return (
+						'text_unavailable',
+						'No input executed. TYPE_TEXT cannot render HTML or combine a link label with its URL. '
+						'Delegate only visible text. For a link select its display text via skill_element select_text, '
+						'then use the link dialog. Insert tables via the toolbar. '
+						'Verify the editor with skill_element read_structure.',
+					), None
+				return (
+					'text_unavailable',
+					f'No input executed. {target.element()} expects a single field value, not a combined label and URL.',
 				), None
 			if (
 				choice.operation_probability is not None
@@ -2430,6 +2490,13 @@ class JevExecutor:
 		run = self.active_run
 		if not run:
 			await self._drain_summary_tasks()
+			if self.skills:
+				remaining = self._time_remaining()
+				reserve = max(self.settings.wrap_up_seconds, self.settings.answer_reserve_seconds)
+				if self.skills.opening is None and not self.finish_only and (remaining is None or remaining > reserve):
+					await self.skills.start(browser_state_summary)
+				if landing := self.skills.landing(browser_state_summary):
+					self._handback_message = landing
 			viewport = browser_state_summary.jev_viewport
 			return self._planner((viewport['url'], viewport['text']) if viewport else None)
 		if self.pending_record and self.pending_record.status == 'predicted':
@@ -2509,6 +2576,8 @@ class JevExecutor:
 			return await self._handback_after_drain(run, stop, obs, alignment_attempts=attempts)
 		verification_stalled = self._verification_stalled(run, key)
 
+		if self.skills:
+			run.skill_context = self.skills.stage(run, obs)
 		registered = set(agent.tools.registry.registry.actions)
 		if (
 			self.execution_feedback
@@ -2647,6 +2716,14 @@ class JevExecutor:
 			return await self._handback_after_drain(run, size_error, obs)
 
 		self._audit_candidates(obs, candidate_obs, offered, selected_targets, registered, browser_state_summary, run)
+		if self.skills:
+			self.trace.write(
+				'skill_stage',
+				self.step,
+				run_id=run.id,
+				sections=list(run.skill_context),
+				chars=sum(map(len, run.skill_context.values())),
+			)
 		self.usage.roles['system1'].decisions += 1
 		run.decisions += 1
 		initial_stats = request.stats.copy()

@@ -206,6 +206,8 @@ def build_state(
 		subgoal['pending_apply'] = True
 	if params.review_note:
 		subgoal['review_note'] = params.review_note
+	if params.select_text:
+		subgoal['selected_text'] = params.select_text
 	executed = run.executed_actions
 	subgoal.update(actions_used=len(executed), max_actions=run.max_actions)
 	state['current_subgoal'] = subgoal

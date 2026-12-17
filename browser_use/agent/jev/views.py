@@ -549,6 +549,8 @@ class Handback(JevModel):
 
 
 class SubgoalRun(JevModel):
+	skill_refs: list[str] | None = Field(default=None, exclude=True)
+	skill_context: dict[str, str] = Field(default_factory=dict, exclude=True)
 	id: str  # 'sg1', 'sg2', ...
 	params: DelegateSubgoalParams  # after truncation; max_actions resolved
 	identity: str  # normalized objective + '\n' + normalized completion (D18)

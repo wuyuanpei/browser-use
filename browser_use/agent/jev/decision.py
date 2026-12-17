@@ -248,6 +248,8 @@ def build_state(
 		subgoal['review_note'] = params.review_note
 	executed = run.executed_actions
 	subgoal.update(actions_used=len(executed), max_actions=run.max_actions)
+	if run.skill_context:
+		subgoal['skill_context'] = run.skill_context
 	state['current_subgoal'] = subgoal
 	if obs.tabs:
 		state['tabs'] = [{k: tab[k] for k in ('key', 'title', 'url')} for tab in obs.tabs]
@@ -729,6 +731,27 @@ def _synonym_match(key: str, labels: set[str]) -> bool:
 _PAREN_COMMENT_RE = re.compile(r'[（(]([^（）()]{2,})[）)]')
 _BULLET_LINE_RE = re.compile(r'^\s*[-*•]\s+')
 _ALNUM_CJK_RE = re.compile(r'[A-Za-z0-9\u3400-\u9fff]')
+_LINK_DEST_RE = re.compile(r'(?:https?://|mailto:)[^\s<>"\'|｜]+', re.IGNORECASE)
+_MARKDOWN_LINK_RE = re.compile(r'\[[^\[\]\r\n]+\]\(\s*(?:https?://|mailto:)[^\s()]+\s*\)', re.IGNORECASE)
+_BUNDLE_SEP_RE = re.compile(r'(?:\||｜|->|<-|=>|→|←|;|；|\t)')
+
+
+def _link_bundle(value: str) -> bool:
+	if _MARKDOWN_LINK_RE.fullmatch(value):
+		return True
+	parts = [part.strip() for part in _BUNDLE_SEP_RE.split(value) if part.strip()]
+	return len(parts) > 1 and any(_LINK_DEST_RE.fullmatch(part) for part in parts)
+
+
+def unrequested_link_bundle(text: str, goal: str | None, *, inputs: str | None = None) -> bool:
+	"""A delimited label and destination need field resolution. Ordinary prose may contain URLs."""
+	value = text.strip()
+	if not value or not _LINK_DEST_RE.search(value) or (goal and value in goal):
+		return False
+	if _LINK_DEST_RE.fullmatch(value):
+		return False
+	# A helper can echo both parts with the separator removed.
+	return _link_bundle(value) or bool(inputs and _link_bundle(inputs.strip()))
 
 
 def _has_unrequested_parenthetical(value: str, goal: str | None) -> bool:
@@ -776,8 +799,10 @@ def _candidate_field_labels(candidate: Candidate, fields: list[Candidate]) -> tu
 	return explicit, hints
 
 
-def _defer_literal(value: str, target: Candidate, goal: str | None) -> bool:
+def _defer_literal(value: str, target: Candidate, goal: str | None, *, skills_enabled: bool = False) -> bool:
 	if _has_unrequested_parenthetical(value, goal):
+		return True
+	if skills_enabled and unrequested_link_bundle(value, goal):
 		return True
 	if target.rich_text and ('\n' in value or '\r' in value or _BULLET_LINE_RE.match(value)):
 		return True
@@ -794,15 +819,19 @@ def resolve_input_literal(
 	fields: list[Candidate],
 	*,
 	goal: str | None = None,
+	skills_enabled: bool = False,
 ) -> str | None:
 	if not inputs or not inputs.strip():
 		return None
-	if '=' not in inputs and '＝' not in inputs:
+	# A query parameter is not a field assignment.
+	raw = inputs.strip()
+	literal_url = skills_enabled and (_LINK_DEST_RE.fullmatch(raw) or (goal and raw in goal and _link_bundle(raw)))
+	if ('=' not in inputs and '＝' not in inputs) or literal_url:
 		if (
 			len(fields) == 1
 			and fields[0].key == target.key
 			and not re.search(r'[,，、;；\r\n]', inputs)
-			and not _defer_literal(inputs, target, goal)
+			and not _defer_literal(inputs, target, goal, skills_enabled=skills_enabled)
 		):
 			return inputs
 		return None
@@ -811,7 +840,7 @@ def resolve_input_literal(
 		if not item.strip():
 			continue
 		pair = re.split(r'[=＝]', item, maxsplit=1)
-		if len(pair) != 2 or not (key := _field_label(pair[0])):
+		if len(pair) != 2 or (skills_enabled and '://' in pair[0]) or not (key := _field_label(pair[0])):
 			return None
 		val = pair[1].strip()
 		if not val:
@@ -839,10 +868,10 @@ def resolve_input_literal(
 					_matches(key, o_exp, o_hints, False) for o_exp, o_hints in other_sets
 				):
 					return None
-		return None if _defer_literal(matched[0], target, goal) else matched[0]
+		return None if _defer_literal(matched[0], target, goal, skills_enabled=skills_enabled) else matched[0]
 	# Single unnamed editable field on the page with a single key=value input (e.g. bare note title input).
 	if not matched and len(pairs) == 1 and len(fields) == 1 and fields[0].key == target.key and not target.name:
-		return None if _defer_literal(pairs[0][1], target, goal) else pairs[0][1]
+		return None if _defer_literal(pairs[0][1], target, goal, skills_enabled=skills_enabled) else pairs[0][1]
 	return None
 
 

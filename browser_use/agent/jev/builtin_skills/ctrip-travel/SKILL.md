@@ -1,0 +1,16 @@
+---
+name: ctrip-travel
+description: "Ctrip (携程): hotel filters, date ranges, flight booking."
+metadata:
+  kind: site
+  version: "1"
+  status: verified
+  sites: "ctrip.com, *.ctrip.com, trip.com"
+  keywords: "ctrip, 携程, 携程网, 携程旅行"
+---
+
+# 携程
+
+- Filters are in the left panel; scroll that panel (its ref) to see more conditions such as price, star, score, breakfast, location, payment, invoice.
+- Date range: always click the start date first, then the end date, even if only the end date should change.
+- Flights are adult tickets by default. If a dropdown covers the search button, pick a date to close it.

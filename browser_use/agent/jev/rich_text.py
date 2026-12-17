@@ -680,10 +680,10 @@ def resolve_rich_text_editor(
 		if not active_target_id:
 			return True
 		if frame is not None:
-			return not frame.target_id or frame.target_id == active_target_id
+			return bool(frame.target_id) and frame.target_id == active_target_id
 		if _node_inside_iframe(node):
 			return True
-		return not node.target_id or node.target_id == active_target_id
+		return bool(node.target_id) and node.target_id == active_target_id
 
 	raw_editors: list[ResolvedEditor] = []
 	seen_keys: set[tuple[str | None, int]] = set()
@@ -1174,14 +1174,29 @@ _WRITE_HTML_JS = (
 					}
 					return 'tier0_quill';
 				} catch (qErr) {
+					let restored = false;
 					if (mode === 'replace') {
 						if (prevDelta && typeof quill.setContents === 'function') {
-							try { quill.setContents(prevDelta, 'silent'); } catch (_) {}
-						} else if (prevQuillHtml && host.innerHTML !== prevQuillHtml) {
-							try { host.innerHTML = prevQuillHtml; } catch (_) {}
+							try {
+								quill.setContents(prevDelta, 'silent');
+								restored = normalizeSearchStr(host.innerText || '').trim() === normalizeSearchStr(beforeText).trim();
+							} catch (_) {
+								restored = false;
+							}
+						}
+						if (!restored && prevQuillHtml && host.innerHTML !== prevQuillHtml) {
+							try {
+								host.innerHTML = prevQuillHtml;
+								restored = normalizeSearchStr(host.innerText || '').trim() === normalizeSearchStr(beforeText).trim();
+							} catch (_) {
+								restored = false;
+							}
 						}
 					}
-					tier0Error = `Quill ${mode} failed (original content preserved): ${qErr && qErr.message ? qErr.message : String(qErr)}`;
+					const statusNote = mode === 'replace'
+						? (restored ? 'original content preserved' : 'rollback failed; verify editor content')
+						: 'append failed';
+					tier0Error = `Quill ${mode} failed (${statusNote}): ${qErr && qErr.message ? qErr.message : String(qErr)}`;
 					return null;
 				}
 			}
@@ -1670,6 +1685,8 @@ _VERIFY_RICH_TEXT_JS = (
 
 	const fullLiveText = normalizeSearchStr(host.innerText || '');
 	const flatLiveText = fullLiveText.replace(/\n/g, ' ').replace(/\s+/g, ' ').trim();
+	const compactStr = (s) => normalizeSearchStr(s || '').replace(/\s+/g, '');
+	const compactLive = compactStr(fullLiveText);
 	const stripped = [];
 	let textVerified = true;
 
@@ -1713,25 +1730,58 @@ _VERIFY_RICH_TEXT_JS = (
 		}
 	}
 
-	// Verify additive/local modes actually changed editor content (prevents pre-existing text from faking success).
+	// Verify mode-specific full-text relationships (prevents leftover old text on replace, or wrong-position local edits).
 	const mode = exp.mode || '';
 	const beforeNormText = typeof exp.beforeNormText === 'string' ? exp.beforeNormText : null;
-	if (textVerified && beforeNormText !== null && (mode === 'append' || mode === 'insert_before' || mode === 'insert_after')) {
+	const expectedCompact = compactStr(exp.plainText || '');
+	const targetCompact = compactStr(exp.targetText || '');
+	if (textVerified && mode === 'replace' && expectedCompact) {
+		if (compactLive !== expectedCompact) {
+			textVerified = false;
+			stripped.push('editor body does not match full expected replacement text (leftover or extra text present)');
+		}
+	} else if (textVerified && mode === 'append' && beforeNormText !== null) {
 		const expectedNorm = normalizeSearchStr(exp.plainText || '').trim();
 		if (expectedNorm) {
 			const beforeCount = findAllMatches(beforeNormText, expectedNorm).length;
 			const afterCount = findAllMatches(fullLiveText, expectedNorm).length;
 			if (fullLiveText === beforeNormText && afterCount <= beforeCount && !exp.htmlChanged) {
 				textVerified = false;
-				stripped.push(`editor text unchanged after ${mode} (write may have been ignored)`);
+				stripped.push('editor text unchanged after append (write may have been ignored)');
 			}
 		}
-	} else if (textVerified && beforeNormText !== null && mode === 'replace_text') {
+	} else if (textVerified && (mode === 'insert_before' || mode === 'insert_after')) {
+		if (beforeNormText !== null) {
+			const expectedNorm = normalizeSearchStr(exp.plainText || '').trim();
+			if (expectedNorm) {
+				const beforeCount = findAllMatches(beforeNormText, expectedNorm).length;
+				const afterCount = findAllMatches(fullLiveText, expectedNorm).length;
+				if (fullLiveText === beforeNormText && afterCount <= beforeCount && !exp.htmlChanged) {
+					textVerified = false;
+					stripped.push(`editor text unchanged after ${mode} (write may have been ignored)`);
+				}
+			}
+		}
+		if (textVerified && targetCompact && expectedCompact) {
+			const orderedPair = mode === 'insert_before' ? (expectedCompact + targetCompact) : (targetCompact + expectedCompact);
+			if (!compactLive.includes(orderedPair)) {
+				textVerified = false;
+				stripped.push(`inserted text was not placed immediately ${mode === 'insert_before' ? 'before' : 'after'} target_text`);
+			}
+		}
+	} else if (textVerified && mode === 'replace_text') {
 		const tgtNorm = normalizeSearchStr(exp.targetText || '').trim();
 		const newNorm = normalizeSearchStr(exp.plainText || '').trim();
-		if (tgtNorm && newNorm && tgtNorm !== newNorm && fullLiveText === beforeNormText && !exp.htmlChanged) {
+		if (beforeNormText !== null && tgtNorm && newNorm && tgtNorm !== newNorm && fullLiveText === beforeNormText && !exp.htmlChanged) {
 			textVerified = false;
 			stripped.push('editor text unchanged after replace_text (write may have been ignored)');
+		}
+		if (textVerified && typeof exp.beforeTargetCount === 'number' && exp.beforeTargetCount > 0 && targetCompact && expectedCompact && !expectedCompact.includes(targetCompact)) {
+			const afterTargetMatches = findAllMatches(fullLiveText, tgtNorm).length || findAllMatches(compactLive, targetCompact).length;
+			if (afterTargetMatches >= exp.beforeTargetCount) {
+				textVerified = false;
+				stripped.push('replace_text left target_text unreplaced (target match count did not decrease)');
+			}
 		}
 	}
 
@@ -1900,7 +1950,7 @@ async def _dispatch_iframe_blur_click(
 		target_id = browser.agent_focus_target_id
 		if not target_id:
 			return
-		if frame_node.target_id and frame_node.target_id != target_id:
+		if not frame_node.target_id or frame_node.target_id != target_id:
 			logger.debug(
 				'Iframe blur-commit click skipped: iframe target %s != active tab %s',
 				frame_node.target_id,
@@ -2233,6 +2283,7 @@ async def execute_rich_text_edit(
 			expectations = {
 				'mode': mode,
 				'beforeNormText': before_norm_text,
+				'beforeTargetCount': before_match_count,
 				'htmlChanged': html_changed,
 				'plainText': sanitized.plain_text,
 				'targetText': target_text or '',

@@ -571,13 +571,17 @@ async def test_cross_tab_delegate_select_text_never_clicks_stale_iframe(jev_brow
 	assert trap_clicks == 0, f'Stale Tab A iframe blur click hit Tab B trap button ({trap_clicks} times)!'
 	assert selected_b == 'target'
 
-	# Verify trace logs selected_length rather than raw selected substring
+	# Verify trace logs selected_length rather than raw selected substring (both planner_select_text and subgoal_start)
 	events = [json.loads(line) for line in trace_path.read_text(encoding='utf-8').splitlines() if line.strip()]
 	sel_events = [e for e in events if e.get('event') == 'planner_select_text']
 	assert len(sel_events) == 1
 	assert sel_events[0]['ok'] is True
 	assert sel_events[0]['selected_length'] == len('target')
 	assert 'selected' not in sel_events[0]
+	sg_events = [e for e in events if e.get('event') == 'subgoal_start']
+	assert len(sg_events) == 1
+	assert sg_events[0]['select_text_length'] == len('target')
+	assert 'select_text' not in sg_events[0]
 
 
 async def test_prosemirror_multiline_replace_and_insert_no_double_paragraphs(jev_browser, httpserver):
@@ -691,6 +695,17 @@ async def test_replace_failure_preserves_original_content_ce_and_quill(jev_brows
 	q_after = await browser_eval(jev_browser, "document.getElementById('q').innerText.trim()")
 	assert q_after == 'Preserve Quill body'
 
+	# Also verify Quill rollback falls back to innerHTML when setContents() itself throws
+	await browser_eval(
+		jev_browser,
+		"document.getElementById('q').__quill.setContents = () => { throw new Error('setContents failed'); };",
+	)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	q_res2 = await execute_rich_text_edit(jev_browser, summary, None, mode='replace', html_content='<p>New Quill 2</p>')
+	assert not q_res2.ok and 'original content preserved' in (q_res2.error or '')
+	q_after2 = await browser_eval(jev_browser, "document.getElementById('q').innerText.trim()")
+	assert q_after2 == 'Preserve Quill body'
+
 
 async def test_false_positive_guards_delete_prefix_truncation_and_zero_occurrence(jev_browser, httpserver):
 	"""Guard against Backspace-blocked delete, pre-existing 24-char prefix paste_ignored, >60-char truncation, and occurrence=0."""
@@ -761,3 +776,33 @@ async def test_false_positive_guards_delete_prefix_truncation_and_zero_occurrenc
 		jev_browser, summary, None, mode='replace', html_content=f'<p>{long_payload}</p>'
 	)
 	assert not trunc_res.ok and not trunc_res.text_verified
+
+	# 4) Editor that ignores select-all on replace and appends NEW onto OLD -> MUST fail mode-exact verification
+	append_only_url = serve_page(
+		httpserver,
+		'/append-instead-of-replace',
+		"""
+		<div id="ao" class="public-DraftEditor-content" contenteditable="true" style="width:420px;height:120px">
+			<div data-block="true"><span data-offset-key="a-0-0">OLD_BODY</span></div>
+		</div>
+		<script>
+		const ao = document.getElementById('ao');
+		ao.addEventListener('paste', (e) => {
+			e.preventDefault();
+			const txt = e.clipboardData.getData('text/plain') || '';
+			ao.innerHTML += '<div data-block="true"><span data-offset-key="b-0-0">' + txt + '</span></div>';
+		});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(append_only_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	ao_res = await execute_rich_text_edit(jev_browser, summary, None, mode='replace', html_content='<p>NEW_BODY</p>')
+	assert not ao_res.ok and not ao_res.text_verified
+
+	# 5) Editor that appends replacement text without removing target_text on replace_text -> MUST fail
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	rt_bad = await execute_rich_text_edit(
+		jev_browser, summary, None, mode='replace_text', target_text='OLD_BODY', html_content='<b>REPLACED_BODY</b>'
+	)
+	assert not rt_bad.ok and not rt_bad.text_verified

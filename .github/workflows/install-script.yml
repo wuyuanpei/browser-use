@@ -45,7 +45,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os:
+          - ubuntu-latest
+          # Use the Intel pool for PRs when hosted macOS ARM64 capacity is scarce.
+          - ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
+          - windows-latest
     runs-on: ${{ matrix.os }}
     defaults:
       run:

@@ -39,6 +39,7 @@ class SystemPrompt:
 		model_name: str | None = None,
 		jev_mode: Literal['isolated', 'collaborative'] | None = None,
 		jev_screenshot_policy: Literal['off', 'always', 'smart'] = 'off',
+		jev_compact_output: bool = False,
 	):
 		self.max_actions_per_step = max_actions_per_step
 		self.use_thinking = use_thinking
@@ -68,6 +69,10 @@ class SystemPrompt:
 			from browser_use.agent.jev.prompts import SYSTEM1_VISION_EXTENSION
 
 			prompt += f'\n{SYSTEM1_VISION_EXTENSION}'
+		if override_system_message is None and jev_mode is not None and jev_compact_output:
+			from browser_use.agent.jev.prompts import COMPACT_OUTPUT_EXTENSION
+
+			prompt += f'\n{COMPACT_OUTPUT_EXTENSION}'
 
 		self.system_message = SystemMessage(content=prompt, cache=True)
 
@@ -152,13 +157,15 @@ class AgentMessagePrompt:
 		llm_screenshot_size: tuple[int, int] | None = None,
 		unavailable_skills_info: str | None = None,
 		plan_description: str | None = None,
+		include_image_src: bool = True,
 	):
-		self.browser_state: 'BrowserStateSummary' = browser_state_summary
-		self.file_system: 'FileSystem | None' = file_system
+		self.browser_state: BrowserStateSummary = browser_state_summary
+		self.file_system: FileSystem | None = file_system
 		self.agent_history_description: str | None = agent_history_description
 		self.read_state_description: str | None = read_state_description
 		self.task: str | None = task
 		self.include_attributes = include_attributes
+		self.include_image_src = include_image_src
 		self.step_info = step_info
 		self.page_filtered_actions: str | None = page_filtered_actions
 		self.max_clickable_elements_length: int = max_clickable_elements_length
@@ -276,7 +283,10 @@ class AgentMessagePrompt:
 		stats_text += f', {page_stats["total_elements"]} total elements'
 		stats_text += '</page_stats>\n'
 
-		elements_text = self.browser_state.dom_state.llm_representation(include_attributes=self.include_attributes)
+		elements_text = self.browser_state.dom_state.llm_representation(
+			include_attributes=self.include_attributes,
+			include_image_src=self.include_image_src,
+		)
 
 		if len(elements_text) > self.max_clickable_elements_length:
 			elements_text = elements_text[: self.max_clickable_elements_length]

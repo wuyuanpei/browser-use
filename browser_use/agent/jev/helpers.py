@@ -223,7 +223,7 @@ class ModelHelpers:
 # Match only the internal syntax (including old numeric/observation tokens
 # and clearly unterminated references). Ordinary brackets remain user text.
 _FINISH_REF = re.compile(
-	r'\[\[(?P<key>[po][0-9]+(?:\.[\w.:-]*)?|current(?:\.[\w.:-]*)?|[0-9]+)(?:(?P<end>\]\])|(?![\w.:-]))',
+	r'\[\[(?P<key>[po][0-9]+(?:\.[\w.:-]*)?|current(?:\.[\w.:-]*)?|[0-9]+(?=\]\]))(?:(?P<end>\]\])|(?![\w.:-]))',
 	re.ASCII,
 )
 

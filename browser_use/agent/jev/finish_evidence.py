@@ -45,6 +45,7 @@ _NEGATED = re.compile(r'(?:没有|无|并无)(?:任何)?缺失|not missing|no mi
 _HOW_TO = re.compile(r'如何|怎么|how to', re.I)
 _URL = re.compile(r'https?://[^\s<>\[\]{}"“”‘’()（）,，。；;]+', re.I)
 _FIELD_PATTERNS = {field: re.compile(rf'\b{field}s?\b', re.ASCII) for field in _RESULT_FIELDS if field.isascii()}
+_QUOTED_TITLE = re.compile(r'《[^《》\n]+》|(?:title|标题)\s*[:：]\s*(?:"[^"\n]+"|“[^”\n]+”)', re.I)
 _CLAUSE = re.compile(r'\.(?=\s|$)|[\n。；;!?，,]')
 
 
@@ -59,7 +60,9 @@ def required_answer_gap(task: str, answer: str) -> str | None:
 		return None
 	output = _OUTPUT.search(task)
 	requested = (task[output.end() :] if output else task).lower()
-	for clause in _CLAUSE.split(_URL.sub('', answer.lower())):
+	# A quoted work title may itself contain words like 'missing'.
+	text = _QUOTED_TITLE.sub('', answer.lower())
+	for clause in _CLAUSE.split(_URL.sub('', text)):
 		clause = _NEGATED.sub('', clause)
 		if _MISSING.search(clause):
 			for field in _RESULT_FIELDS:

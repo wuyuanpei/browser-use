@@ -1,5 +1,6 @@
 # @file purpose: Serializes enhanced DOM trees to string format for LLM consumption
 
+from dataclasses import dataclass
 from typing import Any
 
 from browser_use.dom.serializer.clickable_elements import (
@@ -41,6 +42,14 @@ SVG_ELEMENTS = {
 	'text',
 	'tspan',
 }
+
+
+@dataclass(frozen=True)
+class ComponentRendering:
+	"""Executable selectors and non-actionable observations have separate namespaces."""
+
+	hints: dict[int, str]
+	covered: dict[int, str]
 
 
 class DOMTreeSerializer:
@@ -1093,6 +1102,7 @@ class DOMTreeSerializer:
 		depth: int = 0,
 		*,
 		include_image_src: bool = True,
+		component_hints: ComponentRendering | None = None,
 	) -> str:
 		"""Serialize the optimized tree to string format."""
 		if not node:
@@ -1103,7 +1113,7 @@ class DOMTreeSerializer:
 			formatted_text = []
 			for child in node.children:
 				child_text = DOMTreeSerializer.serialize_tree(
-					child, include_attributes, depth, include_image_src=include_image_src
+					child, include_attributes, depth, include_image_src=include_image_src, component_hints=component_hints
 				)
 				if child_text:
 					formatted_text.append(child_text)
@@ -1118,11 +1128,15 @@ class DOMTreeSerializer:
 			if not node.should_display:
 				for child in node.children:
 					child_text = DOMTreeSerializer.serialize_tree(
-						child, include_attributes, depth, include_image_src=include_image_src
+						child, include_attributes, depth, include_image_src=include_image_src, component_hints=component_hints
 					)
 					if child_text:
 						formatted_text.append(child_text)
 				return '\n'.join(formatted_text)
+
+			if component_hints is not None and node.ignored_by_paint_order:
+				if field := component_hints.covered.get(id(node)):
+					return f'{depth_str}<covered-field {field}>'
 
 			# Special handling for SVG elements - show the tag but collapse children
 			if node.original_node.tag_name.lower() == 'svg':
@@ -1141,12 +1155,12 @@ class DOMTreeSerializer:
 				if node.is_interactive:
 					assert node.selector_index is not None
 					new_prefix = '*' if node.is_new else ''
-					line += f'{new_prefix}[{node.selector_index}]'
+					line += new_prefix if component_hints is not None else f'{new_prefix}[{node.selector_index}]'
 				line += '<svg'
 				attributes_html_str = DOMTreeSerializer._build_attributes_string(node.original_node, include_attributes, '')
 				if attributes_html_str:
 					line += f' {attributes_html_str}'
-				line += ' /> <!-- SVG content collapsed -->'
+				line += '>' if component_hints is not None else ' /> <!-- SVG content collapsed -->'
 				formatted_text.append(line)
 				# Don't process children for SVG
 				return '\n'.join(formatted_text)
@@ -1239,10 +1253,33 @@ class DOMTreeSerializer:
 				else:
 					line = f'{depth_str}{shadow_prefix}<{node.original_node.tag_name}'
 
+				if component_hints is not None:
+					# The isolated planner cannot issue indexed actions. Keep structure and scroll/iframe markers.
+					if node.is_interactive:
+						prefix = '|scroll element|' if should_show_scroll else ''
+						line = f'{depth_str}{shadow_prefix}{new_prefix}{prefix}<{node.original_node.tag_name}'
+						if node.selector_index is not None and (hint := component_hints.hints.get(node.selector_index)):
+							attributes_html_str = f'{attributes_html_str} {hint}'.strip()
+					if (
+						not attributes_html_str
+						and not should_show_scroll
+						and not is_any_scrollable
+						and not shadow_prefix
+						and not node.is_new
+						and len(node.children) == 1
+						and node.original_node.tag_name in ('div', 'span', 'p')
+					):
+						return DOMTreeSerializer.serialize_tree(
+							node.children[0],
+							include_attributes,
+							depth,
+							include_image_src=include_image_src,
+							component_hints=component_hints,
+						)
 				if attributes_html_str:
 					line += f' {attributes_html_str}'
 
-				line += ' />'
+				line += '>' if component_hints is not None else ' />'
 
 				# Add scroll information only when we should show it
 				if should_show_scroll:
@@ -1264,7 +1301,7 @@ class DOMTreeSerializer:
 			# Process shadow DOM children
 			for child in node.children:
 				child_text = DOMTreeSerializer.serialize_tree(
-					child, include_attributes, next_depth, include_image_src=include_image_src
+					child, include_attributes, next_depth, include_image_src=include_image_src, component_hints=component_hints
 				)
 				if child_text:
 					formatted_text.append(child_text)
@@ -1283,7 +1320,7 @@ class DOMTreeSerializer:
 		if node.original_node.node_type != NodeType.DOCUMENT_FRAGMENT_NODE:
 			for child in node.children:
 				child_text = DOMTreeSerializer.serialize_tree(
-					child, include_attributes, next_depth, include_image_src=include_image_src
+					child, include_attributes, next_depth, include_image_src=include_image_src, component_hints=component_hints
 				)
 				if child_text:
 					formatted_text.append(child_text)

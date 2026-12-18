@@ -150,6 +150,20 @@ function jevModelChoice(call) {
   const operation = answers?.operation;
   return { operation, target: answers?.[operation?.choice?.toLowerCase() + '_target'] };
 }
+function jevFrameElement(index, criterion) {
+  if (typeof criterion === 'string') {
+    // Compact requests keep state in the label and append the projected rectangle last.
+    const bounds = / xywh=(-?\d+),(-?\d+),(\d+),(\d+)$/.exec(criterion);
+    const label = criterion.slice(0, bounds?.index).replace(/^\[[^\]]+\] /, '');
+    const role = index.startsWith('tab:') ? 'tab' : index === 'page' ? 'page' : label.split(' ', 1)[0];
+    const rect = bounds ? {x:+bounds[1], y:+bounds[2], w:+bounds[3], h:+bounds[4]} : null;
+    return {index, label, role, rect, operations:[]};
+  }
+  return {
+    index, label:criterion.element.replace(/^\[[^\]]+\] /, ''), role:criterion.role,
+    value:criterion.current_value, ...criterion.states, rect:criterion.rect, operations:[],
+  };
+}
 function jevModelFrame(call) {
   if (!call?.vision) return null;
   const page = call.request.state.page;
@@ -160,10 +174,7 @@ function jevModelFrame(call) {
     if (!question.endsWith('_target')) continue;
     const operation = question.slice(0, -'_target'.length).toUpperCase();
     for (const [index, criterion] of Object.entries(criteria)) {
-      if (!elements.has(index)) elements.set(index, {
-        index, label:criterion.element.replace(/^\[[^\]]+\] /, ''), role:criterion.role,
-        value:criterion.current_value, ...criterion.states, rect:criterion.rect, operations:[],
-      });
+      if (!elements.has(index)) elements.set(index, jevFrameElement(index, criterion));
       elements.get(index).operations.push(operation);
     }
   }

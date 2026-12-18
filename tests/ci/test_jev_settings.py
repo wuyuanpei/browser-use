@@ -73,6 +73,8 @@ def test_legacy_screenshot_setting_is_ignored(legacy_value, caplog):
 
 
 async def fixture_request(httpserver, policy, tmp_path, monkeypatch, *, planner_vision=False):
+	# These fixtures pin the original PR5 request bytes, including the structured criteria.
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'off')
 	settings = JevSettings.model_validate(
 		{
 			'jev_api_key': 'test-only',

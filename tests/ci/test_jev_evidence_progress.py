@@ -125,10 +125,15 @@ async def test_planner_retry_reports_safe_budget_and_real_field_errors(tmp_path,
 	assert 'remaining_requirements' in feedback and '361' in feedback and '360' in feedback
 	assert 'completion' in feedback and 'missing' in feedback
 	assert 'extra_forbidden' in feedback
-	assert 'FinishActionModel' not in feedback and 'PRIVATE' not in feedback
+	# The ordinary diagnostic stops at five issues. Check all unrelated union
+	# branches on the original exception, regardless of their order in that preview.
+	for branch in ('EditRichTextActionModel', 'FinishActionModel'):
+		assert any(branch in issue['loc'] for issue in error.value.errors(include_input=False))
+		assert branch not in feedback
+	assert 'edit_rich_text' not in feedback and 'finish: missing' not in feedback and 'PRIVATE' not in feedback
 	format_error = Agent._planner_format_error(error.value)
-	assert format_error is not None
-	assert 'FinishActionModel' in format_error
+	assert format_error is not None and 'DelegateSubgoalActionModel' in format_error
+	assert len(format_error.split('; ')) == 5
 	wrapped = ModelOutputFormatError('PRIVATE', raw_text='PRIVATE')
 	wrapped.__cause__ = error.value
 	assert Agent._planner_format_error(wrapped, isolated=True) == Agent._planner_format_error(error.value, isolated=True)

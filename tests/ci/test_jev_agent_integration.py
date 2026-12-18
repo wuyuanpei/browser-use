@@ -231,10 +231,13 @@ async def test_planner_screenshot_policy_schema_and_prompt(mode, variant, flash,
 			assert inputs['description'].endswith(label_guidance)
 			inputs['description'] = inputs['description'].removesuffix(label_guidance)
 			delegate_props = schema['$defs']['DelegateSubgoalParams']['properties']
-			for sel_key, sel_type in (('select_text', 'string'), ('select_occurrence', 'integer')):
+			for sel_key, sel_schema in (
+				('select_text', {'type': 'string', 'maxLength': 4000}),
+				('select_occurrence', {'type': 'integer'}),
+			):
 				assert sel_key not in schema['$defs']['DelegateSubgoalParams']['required']
 				sel_field = delegate_props.pop(sel_key)
-				assert sel_field['default'] is None and sel_field['anyOf'] == [{'type': sel_type}, {'type': 'null'}]
+				assert sel_field['default'] is None and sel_field['anyOf'] == [sel_schema, {'type': 'null'}]
 			# Account for the dedicated edit_rich_text atomic Planner action (added in V3.3).
 			assert 'EditRichTextParams' in schema['$defs']
 			schema['$defs'].pop('EditRichTextParams')

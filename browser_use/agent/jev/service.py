@@ -29,8 +29,9 @@ from browser_use.agent.jev.backends import (
 )
 from browser_use.agent.jev.checks import CheckGate
 from browser_use.agent.jev.context import EffectBasis, PlannerContext, observed_effect
-from browser_use.agent.jev.helpers import ModelHelpers
-from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, render_handback
+from browser_use.agent.jev.finish_evidence import FinishEvidence, answer_url_counts, required_answer_gap
+from browser_use.agent.jev.helpers import ModelHelpers, checked_finish_answer, has_finish_refs, scrub_finish_refs
+from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, finish_answer_prompt, render_handback
 from browser_use.agent.jev.research import Capture, CaptureStore, valid_evidence_ids
 from browser_use.agent.jev.snapshot import PageFrame, planner_outline
 from browser_use.agent.jev.trace import JevTrace
@@ -52,6 +53,7 @@ from browser_use.agent.jev.views import (
 	SUBGOAL_FIELD_LIMITS,
 	VISIBLE_TEXT_LIMIT,
 	ActionRecord,
+	AnswerFinishParams,
 	Candidate,
 	CandidateOmission,
 	CollectPageParams,
@@ -71,6 +73,7 @@ from browser_use.agent.jev.views import (
 	RichSourceDelegateParams,
 	ScrollEffect,
 	ScrollRegionParams,
+	SourceAnswerFinishParams,
 	SourceDelegateParams,
 	SourceFinishParams,
 	SourceProgressDelegateParams,
@@ -83,7 +86,7 @@ from browser_use.browser.session import BrowserSession
 from browser_use.browser.views import BrowserStateSummary
 from browser_use.dom.views import EnhancedDOMTreeNode
 from browser_use.llm.base import BaseChatModel
-from browser_use.llm.messages import BaseMessage, UserMessage
+from browser_use.llm.messages import BaseMessage, SystemMessage, UserMessage
 from browser_use.utils import collect_sensitive_data_values, get_browser_use_version, redact_sensitive_string
 
 if TYPE_CHECKING:
@@ -489,6 +492,16 @@ class JevExecutor:
 			if not layout:
 				raise ValueError('JEV_SKILLS requires aligned isolated mode without sensitive_data or a system override.')
 			self.skills = skill_runtime.SkillRuntime(self)
+		self._finish_answer = (
+			layout
+			and not settings.answer_prompt
+			and self.helpers.models['answer'] is agent.llm
+			and os.getenv('JEV_FINISH_ANSWER') == '1'
+		)
+		self._finish_evidence = FinishEvidence() if self._finish_answer else None
+		self._finish_gap_reviewed = False
+		self._truncated_finish_step: int | None = None
+		self._finish_task_start = 0
 		for model in self.helpers.models.values():
 			agent.token_cost_service.register_llm(model)
 		if settings.system1_llm is not None:
@@ -498,6 +511,7 @@ class JevExecutor:
 		self.trace.write(
 			'run_config',
 			execution_feedback=self.execution_feedback,
+			finish_answer=self._finish_answer,
 			finish_recovery=self.finish_recovery,
 			candidate_pipeline=settings.effective_candidate_pipeline,
 			candidate_pipeline_requested=settings.candidate_pipeline,
@@ -561,6 +575,11 @@ class JevExecutor:
 		self._budget_started = monotonic()
 		if self.skills:
 			self.skills.reset()
+		if self._finish_answer:
+			self._finish_evidence = FinishEvidence()
+			self._finish_gap_reviewed = False
+			self._truncated_finish_step = None
+			self._finish_task_start = self.step
 		if self.planner_context is not None:
 			self.planner_context = PlannerContext()
 			self._handback_message = None
@@ -619,10 +638,24 @@ class JevExecutor:
 		if role == 'planner':
 			self._planner_attempt += 1
 			kwargs.setdefault('attempt', self._planner_attempt)
+		if (
+			role == 'planner'
+			and self._finish_answer
+			and messages
+			and isinstance(messages[0], SystemMessage)
+			and isinstance(messages[0].content, str)
+		):
+			system = messages[0].model_copy(update={'content': finish_answer_prompt(messages[0].content)})
+			messages = [system, *messages[1:]]
 		if role == 'planner' and self.skills and not self.finish_only and messages and isinstance(messages[0].content, str):
 			system = messages[0].model_copy(update={'content': skill_runtime.planner_prompt(messages[0].content)})
 			messages = [system, *messages[1:]]
-		return await self.usage.invoke(self.step if step is None else step, role, llm, messages, **kwargs)
+		current = self.step if step is None else step
+		reply = await self.usage.invoke(current, role, llm, messages, **kwargs)
+		if role == 'planner' and self._finish_answer:
+			stop_reason = (getattr(reply, 'stop_reason', None) or '').lower().rsplit('.', 1)[-1]
+			self._truncated_finish_step = current if stop_reason in {'length', 'max_tokens'} else None
+		return reply
 
 	async def _invoke_system1(self, llm, messages, **kwargs):
 		return await self.invoke_llm('system1', llm, messages, **kwargs)
@@ -638,6 +671,8 @@ class JevExecutor:
 			self._delegate_base = delegate_model
 			delegate_model = skill_runtime.with_refs(delegate_model)
 		finish_model = SourceFinishParams if self.save_current else FinishParams
+		if self._finish_answer:
+			finish_model = SourceAnswerFinishParams if self.save_current else AnswerFinishParams
 		models = {
 			'delegate_subgoal': delegate_model,
 			'finish': finish_model,
@@ -670,7 +705,11 @@ class JevExecutor:
 			return await self.delegate(params, browser_session)
 
 		@registry.action(
-			'End the task. A separate helper writes the final answer from the saved pages and the history.',
+			(
+				'End the task with verified status and the final answer.'
+				if self._finish_answer
+				else 'End the task. A separate helper writes the final answer from the saved pages and the history.'
+			),
 			param_model=finish_model,
 			terminates_sequence=True,
 		)
@@ -728,6 +767,19 @@ class JevExecutor:
 				reason += '\nThe Planner did not state whether the collected evidence supports every requirement.'
 			if save_error:
 				reason += '\nThe current viewport was not saved.'
+			if success and isinstance(params, AnswerFinishParams) and self.step != self._truncated_finish_step:
+				field = required_answer_gap(self.agent.task, params.answer or '')
+				if field:
+					if not self._finish_gap_reviewed and not self.finish_only:
+						self._finish_gap_reviewed = True
+						self.trace.write('finish_gap', self.step, outcome='review_requested', field=field)
+						return ActionResult(
+							error=f'Incomplete answer: the task asks for {field}, and the answer says it is missing or unconfirmed. '
+							'Use complete alternatives you have seen, obtain the missing field, or finish with success=false. '
+							'This check runs once. Do not repeat the same unsuccessful lookup.'
+						)
+					success = False
+					self.trace.write('finish_gap', self.step, outcome='partial', field=field)
 			if reviewing:
 				self._failed_finish_basis = None
 				self.trace.write(
@@ -744,6 +796,7 @@ class JevExecutor:
 				success=success,
 				extracted_content=reason,
 				long_term_memory=f'Finished (success={success}): {reason}',
+				metadata={'finish_status': 'partial'} if self._finish_answer and not success else None,
 			)
 
 		if self.formatted_input:
@@ -835,17 +888,24 @@ class JevExecutor:
 		url, text = page
 		viewport = summary.jev_viewport or {}
 		links = viewport.get('links', [])
-		if any(
-			(r.scroll_start is None or r.step == self.step)
-			and r.url == url
-			and r.text == text
-			and r.links == rules.observed_link_pairs(links)
-			for r in self.captures.records[self._first_capture :]
-		):
+		observed_links = rules.observed_link_pairs(links)
+		saved = next(
+			(
+				r
+				for r in self.captures.records[self._first_capture :]
+				if (r.scroll_start is None or r.step == self.step) and (r.url, r.text, r.links) == (url, text, observed_links)
+			),
+			None,
+		)
+		if saved is not None:
+			if self._finish_evidence is not None:
+				self._finish_evidence.retained = self.step, saved.id
 			return None
 		record = self.captures.add(
 			None, self.step, {'url': url, 'title': summary.title, 'text': text, 'links': links}, summarize=False
 		)
+		if self._finish_evidence is not None:
+			self._finish_evidence.retained = self.step, record.id
 		self.trace.write(
 			'capture',
 			self.step,
@@ -1370,6 +1430,12 @@ class JevExecutor:
 		)
 		if context.experiment in ('outline', 'AB', 'Source'):
 			frame = planner_outline(frame, summary.dom_state.selector_map)
+		if self._finish_evidence is not None:
+			if document and self._routed_target == (self.step, document[0]):
+				links = (summary.jev_viewport or {}).get('links', [])
+				self._finish_evidence.prepare(self.step, frame, text, rules.observed_link_pairs(links))
+			else:
+				self._finish_evidence.pending = None
 		if self.skills and self.skills.opening:
 			request += '\n<task_skills>\n' + self.skills.opening + '\n</task_skills>\n'
 		return context.render(
@@ -2486,6 +2552,9 @@ class JevExecutor:
 		self._reviewed_click = None
 		self._routed_target = (self.step, agent.browser_session.agent_focus_target_id)
 		self._routed_observation = browser_state_summary
+		if self._finish_evidence is not None:
+			self._finish_evidence.pending = None
+			self._finish_evidence.retained = None
 		await self.usage.sync_other(self.step)
 		run = self.active_run
 		if not run:
@@ -2978,6 +3047,8 @@ class JevExecutor:
 			output = agent.state.last_model_output
 			if self.planner_context is not None:
 				self.planner_context.commit(output, results)
+			if self._finish_evidence is not None:
+				self._finish_evidence.commit()
 			executed_names: list[str] = []
 			for i, result in enumerate(results):
 				name = ''
@@ -3399,6 +3470,25 @@ class JevExecutor:
 			)
 		return dom_text, final_obs
 
+	def _trace_finish_urls(self, step: int, answer: str, records: Sequence[Capture]) -> None:
+		observed = {record.url for record in records}
+		observed.update(link['url'] for record in records for link in record.links)
+		for obs in self.observations:
+			if not obs.state_error and obs.step >= self._finish_task_start:
+				observed.add(obs.url)
+				observed.update(link['url'] for link in obs.links)
+		summary = self._routed_observation
+		if (
+			summary
+			and self._routed_target
+			and self._routed_target[0] == step
+			and not summary.state_error
+			and not summary.jev_alignment_drift
+		):
+			observed.add(summary.url)
+			observed.update(link['url'] for link in (summary.jev_viewport or {}).get('links', []))
+		self.trace.write('finish_answer_urls', step, **answer_url_counts(answer, observed))
+
 	async def finalize_if_done(self, agent: 'Agent'):
 		async with self._finalize_lock:
 			await self._finalize_current(agent)
@@ -3431,6 +3521,45 @@ class JevExecutor:
 			return
 		else:
 			return
+		evidence = self._finish_evidence if trigger == 'finish' else None
+		if evidence is not None:
+			finish = last['finish']
+			step = item.metadata.step_number
+			records = self.captures.records[self._first_capture :]
+			pages = {r.id: r.url for r in records}
+			links = {}
+			current = None
+			if has_finish_refs(finish.get('answer') or ''):
+				current = evidence.saved_current(records, step, save_requested=bool(finish.get('save_current')))
+				if self.save_current:
+					links = {key: link for r in records for key, link in r.answer_links().items()}
+			if step == self._truncated_finish_step:
+				direct, draft_route = None, 'truncated'
+			else:
+				direct, draft_route = checked_finish_answer(finish, pages, links, current)
+			self.trace.write('finish_answer', step, route=draft_route, partial=result.success is False)
+			if direct is not None or not result.success:
+				_, final_obs = self._build_final_browser_observation(agent, step, item.state.url)
+				if final_obs is not None:
+					self.final_browser_observation = final_obs
+				if direct is not None:
+					result.extracted_content = direct
+					self._trace_finish_urls(step, direct, records)
+				elif result.extracted_content:
+					result.extracted_content = scrub_finish_refs(result.extracted_content)
+				if agent.state.last_result and agent.state.last_result[-1].is_done:
+					agent.state.last_result[-1].extracted_content = result.extracted_content
+				self.finalized_step = step
+				self.trace.write(
+					'final_answer',
+					step,
+					trigger=trigger,
+					ok=True,
+					chars=len(result.extracted_content or ''),
+					error=None,
+					last_page_url=item.state.url,
+				)
+				return
 		await self._drain_summary_tasks(timeout=self._answer_time_left())
 		last_page = {'url': item.state.url, 'title': item.state.title, 'text': ''}
 		try:
@@ -3453,6 +3582,8 @@ class JevExecutor:
 		seen_urls = set()
 		remaining = 12_000
 		for obs in reversed(self.observations):
+			if evidence is not None and obs.step < self._finish_task_start:
+				break
 			if obs.state_error or not obs.visible_text or (url := rules.document_key(obs.url)) in seen_urls:
 				continue
 			text = obs.visible_text[: min(3_000, remaining)]
@@ -3461,7 +3592,9 @@ class JevExecutor:
 			remaining -= len(text)
 			if not remaining:
 				break
-		answer_records = self.captures.records[self._first_capture :] if self.save_current else self.captures.records
+		answer_records = (
+			self.captures.records[self._first_capture :] if self.save_current or evidence is not None else self.captures.records
+		)
 		payload = {
 			'original_goal': agent.task,
 			'collected_pages': [r.model_dump(include={'id', 'url', 'title', 'text', 'summary'}) for r in answer_records],
@@ -3493,12 +3626,30 @@ class JevExecutor:
 		answer_budget = asyncio.timeout(self._answer_time_left())
 		try:
 			async with answer_budget:
-				if answer_links:
+				if evidence is not None:
+					answer = await self.helpers.answer(payload, links=answer_links, single_attempt=True)
+					if current is None and has_finish_refs(answer):
+						current = evidence.saved_current(records, step, save_requested=bool(finish.get('save_current')))
+					direct, route = checked_finish_answer({'answer': answer}, pages, answer_links, current)
+					if direct is None:
+						raise ValueError(route)
+					result.extracted_content = direct
+					self._trace_finish_urls(step, direct, records)
+					if field := required_answer_gap(agent.task, direct):
+						result.success = False
+						result.metadata = dict(result.metadata or {}, finish_status='partial')
+						self.trace.write('finish_gap', step, outcome='partial_answer', field=field)
+				elif answer_links:
 					result.extracted_content = await self.helpers.answer(payload, links=answer_links)
 				else:
 					result.extracted_content = await self.helpers.answer(payload)
 		except Exception as exc:
-			if answer_budget.expired():
+			if evidence is not None:
+				error = 'time_budget' if answer_budget.expired() else type(exc).__name__
+				result.success = False
+				result.metadata = dict(result.metadata or {}, finish_status='partial')
+				result.extracted_content = f'{scrub_finish_refs(reason)}\nFinal answer could not be generated.'
+			elif answer_budget.expired():
 				error = 'time_budget'
 				result.extracted_content = reason
 			else:
@@ -3511,6 +3662,8 @@ class JevExecutor:
 		if agent.state.last_result and agent.state.last_result[-1].is_done:
 			agent.state.last_result[-1].extracted_content = result.extracted_content
 			agent.state.last_result[-1].success = result.success
+			if evidence is not None:
+				agent.state.last_result[-1].metadata = result.metadata
 		self.finalized_step = item.metadata.step_number
 		self.trace.write(
 			'final_answer',

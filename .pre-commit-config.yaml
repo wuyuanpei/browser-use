@@ -11,6 +11,8 @@ repos:
     rev: v2.4.1
     hooks:
       - id: codespell # See pyproject.toml for args
+        # Minified third-party bundles contain generated identifiers.
+        exclude: '^browser_use/benchmark/static/mirrors/[^/]+/vendor/[^/]+\.(min|prod)\.js$'
         additional_dependencies:
           - tomli
 

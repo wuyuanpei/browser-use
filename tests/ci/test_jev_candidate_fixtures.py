@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from browser_use.agent.jev.state import observe
 from browser_use.agent.jev.views import JevSettings
 from browser_use.benchmark import server
-from browser_use.benchmark.tasks import task_catalog
+from browser_use.benchmark.tasks import VERSION, task_catalog
 from tests.ci.jev_support import browser_eval, serve_page
 from tests.ci.jev_support import jev_browser as _jev_browser_fixture  # noqa: F401
 from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
@@ -84,7 +84,7 @@ def test_candidate_fixture_tasks_are_available_in_baseline_and_free_modes(monkey
 	monkeypatch.setattr(server, 'BrowserUseRun', open_run)
 	for task_id, (scenario, goal) in expected.items():
 		task = registered[task_id]
-		assert task['version'] == '2026-11-26.1'
+		assert task['version'] == VERSION
 		assert task['url'] == f'{server.ORIGIN}/fixture.html?scenario={scenario}'
 		assert task['goal'] == goal
 		server.command('reset', {'scenario': scenario, 'goal': goal})

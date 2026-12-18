@@ -302,7 +302,14 @@ class _BoundBrowser:
 	@staticmethod
 	def _evaluation_value(result: dict[str, Any]) -> Any:
 		if result.get('exceptionDetails'):
-			raise RuntimeError(f'Browser evaluation failed: {result["exceptionDetails"].get("text", "")}')
+			details = result['exceptionDetails']
+			text = details.get('text', '')
+			desc = (details.get('exception') or {}).get('description') or ''
+			line = details.get('lineNumber')
+			col = details.get('columnNumber')
+			loc = f' (line {line}, col {col})' if line is not None else ''
+			extra = f' | {desc}' if desc else ''
+			raise RuntimeError(f'Browser evaluation failed: {text}{loc}{extra}')
 		return result['result'].get('value')
 
 	async def _read_page(self, target: str) -> dict[str, Any]:
@@ -381,7 +388,10 @@ class BrowserUseRun:
 		record_dir: Path | None = None,
 		jev_artifact_dir: Path | None = None,
 		chrome: ChromeAttachment | None = None,
+		upload_files: list[str] | None = None,
 	):
+		# Only tasks that declare a packaged fixture may upload, and only that exact file.
+		self._upload_files = list(upload_files or [])
 		self._started = time.monotonic()
 		self._deadline = settings.deadline_monotonic
 		if self._deadline is None and settings.time_limit_seconds is not None:
@@ -599,9 +609,9 @@ class BrowserUseRun:
 		from browser_use.llm.exceptions import ModelOutputFormatError
 
 		self._check_cancelled()
-		upload_fixtures = []
+		upload_fixtures = self._upload_files
 		if self._chrome is not None:
-			browser = await self._chrome.begin_case(allow_fixture_upload=True)
+			browser = await self._chrome.begin_case(allow_fixture_upload=True, fixture_files=self._upload_files)
 			upload_fixtures = self._chrome.upload_fixtures()
 			mode = settings.execution_mode if settings.jev is not None and self._jev_dir is not None else 'direct'
 			tools = _attached_tools(self._chrome.excluded_tools, mode)

@@ -1,6 +1,8 @@
 # Browser Use 基线测试台
 
-测试台复用 Jev Ultrafast 的页面、110 条基线、批次和归档逻辑。页面以本机 Jev 8810 版本为参考，其前端对应源树 `8306149942e03c2ca9c97de7f645f57d74b79fc5`。用例分组取该页面的目录快照。原文件许可见 `LICENSE`。
+要将 Browser Use 或 BU×Jev 的结果交给 Ultron 判分，请看[完整使用指南](ULTRON_EVALUATION.md)，其中包含从已有批次生成输入清单的 PowerShell 示例。
+
+测试台复用 Jev Ultrafast 的页面、批次和归档逻辑。页面以本机 Jev 8810 版本为参考，其前端对应源树 `8306149942e03c2ca9c97de7f645f57d74b79fc5`。用例分组取该页面的目录快照。原文件许可见 `LICENSE`。
 
 从 Browser Use 仓库根目录启动。
 
@@ -76,4 +78,4 @@ $headers = @{ 'X-Demo-Token' = $token }
 
 可运行 `python -m browser_use.benchmark.reevaluate ATTEMPT_FOLDER` 复评历史归档。加上 `--prepare-only --output CONTEXT.json` 可以单独导出评估输入。
 
-公开用例 79、83 和 91 使用测试邮箱或测试收货信息。实际跑这三条用例时，可以将用例数据替换为专用测试账号的值。
+正式对标题 79、83 按题面收件人转发邮件，109 会发布知乎提问；运行这些题时请使用适合实际操作的评测账号。

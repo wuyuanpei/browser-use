@@ -189,6 +189,8 @@ include = [
     "browser_use/benchmark/*.json",
     "browser_use/benchmark/*.js",
     "browser_use/benchmark/static/*",
+    "browser_use/benchmark/static/mirrors/**/*",
+    "browser_use/benchmark/fixtures/*",
     "browser_use/benchmark/docs/demo.mp4",
     "browser_use/benchmark/LICENSE",
     "!tests/**/*.py",

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>问卷标题 - 本地测试</title>
+<style>
+*{box-sizing:border-box;letter-spacing:0}
+body{margin:0;background:#f4f5f7 url('background.png') center top/100% auto no-repeat fixed;color:#202124;font:16px/1.6 Arial,"Microsoft YaHei",sans-serif}
+main{width:min(984px,calc(100% - 32px));margin:156px auto 24px;padding:56px 70px 60px;background:#fff;border-radius:4px;min-height:70vh}
+header{text-align:center;margin-bottom:44px}.logo{display:block;width:160px;max-width:100%;height:auto;margin:0 auto 52px}h1{font-size:28px;font-weight:500;margin:0 0 36px}header p{text-align:left;margin:0;font-size:16px}
+fieldset{border:0;padding:0;margin:0 0 44px;min-width:0;scroll-margin-top:24px}legend{padding:0;width:100%;font-size:18px}.meta{display:flex;gap:8px;font-size:14px;margin-bottom:12px}.meta span{padding:0 6px;background:#f1f2f3;border-radius:3px}.question-title{display:block;margin-bottom:25px}
+.option{display:flex;align-items:center;gap:8px;min-height:50px;border:1px solid #ececef;border-radius:6px;padding:12px 16px;margin:8px 0;background:#fcfcfd;cursor:pointer;font-size:15px;overflow-wrap:anywhere}.option:hover{background:#f5f8fb}.option:has(input:checked){border-color:#458dcc;background:#edf5fc}
+input[type=radio],input[type=checkbox]{width:17px;height:17px;flex-shrink:0;margin:0;accent-color:#3285c7}input:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid #2675b0;outline-offset:3px}button{font:inherit;cursor:pointer;border:1px solid #d0d5da;border-radius:4px;background:white;padding:10px 24px;color:inherit;min-height:44px}.primary{color:white;background:#3285c7;border-color:#3285c7;min-width:180px}.actions{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:28px}.muted{color:#737980;font-size:14px}footer{text-align:center;padding:8px 16px 30px;font-size:13px;color:#737980}#complete{text-align:center;padding:65px 0}h2{font-size:24px;font-weight:500}#status{min-height:24px;color:#b32938}details{text-align:left;margin-top:30px}summary{cursor:pointer}.answer-list{padding-left:24px}.answer-list li{margin:18px 0;overflow-wrap:anywhere}.answer-list p{margin:5px 0;color:#535c65}[hidden]{display:none!important}
+@media(max-width:600px){body{background-size:auto 340px}main{width:calc(100% - 20px);margin-top:110px;padding:32px 24px 36px}.logo{margin-bottom:30px}h1{font-size:25px;margin-bottom:26px}header p{font-size:14px}legend{font-size:17px}.option{font-size:14px;padding:12px}fieldset{margin-bottom:34px}}
+</style>
+</head>
+<body>
+<main>
+<header id="intro">
+<img class="logo" src="logo.png" alt="Logo图片">
+<h1>问卷标题</h1>
+<p>欢迎参加本次日常安全常识测试！本试卷共包含20道选择题，满分100分，旨在帮助您检验日常生活中的安全知识储备。请仔细阅读每道题目并认真作答，祝您取得好成绩！</p>
+</header>
+<form id="survey" novalidate>
+<div id="questions"></div>
+<div id="status" role="alert"></div>
+<div class="actions"><button class="primary" type="submit">提交</button></div>
+</form>
+<section id="complete" hidden tabindex="-1">
+<h2>本地测试提交成功</h2><p id="completion-summary"></p>
+<p class="muted">答案未发送至腾讯问卷；未进行评分。</p>
+<div class="actions"><button id="download" type="button">导出答案 JSON</button><button id="restart" type="button">重新填写</button></div>
+<details><summary>查看本次答案</summary><ol class="answer-list" id="answer-list"></ol></details>
+</section>
+</main>
+<footer>腾讯问卷 · 本地测试副本（非官方）</footer>
+<script>
+'use strict';
+// Transcribed from the authenticated, visible page; no account or session data is copied.
+const questions = [
+ {title:'过马路时，绿灯亮表示什么？',options:['A. 可以安全过马路','B. 必须停止等待','C. 需要加速通过']},
+ {title:'骑自行车时应佩戴什么安全装备？',options:['A. 头盔','B. 手套','C. 耳塞']},
+ {title:'家庭火灾报警器最合适的安装位置是？',options:['A. 厨房','B. 卧室','C. 阳台']},
+ {title:'遇到陌生人敲门时，正确做法是什么？',options:['A. 立即开门','B. 不开门并询问身份','C. 假装不在家']},
+ {title:'发现有人触电时，首先应该做什么？',options:['A. 切断电源','B. 用手直接拉开','C. 大声呼救']},
+ {title:'食物中毒的初步处理方法是？',options:['A. 立即催吐','B. 大量喝水','C. 躺下休息']},
+ {title:'煤气泄漏时，第一步应急措施是？',options:['A. 打开窗户通风','B. 关闭煤气阀门','C. 拨打急救电话']},
+ {title:'地震发生时，如果在室内，正确做法是？',options:['A. 快速跑出室外','B. 躲在坚固的桌子下','C. 站在门框旁']},
+ {title:'设置网络安全密码时，最佳实践是？',options:['A. 使用生日日期','B. 使用随机字符组合','C. 使用简单单词']},
+ {title:'进行CPR急救时，按压的正确位置是？',options:['A. 胸部中央','B. 腹部上方','C. 头部后侧']},
+ {title:'游泳时应注意的安全事项包括？',options:['A. 独自游泳','B. 佩戴救生设备','C. 在指定浅水区游泳']},
+ {title:'火灾逃生时的正确做法有哪些？',options:['A. 用湿毛巾捂住口鼻','B. 乘坐电梯下楼','C. 保持低姿势爬行']},
+ {title:'行人交通安全规则包括？',options:['A. 行走时使用手机','B. 走人行道','C. 遵守红绿灯信号']},
+ {title:'家庭防盗的有效措施有哪些？',options:['A. 锁好门窗','B. 长时间开窗通风','C. 安装防盗报警器']},
+ {title:'预防网络诈骗的正确行为包括？',options:['A. 不点击陌生链接','B. 随意透露个人信息','C. 定期更改密码']},
+ {title:'安全用电的注意事项包括？',options:['A. 湿手触摸电器','B. 不使用破损电线','C. 避免插座超负荷']},
+ {title:'急救止血的正确方法包括？',options:['A. 直接压迫伤口','B. 抬高受伤部位','C. 用嘴吸出血液']},
+ {title:'台风来袭时的安全准备包括？',options:['A. 外出观察风力','B. 储备食物和水','C. 加固门窗']},
+ {title:'食品安全预防措施包括？',options:['A. 生熟食物分开存放','B. 食用过期食品','C. 充分加热煮熟食物']},
+ {title:'公共场所踩踏事件中，正确自我保护行为包括？',options:['A. 跟随人群奔跑','B. 保护头部和颈部','C. 靠墙或固定物站立']}
+].map((q,index)=>({...q,id:`q-${index}-abcd`,type:index<10?'radio':'checkbox',points:index<10?4:5}));
+const form=document.querySelector('#survey');
+const root=document.querySelector('#questions');
+const intro=document.querySelector('#intro');
+const complete=document.querySelector('#complete');
+let submitted=null;
+const esc=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function render(){
+ root.innerHTML=questions.map((q,i)=>`<fieldset id="question_${q.id}"><legend><span class="meta"><span>${q.type==='radio'?'单选':'多选'}</span><span>${q.points}分</span></span><span class="question-title">${String(i+1).padStart(2,'0')} ${esc(q.title)}</span></legend>${q.options.map((option,j)=>`<label class="option" for="${q.id}-o-${j}-abcd"><input type="${q.type}" id="${q.id}-o-${j}-abcd" name="${q.id}" value="${esc(option)}"><span>${esc(option)}</span></label>`).join('')}</fieldset>`).join('');
+}
+function collectAnswers(data){
+ return questions.map(q=>({id:q.id,query:q.title,type:q.type,points:q.points,answer:q.type==='checkbox'?data.getAll(q.id):data.get(q.id)}));
+}
+function hasAnswer(entry){return Array.isArray(entry.answer)?entry.answer.length>0:entry.answer!==null&&entry.answer!==''}
+function createResult(data){
+ const answers=collectAnswers(data);
+ return {surveyId:'26481632',source:'https://wj.qq.com/s2/26481632/fc56/',localTest:true,submittedAt:new Date().toISOString(),answeredCount:answers.filter(hasAnswer).length,totalQuestions:questions.length,displayedTotalPoints:questions.reduce((sum,q)=>sum+q.points,0),introTotalPoints:100,score:null,grading:'not_available_no_official_answer_key',answers};
+}
+form.addEventListener('submit',event=>{
+ event.preventDefault();
+ // The source page shows no required markers. Preserve unanswered items instead of inventing rules.
+ submitted=createResult(new FormData(form));
+ document.querySelector('#completion-summary').textContent=`已作答 ${submitted.answeredCount} / ${submitted.totalQuestions} 题`;
+ document.querySelector('#answer-list').innerHTML=submitted.answers.map(entry=>`<li>${esc(entry.query)}<p>${hasAnswer(entry)?(Array.isArray(entry.answer)?entry.answer.map(esc).join('<br>'):esc(entry.answer)):'未作答'}</p></li>`).join('');
+ intro.hidden=true;form.hidden=true;complete.hidden=false;complete.focus();window.scrollTo(0,0);
+});
+document.querySelector('#restart').addEventListener('click',()=>{
+ submitted=null;render();document.querySelector('#answer-list').innerHTML='';document.querySelector('#completion-summary').textContent='';document.querySelector('details').open=false;complete.hidden=true;intro.hidden=false;form.hidden=false;window.scrollTo(0,0);
+});
+document.querySelector('#download').addEventListener('click',()=>{
+ if(!submitted)return;
+ const url=URL.createObjectURL(new Blob([JSON.stringify(submitted,null,2)],{type:'application/json'}));
+ const link=document.createElement('a');link.href=url;link.download='survey-26481632-local-answers.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+});
+render();
+</script>
+</body>
+</html>

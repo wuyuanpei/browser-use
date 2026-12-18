@@ -769,8 +769,12 @@
       if (top + height < e.scrollHeight - 2) actions.push({...base, id:'region_down_' + base.node, kind:'scroll_region_down', delta:560});
     }
   }
+  const isHttpHref = e => {
+    try { return typeof e.href === 'string' && /^https?:$/.test(new URL(e.href, location.href).protocol); }
+    catch { return false; }
+  };
   const links = [...document.querySelectorAll('a[href]')].filter(e => visible(e) &&
-    exposed(e, e.getBoundingClientRect()) && /^https?:$/.test(new URL(e.href, location.href).protocol))
+    exposed(e, e.getBoundingClientRect()) && isHttpHref(e))
     .slice(0, 250).map((e, i) => ({id:'l' + (i + 1), node:identity(e), url:e.href, text:textPrefix(cleanName(name(e)), 300)}));
   // 标题可把完整可访问名称放在父级，文字子节点则对 AX 隐藏以免重复朗读。
   const namedText = new Map();

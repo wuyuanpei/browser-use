@@ -611,3 +611,67 @@ def test_trailing_action_handles_unicode_line_separators_in_events_jsonl(tmp_pat
 	trailing = ultron_export.trailing_action(folder, [], hashes)
 	assert trailing == (finish, True)
 	assert 'events.jsonl' in hashes
+
+
+def test_unified_review_uses_execution_date_and_isolates_old_judgments(tmp_path, monkeypatch):
+	import pytest
+
+	from browser_use.benchmark import ultron_evaluate
+
+	case = '73_xiaoyi_57_2_5'
+	uid = '57_2_5'
+	attempt = tmp_path / case / 'attempt-01'
+	write(attempt / 'trace.json', {'goal': 'actual goal', 'history': []})
+	(attempt / 'result.md').write_text('done')
+	write(
+		tmp_path / 'summary.json',
+		{'attempts': [{'task_id': case, 'repeat': 1, 'started_at': '2026-12-16T18:00:00Z', 'execution_elapsed_ms': 346000}]},
+	)
+	write(tmp_path / 'attempts.json', [{'case_id': case, 'attempt_dir': str(attempt)}])
+	(tmp_path / 'context.txt').write_text('stale date\nkeep')
+	(tmp_path / 'context_judge.txt').write_text('policy')
+	(tmp_path / 'judger').mkdir()
+	(tmp_path / 'judger/llm_client.py').touch()
+	(tmp_path / 'config.yaml').touch()
+	opts = ['--eval-dir', str(tmp_path)]
+	first = tmp_path / 'first'
+	ultron_evaluate.main([*opts, '--attempts', str(tmp_path / 'attempts.json'), '--out', str(first)])
+	day = '2026-12-17'
+	group = first / 'assessment' / day
+	assert read(group / 'query.json') == {'id': uid, 'task': 'actual goal'}
+	assert (group / 'context.txt').read_text(encoding='utf-8').endswith(day + '\nkeep')
+	assert not (first / 'verdicts.json').exists()
+	write(first / 'prepared' / uid / 'judge.json', {'status': 'failure'})
+	write(group / 'query_analysis.json', [{'task_id': uid, 'criteria': [{'key': 'a'}]}])
+	opts += [
+		'--prepared',
+		str(first / 'prepared'),
+		'--reuse',
+		str(first),
+		'--ids',
+		uid,
+		'--judge',
+		'--config',
+		str(tmp_path / 'config.yaml'),
+	]
+	models = {'a': {'status': 'success'}, 'b': {'status': 'partial'}}
+
+	def simulate(command, check, cwd):
+		target = cwd / 'assessment' / day
+		assert check and not (target / uid / 'judge.json').exists()
+		assert read(target / 'query_analysis.json') == read(group / 'query_analysis.json')
+		write(target / uid / 'judge.json', {'status': 'partial', 'models': models})
+
+	monkeypatch.setattr(ultron_evaluate.subprocess, 'run', simulate)
+	second = tmp_path / 'second'
+	ultron_evaluate.main([*opts, '--out', str(second)])
+	assert read(second / 'verdicts.json')[0]['effective_status'] == 'failure'
+	assert not (second / 'report').exists()
+	with pytest.raises(FileExistsError):
+		ultron_evaluate.main([*opts, '--out', str(second)])
+	models.pop('b')
+	with pytest.raises(ValueError, match='incomplete dual verdict'):
+		ultron_evaluate.main([*opts, '--out', str(tmp_path / 'missing')])
+	(tmp_path / 'context_judge.txt').write_text('changed')
+	with pytest.raises(ValueError, match='changed policy'):
+		ultron_evaluate.main([*opts, '--out', str(tmp_path / 'changed')])

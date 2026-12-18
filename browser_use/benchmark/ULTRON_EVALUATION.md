@@ -134,3 +134,21 @@ $Ultron = (Resolve-Path (Read-Host '输入 Ultron 已判分的 regroup_merge 目
 11 月 27 日已归档的 99 题结果为 **80 完全成功、2 部分成功、17 失败，82/99 = 82.83%**。
 
 历史 Phase 4 演练有专用入口：用 `--from-ours-cases <ours_cases.json> --ultron-trace <regroup_merge> --out <新目录>` 替换第 2 步的导出参数，再执行第 3、4 步。历史题面及判据日期差异记录在 manifest；该分数只用于回填核验。
+
+## 统一入口（新版 judger）
+
+使用含 judger/、context.txt、context_judge.txt 的 evaluation/judge 目录。已离线验证 UltronBrowserAgent evaluation 分支 71daa0ed。原分步入口仍可使用。
+
+```powershell
+# 只导出并按北京时间分组，不调用模型。每次使用新输出目录。
+& $Bu -m browser_use.benchmark.ultron_evaluate --attempts $InputFile --eval-dir $Eval --out "$Work/staged"
+
+# 以下命令会调用模型。复用已有导出，只评一个 Ultron ID。
+& $Bu -m browser_use.benchmark.ultron_evaluate --prepared "$Work/staged/prepared" --ids 57_2_5 --eval-dir $Eval --judge-python $JudgePy --config "$Eval/config.yaml" --judge --out "$Work/review"
+```
+
+第一条也可直接加第二条的评委参数和 --judge 完成导出、评测和汇总。只处理有轨迹的题，要求 summary.json 中有对应 started_at、trace.json 中有 goal。--ids 支持多个 ID。verdicts.json 保留原判和 345 秒规则后的结果。仅完整 99 题且未指定 --ids 时生成正式 report，沿用原可比性检查。
+
+- 配置使用 step1_llm 和两个 step3_*。密钥通过评测进程环境提供。--client 可指定可信的兼容流式 llm_client.py，输出上限由配置的 max_tokens 决定。复现原流式环境时显式设置为 16384。--policy-dir 可单独指定上下文文件所在目录。
+- 每个执行日使用独立 query.json 和评分标准。context.txt 第一行按执行日期替换，context_judge.txt 原样保留。默认重新生成标准。追加 --reuse "$Work/review" 可复用上次同日、同题面、同上下文的标准，只跑 Step 3。旧判决不会复制。
+- inputs.json 记录代码、输入和配置摘要，evidence.json 记录评分产物摘要。双评委沿用外部 judger 合并逻辑。缺判、解析失败或评委数异常时停止汇总。

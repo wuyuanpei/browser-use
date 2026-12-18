@@ -417,6 +417,7 @@ def test_only_aligned_matching_viewports_can_be_saved(tmp_path):
 	from types import SimpleNamespace
 	from unittest.mock import Mock
 
+	from browser_use.agent.jev.finish_evidence import FinishEvidence
 	from browser_use.agent.jev.research import CaptureStore
 	from browser_use.agent.jev.service import JevExecutor
 
@@ -436,6 +437,7 @@ def test_only_aligned_matching_viewports_can_be_saved(tmp_path):
 		_routed_target=(1, 'tab'),
 		step=2,
 		_first_capture=0,
+		_finish_evidence=FinishEvidence(),
 		captures=CaptureStore(tmp_path, 'test'),
 		trace=SimpleNamespace(write=lambda *args, **kwargs: None),
 	)
@@ -447,10 +449,12 @@ def test_only_aligned_matching_viewports_can_be_saved(tmp_path):
 	frame.url = url + '/changed'
 	assert JevExecutor._retain_viewport(executor)
 	assert executor.captures.records == []
+	assert executor._finish_evidence.retained is None
 	frame.url = url
 	assert JevExecutor._retain_viewport(executor) is None
 	assert JevExecutor._retain_viewport(executor) is None
 	assert len(executor.captures.records) == 1
+	assert executor._finish_evidence.retained == (2, executor.captures.records[0].id)
 
 
 def test_source_and_rich_body_schemas_stay_local_to_opted_in_agents(httpserver, tmp_path, monkeypatch):

@@ -169,7 +169,7 @@ def test_tool_examples_and_prescribed_html():
 		assert '"format":"rich"' not in guide and '<strong>' not in guide
 		assert 'display text' in guide and 'edit_rich_text' in guide
 		assert 'skill_element select_text' not in guide and 'source_body' not in guide
-	assert set(Element.model_json_schema()['properties']['operation']['enum']) == {'read_structure', 'hover'}
+	assert set(Element.model_json_schema()['properties']['operation']['enum']) == {'select_text', 'read_structure', 'hover'}
 	assert invented_markup('<table><tr><td>A</td></tr></table>', 'insert a table')
 	assert not invented_markup('2 < 4 > 1', 'example')
 	assert not invented_markup('<b>test</b>', 'Show the source <b>test</b> literally.')
@@ -343,7 +343,8 @@ async def test_rich_editor_skill_wire_contract(tmp_path, monkeypatch, pilot):
 
 	# The PR bridge selects before accepting the delegated toolbar stage.
 	_, obs = observation()
-	selection = AsyncMock(return_value=rich_text.RichTextSelectResult(ok=True, selected_text='Example'))
+	phrase = 'Example' * 50
+	selection = AsyncMock(return_value=rich_text.RichTextSelectResult(ok=True, selected_text=phrase))
 	monkeypatch.setattr(rich_text, 'select_rich_text_substring', selection)
 	monkeypatch.setattr(ex, '_fresh_rich_text_context', AsyncMock(return_value=(summary, obs, None)))
 	tool = tools['delegate_subgoal']
@@ -351,7 +352,7 @@ async def test_rich_editor_skill_wire_contract(tmp_path, monkeypatch, pilot):
 		objective='Apply toolbar link',
 		completion='Target destination is visible',
 		reason='Readback rejected the inline link',
-		select_text='Example',
+		select_text=phrase,
 		select_occurrence=2,
 		requires_action=True,
 		skill_refs=['zhihu#4'],
@@ -359,12 +360,12 @@ async def test_rich_editor_skill_wire_contract(tmp_path, monkeypatch, pilot):
 	assert not (await tool.function(params=params, browser_session=stub)).error
 	selection.assert_awaited_once()
 	assert selection.await_args is not None
-	assert selection.await_args.args[3] == 'Example' and selection.await_args.kwargs['occurrence'] == 2
+	assert selection.await_args.args[3] == phrase and selection.await_args.kwargs['occurrence'] == 2
 	run = ex.active_run
 	assert run is not None
 	run.skill_context = ex.skills.stage(run, obs)
 	state = build_state(obs, run, agent.task, [], None)['current_subgoal']
-	assert state['selected_text'] == 'Example' and list(state['skill_context']) == ['zhihu#4']
+	assert state['selected_text'] == phrase and list(state['skill_context']) == ['zhihu#4']
 
 	assert isinstance(reply.completion, AgentOutput)
 	finish_values = reply.completion.action[0].model_dump(exclude_unset=True)['finish']

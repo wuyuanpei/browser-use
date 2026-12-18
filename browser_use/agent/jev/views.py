@@ -48,7 +48,6 @@ SUBGOAL_FIELD_LIMITS = {
 	'inputs': 1_000,
 	'review_note': 300,
 	'screenshot_reason': 300,
-	'select_text': 300,
 }
 DEFAULT_SCREENSHOT_REASON = 'Planner requested the image without a specific reason.'
 
@@ -257,6 +256,7 @@ class DelegateSubgoalParams(JevModel):
 	)
 	select_text: str | None = Field(
 		default=None,
+		max_length=4000,
 		description='Optional exact substring inside the visible rich-text editor to select before System1 starts, for toolbar/bubble-menu/link-modal formatting of existing or stripped styles.',
 	)
 	select_occurrence: int | None = Field(

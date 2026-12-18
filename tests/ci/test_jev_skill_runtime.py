@@ -284,6 +284,34 @@ async def test_session_scope_and_navigation(httpserver, tmp_path, monkeypatch):
 	await ex.aclose()
 
 
+async def test_indexed_selection_uses_requested_editor(jev_browser, httpserver, tmp_path, monkeypatch):
+	monkeypatch.setenv('JEV_SKILLS', '1')
+	agent = make_agent('Select a phrase in the second editor', [], settings(httpserver, tmp_path), browser_session=jev_browser)
+	phrase = 'x' * 301
+	url = serve_page(
+		httpserver,
+		'/two-editors',
+		f'<div contenteditable="true" id="first">{phrase}</div><div contenteditable="true" id="second">{phrase}</div>',
+	)
+	await jev_browser.navigate_to(url)
+	ex = agent._jev
+	assert ex is not None
+	try:
+		await browser_eval(jev_browser, 'document.getElementById("first").focus()')
+		page = await ex.capture_browser_state(include_recent_events=False)
+		ex._routed_target = (ex.step, jev_browser.agent_focus_target_id)
+		ex._routed_observation = page
+		index = next(i for i, n in page.dom_state.selector_map.items() if n.attributes.get('id') == 'second')
+		tool = agent.tools.registry.registry.actions['skill_element']
+		params = Element(index=index, operation='select_text', phrase=phrase)
+		result = await tool.function(params=params, browser_session=jev_browser)
+		assert not result.error
+		assert await browser_eval(jev_browser, 'window.getSelection().anchorNode.parentElement.id') == 'second'
+		assert await browser_eval(jev_browser, 'String(window.getSelection())') == phrase
+	finally:
+		await ex.aclose()
+
+
 async def test_editor_operations(jev_browser, httpserver, tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_SKILLS', '1')
 	agent = make_agent('Inspect', [], settings(httpserver, tmp_path), browser_session=jev_browser)

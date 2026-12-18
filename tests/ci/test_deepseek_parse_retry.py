@@ -109,6 +109,7 @@ async def test_structured_routing(monkeypatch, explicit_json, tools, expect_json
 		response_format={'type': 'json_object'} if explicit_json else None,
 	)
 	assert reply.completion.value == 7 and reply.usage and reply.usage.total_tokens == 12
+	assert reply.stop_reason == ('stop' if expect_json else 'tool_calls')
 	create.assert_awaited_once()
 	(call,) = create.await_args_list
 	request = call.kwargs
@@ -116,6 +117,20 @@ async def test_structured_routing(monkeypatch, explicit_json, tools, expect_json
 		assert request['response_format'] == {'type': 'json_object'} and 'tools' not in request
 	else:
 		assert request['tools'][0]['function']['name'] == 'Answer' and 'response_format' not in request
+
+
+@pytest.mark.parametrize('mode', ['text', 'salvaged', 'tool', 'json'])
+async def test_valid_response_preserves_provider_truncation_status(monkeypatch, mode):
+	raw = '{"value":7}'
+	model, create = model_with(monkeypatch, [response(raw, json_mode=mode != 'tool', reason='length')])
+	reply = await model.ainvoke(
+		[],
+		output_format=None if mode == 'text' else Answer,
+		response_format={'type': 'json_object'} if mode == 'json' else None,
+	)
+	assert reply.stop_reason == 'length'
+	assert reply.completion == (raw if mode == 'text' else Answer(value=7))
+	create.assert_awaited_once()
 
 
 @pytest.mark.parametrize('case', ['empty_content', 'missing_tools', 'rate_limit', 'connection'])

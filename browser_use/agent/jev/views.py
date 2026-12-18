@@ -412,6 +412,17 @@ class SourceFinishParams(FinishParams):
 	save_current: bool = Field(default=False, description='Save the current viewport as evidence for the answer.')
 
 
+class AnswerFinishParams(FinishParams):
+	answer: str | None = Field(default=None, description='Final user-facing response, omit if original evidence needs review.')
+	refs: list[str] | None = Field(
+		default=None, description='Optional capture IDs for placeholders, e.g. p1 or current for a saved current view.'
+	)
+
+
+class SourceAnswerFinishParams(SourceFinishParams, AnswerFinishParams):
+	pass
+
+
 class ScrollRegionParams(JevModel):
 	key: str
 	down: bool

@@ -213,6 +213,67 @@ def test_covered_native_select_uses_only_observed_selection():
 	assert not components.covered_fields(dom)
 
 
+def test_native_table_and_select_preserve_field_identity_without_matrix_answer():
+	def node(tag, *children, text=''):
+		items = list(children)
+		if text:
+			items.append(_make_node(node_id=8, tag_name='#text', node_type=NodeType.TEXT_NODE, node_value=text))
+		parent = _make_node(node_id=5, tag_name=tag, children=items)
+		for child in items:
+			child.parent_node = parent
+		return parent
+
+	field = node('select')
+	node(
+		'table',
+		node('tr', node('th', text='Employee'), node('th', text='Dept')),
+		node('tr', node('th', text='Lee'), node('td', field)),
+	)
+	context = {'table_row': 'Lee', 'table_column': 'Dept'}
+	assert components.relations({21: field})[21] == context
+	option = Candidate(key='21:2', index=21, kind='option', name='Sales', role='option', value='Sales', states={'selected': True})
+	other = option.model_copy(update={'key': '22:1', 'index': 22, 'context': context})
+	questions = {
+		'operation': {'instructions': 'Choose', 'criteria': {'SELECT': {'current_targets': [option.element(), other.element()]}}},
+		'select_target': {'instructions': 'Choose', 'criteria': {c.key: c.criterion() for c in (option, other)}},
+	}
+	state = {'page': {}, 'current_subgoal': {}}
+	wire = components.compact_questions(state, questions, {21: {'item': 'Employee Sam'}})
+	details = wire['select_target']['criteria']
+	assert 'item="Employee Sam"' in details['21:2'] and 'item=' not in details['22:1']
+	assert 'row="Lee" col="Dept" value="Sales" selected=true' in details['22:1']
+	assert '"Lee"="Dept"' not in state['page'].get('observed_values', [])
+
+
+def test_optional_summaries_do_not_displace_candidates_or_change_the_previous_request():
+	from browser_use.agent.jev import decision
+
+	control = Candidate(
+		key='1',
+		index=1,
+		kind='element',
+		role='button',
+		name='Save',
+		states={'pressed': True},
+		context={'item_position': '1 of 2', 'nearby_text': 'Book A'},
+	)
+	questions = {
+		'operation': {'instructions': 'Choose', 'criteria': {'CLICK': {'current_targets': [control.element()]}}},
+		'click_target': {'instructions': 'Choose', 'criteria': {'1': control.criterion()}},
+	}
+	shared = {'page': {}, 'current_subgoal': {}}
+	wire = components.compact_questions(shared, questions, {})
+	shared['page']['covered_fields'] = ['name="Example" value="abc" actionable=false']
+	before = deepcopy((shared, wire))
+	trimmed = deepcopy(wire)
+	del trimmed['operation']['criteria']['CLICK']['item_states']
+	limit = decision.request_size({'page': {}, 'current_subgoal': {}}, trimmed, 'jev-latest')
+	state, request, size = components.fit_request(shared, wire, 'jev-latest', False, limit)
+	assert size == limit and request == trimmed and state['page'] == {}
+	assert (shared, wire) == before
+	assert components.fit_request(shared, wire, 'jev-latest', False, 10_000)[:2] == before
+
+
 def test_grid_axes_do_not_guess_on_spans():
 	def node(role, children=(), text=''):
 		nodes = list(children)
@@ -276,6 +337,7 @@ def test_compact_non_element_targets_retain_identity_and_destination():
 	assert 'selected=false' in wire['select_target']['criteria']['21:2']
 	assert 'Messages' in wire['scroll_down_target']['criteria']['region:18']
 	assert 'whole page' in wire['scroll_up_target']['criteria']['page']
+	assert FakeJev.field('page', wire['scroll_up_target']['criteria']['page'], 'role') == 'page'
 
 
 async def test_covered_input_returns_to_targets_when_overlay_is_dismissed(jev_browser, httpserver, tmp_path, monkeypatch):

@@ -1233,6 +1233,35 @@ def test_workbench_archives_candidates_and_offscreen_omissions(httpserver, https
 		run.close()
 
 
+def test_compact_ledger_restores_names_roles_and_context(tmp_path):
+	from browser_use.benchmark.ledger import decision_rows
+
+	context = {'table_row': 'Writing "A"', 'table_column': 'Strong', 'section': 'Skills'}
+	criteria = {
+		'1': 'radio row="Writing \\"A\\"" col="Strong" value="on" checked=true section="@" xywh=4,5,6,7',
+		'2': 'button "Save" nearby_text="Book 2" item_position="2 of 3"',
+		'3': 'textbox "City" placeholder="Region" value="private" readonly=false',
+		'4': {'element': '[4] button "Old"', 'role': 'button', 'context': {'group': 'Legacy'}},
+	}
+	call = {
+		'id': 1,
+		'kind': 'jev',
+		'bu_step': 1,
+		'request': {'state': {'page': {'section=@': 'Skills'}}, 'questions': {'click_target': {'criteria': criteria}}},
+		'response': {'answers': {'click_target': {'choice': '1', 'probabilities': {'1': 0.7, '2': 0.2, '3': 0.1, '4': 0}}}},
+	}
+	event = {'event': 'system1_decision', 'run_id': 'sg1', 'step': 1, 'operation': 'CLICK'}
+	(tmp_path / 'events.jsonl').write_text(json.dumps({'event': 'model_start', 'call': call}), encoding='utf-8')
+	(tmp_path / 'jev_trace.jsonl').write_text(json.dumps(event), encoding='utf-8')
+	[row] = decision_rows(tmp_path)
+	assert row.selected_target == {'key': '1', 'name': '', 'role': 'radio', 'context': context, 'probability': 0.7}
+	selected, button, field, old = row.top_candidates_by_question['click_target']
+	assert selected == row.selected_target
+	assert button['name'] == 'Save' and button['context'] == {'nearby_text': 'Book 2', 'item_position': '2 of 3'}
+	assert field['name'] == 'City' and field['context'] == {} and 'private' not in str(field)
+	assert old['name'] == 'Old' and old['context'] == {'group': 'Legacy'}
+
+
 def test_workbench_decision_ledger_matches_the_archived_decisions(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
 	from browser_use.benchmark.ledger import decision_rows, write_ledger
 

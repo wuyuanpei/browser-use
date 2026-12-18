@@ -253,6 +253,8 @@ class FakeJev:
 		if field == 'element':
 			return detail if detail.startswith(f'[{key}] ') else f'[{key}] {detail}'
 		if field == 'role':
+			if key == 'page':
+				return 'page'
 			return 'tab' if key.startswith('tab:') else detail.partition(' ')[0]
 		_, sep, value = detail.partition(f' {field}=')
 		return str(json.JSONDecoder().raw_decode(value)[0]) if sep else ''

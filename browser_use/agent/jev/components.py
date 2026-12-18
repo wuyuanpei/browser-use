@@ -73,6 +73,10 @@ def relations(nodes: dict[int, EnhancedDOMTreeNode], *, controls: Iterable[Candi
 				break
 			path.append(ancestor)
 		info = {}
+		# The first Planner turn has a DOM but no Jev candidates yet.
+		if control is None and any(a.tag_name in ('td', 'th') for a in path):
+			context, _, _ = state._context(node)
+			info.update({k: context[k] for k in ('table_row', 'table_column') if k in context})
 		group = next((a for a in path if _role(a) in ('group', 'fieldset', 'form')), None)
 		if group is not None:
 			legend = next((a for a in group.children if a.tag_name == 'legend'), None)
@@ -208,6 +212,28 @@ def add_covered_state(shared: dict, questions: dict, model: str | None, image: b
 			del shared['page']['covered_fields']
 
 
+def fit_request(shared: dict, questions: dict, model: str | None, image: bool, limit: int) -> tuple[dict, dict, int]:
+	"""Drop optional summaries before reducing the target set. A retry must not mutate the first recorded request."""
+	size = decision.request_size(shared, questions, model, with_image=image)
+	if size <= limit:
+		return shared, questions, size
+	page = shared['page']
+	operation = questions['operation']
+	options = operation['criteria']
+	click = options.get('CLICK')
+	if 'covered_fields' in page or 'observed_values' in page:
+		page = dict(page)
+		page.pop('covered_fields', None)
+		page.pop('observed_values', None)
+		shared = {**shared, 'page': page}
+	if isinstance(click, dict) and 'item_states' in click:
+		click = dict(click)
+		del click['item_states']
+		options = {**options, 'CLICK': click}
+		questions = {**questions, 'operation': {**operation, 'criteria': options}}
+	return shared, questions, decision.request_size(shared, questions, model, with_image=image)
+
+
 def planner_dom(
 	dom: SerializedDOMState, attrs: list[str] | None, image_src: bool, hints: ComponentRendering | dict[int, str]
 ) -> str:
@@ -304,7 +330,9 @@ def compact_questions(shared: dict, original: dict, facts: dict[int, dict[str, s
 			continue
 		for key, v in q['criteria'].items():
 			ctx = dict(v.get('context', {}))
-			for k, value in facts.get(int(key) if key.isdecimal() else -1, {}).items():
+			# Native SELECT keys are <field index>:<option number>; only the field owns DOM relations.
+			owner = key.partition(':')[0] if name == 'select_target' else key
+			for k, value in facts.get(int(owner) if owner.isdecimal() else -1, {}).items():
 				if k == 'item' and ('nearby_text' in ctx or 'table_row' in ctx):
 					continue
 				ctx.setdefault(k, value)
@@ -313,8 +341,8 @@ def compact_questions(shared: dict, original: dict, facts: dict[int, dict[str, s
 				continue
 			seen.add(key)
 			st = v.get('states', {})
-			if 'table_row' in ctx and 'table_column' in ctx:
-				if st.get('checked') or st.get('selected'):
+			if v['role'] in ('radio', 'checkbox') and 'table_row' in ctx and 'table_column' in ctx:
+				if st.get('checked'):
 					status.append(_quote(ctx['table_row']) + '=' + _quote(ctx['table_column']))
 			elif key in fields:
 				if v.get('current_value'):

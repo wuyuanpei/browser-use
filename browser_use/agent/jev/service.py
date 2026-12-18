@@ -1602,10 +1602,13 @@ class JevExecutor:
 		)
 		model = self.settings.jev_model if self.backend.name == 'jev' else None
 		wire = components.compact_questions(system_state, questions, self.component_facts) if self.input_views.jev else None
-		if wire and self.covered_fields:
+		if wire:
 			limit = min(MAX_REQUEST_CHARS, _VISION_REQUEST_CHAR_BUDGET) if image else MAX_REQUEST_CHARS
-			components.add_covered_state(system_state, wire, model, image is not None, self.covered_fields, limit)
-		request_chars = decision.request_size(system_state, wire or questions, model, with_image=image is not None)
+			if self.covered_fields:
+				components.add_covered_state(system_state, wire, model, image is not None, self.covered_fields, limit)
+			system_state, wire, request_chars = components.fit_request(system_state, wire, model, image is not None, limit)
+		else:
+			request_chars = decision.request_size(system_state, questions, model, with_image=image is not None)
 		counts = {name: len(q['criteria']) for name, q in questions.items() if name != 'operation' and q['type'] == 'choice'}
 		observed_counts = {op.lower() + '_target': len(obs.candidates[op]) for op in selected_targets}
 		if pruning_stats['before']:
@@ -1898,7 +1901,9 @@ class JevExecutor:
 			reviewed_clicks, aliases = await self._focus_click_review(summary, obs, reply, retry_questions)
 		# Focused review adds pointer evidence and changes the candidate set. Only ordinary retries reuse the wire view.
 		wire = reconsider(request.wire_questions) if request.wire_questions and not reviewed_clicks else None
-		size = decision.request_size(request.state, wire or retry_questions, request.model, with_image=request.image is not None)
+		retry_state, payload, size = components.fit_request(
+			request.state, wire or retry_questions, request.model, request.image is not None, MAX_REQUEST_CHARS
+		)
 		if size > MAX_REQUEST_CHARS:
 			return None
 		self._confidence_rechecked.add(state.evidence_key(obs))
@@ -1909,7 +1914,9 @@ class JevExecutor:
 			'candidate_counts': {name: len(q['criteria']) for name, q in retry_questions.items() if name != 'operation'},
 			**({'click_review_aliases': aliases} if reviewed_clicks else {}),
 		}
-		retry = replace(request, questions=retry_questions, stats=retry_stats, wire_questions=wire)
+		retry = replace(
+			request, state=retry_state, questions=retry_questions, stats=retry_stats, wire_questions=payload if wire else None
+		)
 		request.stats['outcome'] = 'recheck'
 		self._record_decision(request, reply)
 		retry_reply = await self._ask_once(retry)

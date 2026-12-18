@@ -1054,16 +1054,23 @@ class JevExecutor:
 			return await state.read_visible_text(browser, include_regions=False)
 		return await state.read_visible_text(browser)
 
+	def _wrap_up_seconds(self) -> float:
+		return max(self.settings.wrap_up_seconds, self.settings.answer_reserve_seconds)
+
 	def _time_remaining(self) -> float | None:
 		budget = self.settings.time_budget_seconds
 		return None if budget is None else max(0, budget - (monotonic() - self._budget_started))
 
-	def _time_budget_message(self) -> UserMessage | None:
+	def _update_time_budget(self) -> float | None:
 		remaining = self._time_remaining()
+		if remaining is not None:
+			self.finish_only |= remaining <= self._wrap_up_seconds()
+		return remaining
+
+	def _time_budget_message(self, remaining: float | None) -> UserMessage | None:
 		if remaining is None:
 			return None
-		wrap_up = max(self.settings.wrap_up_seconds, self.settings.answer_reserve_seconds)
-		self.finish_only |= remaining <= wrap_up
+		wrap_up = self._wrap_up_seconds()
 		terminal_action = 'finish' if self.settings.mode == 'isolated' else 'done'
 		return UserMessage(
 			content=(
@@ -1140,9 +1147,10 @@ class JevExecutor:
 			)
 		if page and (visit := self._stalled_pages.get(rules.document_key(page[0]))) and visit[0] >= 3:
 			messages.append(UserMessage(content=f'Previous handback on this page: {visit[1]}'))
-		if (budget_message := self._time_budget_message()) is not None:
-			messages.append(budget_message)
+		remaining = self._update_time_budget()
 		if self.finish_only:
+			if (budget_message := self._time_budget_message(remaining)) is not None:
+				messages.append(budget_message)
 			terminal_action = 'finish' if self.settings.mode == 'isolated' else 'done'
 			messages.append(
 				UserMessage(
@@ -1270,7 +1278,7 @@ class JevExecutor:
 
 	def _precheck(self, run: SubgoalRun, obs: Observation) -> Stop | None:
 		remaining = self._time_remaining()
-		if remaining is not None and remaining <= max(self.settings.wrap_up_seconds, self.settings.answer_reserve_seconds):
+		if remaining is not None and remaining <= self._wrap_up_seconds():
 			return 'time_budget', 'The time budget is almost used up. Return the supported result now.'
 		if self.finish_only:
 			return 'step_limit', 'The run reached its step limit or its failure limit. Call finish now.'

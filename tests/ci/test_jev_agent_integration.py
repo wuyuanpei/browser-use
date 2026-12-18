@@ -593,3 +593,40 @@ async def test_off_uses_native_done_without_jev_trace(httpserver: HTTPServer, tm
 	assert history.is_successful() and history.final_result() == 'Native hello'
 	assert all(h.metadata.decision_source == 'llm' for h in history.history if h.metadata)
 	assert not path.exists()
+
+
+@pytest.mark.parametrize(('mode', 'terminal'), [('isolated', 'finish'), ('collaborative', 'done')])
+@pytest.mark.parametrize(
+	('remaining', 'reserve', 'forced', 'terminal_only'),
+	[
+		(None, 25, False, False),
+		(None, 25, True, True),
+		(200, 25, True, True),
+		(60.1, 25, False, False),
+		(60, 25, False, True),
+		(42, 25, False, True),
+		(85.1, 85, False, False),
+		(85, 85, False, True),
+	],
+)
+def test_planner_budget_messages_and_actions(tmp_path, monkeypatch, mode, terminal, remaining, reserve, forced, terminal_only):
+	settings = JevSettings(
+		jev_api_key='local-test',
+		mode=mode,
+		time_budget_seconds=345 if remaining is not None else None,
+		answer_reserve_seconds=reserve,
+		trace_path=tmp_path / 'trace.jsonl',
+	)
+	agent = make_agent('Inspect the page', [], settings)
+	executor = agent._jev
+	assert executor is not None
+	monkeypatch.setattr(executor, '_time_remaining', lambda: remaining)
+	executor.finish_only = forced
+	messages = executor._planner().context_messages
+	actions = action_names(agent._planner_output_format())
+	assert any('<time_budget>' in str(m.content) for m in messages) == (terminal_only and remaining is not None)
+	assert any(f'Only the {terminal} action is valid' in str(m.content) for m in messages) == terminal_only
+	if terminal_only:
+		assert actions == {terminal}
+	else:
+		assert {'delegate_subgoal', terminal} <= actions

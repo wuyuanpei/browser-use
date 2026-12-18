@@ -820,7 +820,11 @@ class JevExecutor:
 		):
 			return None
 		record = self.captures.add(
-			None, self.step, {'url': url, 'title': summary.title, 'text': text, 'links': links}, summarize=False
+			None,
+			self.step,
+			{'url': url, 'title': summary.title, 'text': text, 'links': links},
+			summarize=False,
+			observation=self.last_observation,
 		)
 		self.trace.write(
 			'capture',

@@ -1,7 +1,7 @@
 """Store original viewport captures before asking the summary model."""
 
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Collection
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from browser_use.agent.jev.rules import content_lines, document_key, http_url, observed_link_pairs
 from browser_use.agent.jev.views import NEW_TEXT_MAX_CHARS, PAGE_TEXT_LIMIT, Observation, SourceProgressDelegateParams, SubgoalRun
@@ -35,14 +35,52 @@ class Capture(BaseModel):
 	summary_status: Literal['pending', 'ok', 'failed', 'skipped'] = 'pending'
 	summary_error: str | None = None
 	scroll_start: int | None = None
+	link_titles: dict[str, str] = Field(default_factory=dict, exclude_if=lambda titles: not titles)
+
+	def recover_link_titles(self, obs: Observation) -> None:
+		"""Bind a card's visible heading to its saved URL using the same observation's link candidates."""
+		if not self.links:
+			return
+		lines = Counter(line.strip() for line in self.text.splitlines())
+		urls: dict[str, set[str]] = defaultdict(set)
+		titles: dict[str, set[str]] = defaultdict(set)
+		for candidate in obs.candidates.get('CLICK', []):
+			if candidate.kind != 'element' or candidate.role != 'link' or not candidate.href:
+				continue
+			name, href = candidate.name, candidate.href
+			# Candidate labels and hrefs may have been truncated at these limits.
+			if name and lines[name] == 1:
+				urls[name].add(href)
+				if len(name) < 120 and len(href) < 200:
+					titles[href].add(name)
+		if not titles:
+			return
+		for link in self.links:
+			urls[link['text']].add(link['url'])
+		counts = Counter(link['url'] for link in self.links)
+		for i, link in enumerate(self.links, 1):
+			url, label = link['url'], link['text']
+			if counts[url] != 1 or len(titles[url]) != 1 or lines[label]:
+				continue
+			title = next(iter(titles[url]))
+			if urls[title] == {url} and label.startswith(title + ' '):
+				self.link_titles[f'{self.id}.{i}'] = title
+		# Apply the same URL and label checks before exposing a reference to either consumer.
+		if self.link_titles:
+			valid = self.answer_links()
+			self.link_titles = {key: title for key, title in self.link_titles.items() if key in valid}
 
 	def answer_links(self) -> dict[str, dict[str, str]]:
 		"""Index unambiguous visible link labels within this capture. Never guess a URL from nearby text."""
 		lines = Counter(line.strip() for line in self.text.splitlines())
-		labels = Counter(link['text'] for link in self.links)
+		links = {f'{self.id}.{i}': link for i, link in enumerate(self.links, 1)}
+		for key, link in links.items():
+			if title := self.link_titles.get(key):
+				links[key] = {'text': title, 'url': link['url']}
+		labels = Counter(link['text'] for link in links.values())
 		return {
-			f'{self.id}.{i}': link
-			for i, link in enumerate(self.links, 1)
+			key: link
+			for key, link in links.items()
 			if lines[link['text']] == labels[link['text']] == 1
 			and len(link['text']) < 300
 			and urlsplit(link['url']).username is None
@@ -97,6 +135,7 @@ class CaptureStore:
 		*,
 		summarize: bool = True,
 		scroll_start: int | None = None,
+		observation: Observation | None = None,
 	) -> Capture:
 		record = Capture(
 			id=f'p{len(self.records) + 1}',
@@ -111,6 +150,15 @@ class CaptureStore:
 			summary_status='pending' if summarize else 'skipped',
 			scroll_start=scroll_start,
 		)
+		if (
+			observation is not None
+			and not observation.state_error
+			and observation.step == step
+			and observation.url == record.url
+			and observation.visible_text == record.text
+			and observation.links == page.get('links')
+		):
+			record.recover_link_titles(observation)
 		self.write(record)
 		self.records.append(record)
 		if scroll_start is None:

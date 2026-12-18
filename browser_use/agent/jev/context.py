@@ -134,6 +134,8 @@ class PlannerContext:
 					data['link_refs'] = {key: link['text'] for key, link in refs.items()}
 			else:
 				data['links'] = record.links[:10]
+				if record.link_titles:
+					data['link_refs'] = record.link_titles
 			text = page_text(record.text)
 			if (
 				previous

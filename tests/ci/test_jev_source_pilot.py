@@ -240,6 +240,87 @@ def test_answer_links_keep_full_urls_and_reject_ambiguity(tmp_path):
 		AnswerReply(text='[[p2.17]]').with_links(refs)
 
 
+def test_saved_card_uses_same_reference_for_planner_and_answer(tmp_path, monkeypatch):
+	from browser_use.agent.jev.context import PlannerContext
+	from browser_use.agent.jev.helpers import AnswerReply
+	from browser_use.agent.jev.research import Capture, CaptureStore
+	from browser_use.agent.jev.snapshot import PageFrame
+	from browser_use.agent.jev.trace import JevTrace
+	from browser_use.agent.jev.views import Candidate
+	from tests.ci.test_jev_research import observation
+
+	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	url = 'https://example.org/catalog'
+	dest = url + '/walnut'
+	obs = observation(url, 'Home\nWalnut\nSolid wood')
+	obs.links = [{'text': 'Home', 'url': url}, {'text': 'Walnut Solid wood', 'url': dest}]
+	obs.candidates['CLICK'] = [Candidate(key='7', kind='element', role='link', name='Walnut', href=dest)]
+	store = CaptureStore(tmp_path, 'test')
+	page = {'title': 'Catalog', 'url': url, 'links': obs.links, 'text': obs.visible_text}
+	saved = store.add(None, obs.step, page, summarize=False, observation=obs)
+	record = Capture.model_validate_json(store.path(saved).read_text(encoding='utf-8'))
+	assert record.links == obs.links
+	assert record.link_titles == {'p1.2': 'Walnut'}
+	assert record.answer_links()['p1.1'] == obs.links[0]
+	assert AnswerReply(text='[[p1.2]]').with_links(record.answer_links()) == f'Walnut ({dest})'
+	message = PlannerContext().render(
+		'request',
+		'state',
+		PageFrame('browser', 'viewport', None),
+		run=None,
+		handback=None,
+		captures=[record],
+		trace=JevTrace(tmp_path / 'trace.jsonl', 'test'),
+		step=obs.step + 1,
+	)
+	assert '"link_refs":{"p1.2":"Walnut"}' in message
+
+
+@pytest.mark.parametrize(
+	'conflict',
+	[
+		'other_url',
+		'other_title',
+		'repeated',
+		'previous_step',
+		'changed_view',
+		'no_candidate',
+		'changed_links',
+		'truncated_href',
+		'duplicate_url',
+	],
+)
+def test_saved_card_skips_unconfirmed_titles(tmp_path, conflict):
+	from browser_use.agent.jev.research import CaptureStore
+	from browser_use.agent.jev.views import Candidate
+	from tests.ci.test_jev_research import observation
+
+	url = 'https://example.org/catalog'
+	dest = url + '/walnut'
+	obs = observation(url, 'Walnut\nSolid wood' + ('\nWalnut' if conflict == 'repeated' else ''))
+	obs.links = [{'text': 'Walnut Solid wood', 'url': dest}]
+	if conflict == 'truncated_href':
+		dest = dest.ljust(200, 'x')
+		obs.links[0]['url'] = dest
+	if conflict == 'duplicate_url':
+		obs.links.append({'text': 'More details', 'url': dest})
+	link = Candidate(key='7', kind='element', role='link', name='Walnut', href=dest)
+	obs.candidates['CLICK'] = [] if conflict == 'no_candidate' else [link]
+	if conflict == 'other_url':
+		obs.candidates['CLICK'].append(link.model_copy(update={'key': '8', 'href': url + '/another'}))
+	if conflict == 'other_title':
+		obs.candidates['CLICK'].append(link.model_copy(update={'key': '8', 'name': 'Solid wood'}))
+	page = {'title': 'Catalog', 'url': url, 'links': obs.links, 'text': obs.visible_text}
+	if conflict == 'changed_links':
+		obs.links = []
+	if conflict == 'changed_view':
+		obs.visible_text += '\nMore'
+	step = obs.step + 1 if conflict == 'previous_step' else obs.step
+	record = CaptureStore(tmp_path, 'test').add(None, step, page, summarize=False, observation=obs)
+	assert not record.answer_links()
+	assert 'link_titles' not in record.model_dump()
+
+
 async def test_rich_body_uses_the_editor_paste_handler(httpserver, tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_COST_PILOT', 'Rich')
 	url = serve_page(
@@ -431,6 +512,7 @@ def test_only_aligned_matching_viewports_can_be_saved(tmp_path):
 	executor = Mock(
 		spec=JevExecutor,
 		_routed_observation=frame,
+		last_observation=None,
 		planner_context=SimpleNamespace(page=(url, 'Source material')),
 		save_current=True,
 		_routed_target=(1, 'tab'),

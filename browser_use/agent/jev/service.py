@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
-from browser_use.agent.jev import decision, diagnostics, pruning, rules, scroll_regions, state
+from browser_use.agent.jev import components, decision, diagnostics, pruning, rules, scroll_regions, state
 from browser_use.agent.jev.backends import (
 	REQUEST_SCOPED_IMAGE_REJECTIONS,
 	JevBackend,
@@ -179,6 +179,7 @@ class _System1Request:
 	model: str | None
 	image: PreparedImage | None
 	stats: dict[str, Any]
+	wire_questions: dict[str, dict[str, Any]] | None = None
 
 
 def _is_review_delegation(previous: SubgoalRun | None, rejected: bool) -> bool:
@@ -366,6 +367,9 @@ class JevExecutor:
 	def __init__(self, agent: 'Agent', settings: JevSettings):
 		self.agent = agent
 		self.settings = settings
+		self.input_views = components.InputViews.configured(settings.mode == 'isolated' and settings.system1 == 'jev')
+		self.component_facts: dict[int, dict[str, str]] = {}
+		self.covered_fields: dict[int, str] = {}
 		self._budget_started = monotonic()
 		self.trace = JevTrace(Path(settings.trace_path or agent.agent_directory / 'jev_trace.jsonl'), agent.id)
 		self.gate = CheckGate(settings.checks, self.trace)
@@ -422,6 +426,7 @@ class JevExecutor:
 		self.captures = CaptureStore(Path(settings.capture_dir or agent.agent_directory / 'jev_captures'), agent.id)
 		self.trace.write(
 			'run_config',
+			component_views=vars(self.input_views),
 			candidate_pipeline=settings.effective_candidate_pipeline,
 			candidate_pipeline_requested=settings.candidate_pipeline,
 			mode=settings.mode,
@@ -1596,7 +1601,11 @@ class JevExecutor:
 			include_operation_href=include_operation_href,
 		)
 		model = self.settings.jev_model if self.backend.name == 'jev' else None
-		request_chars = decision.request_size(system_state, questions, model, with_image=image is not None)
+		wire = components.compact_questions(system_state, questions, self.component_facts) if self.input_views.jev else None
+		if wire and self.covered_fields:
+			limit = min(MAX_REQUEST_CHARS, _VISION_REQUEST_CHAR_BUDGET) if image else MAX_REQUEST_CHARS
+			components.add_covered_state(system_state, wire, model, image is not None, self.covered_fields, limit)
+		request_chars = decision.request_size(system_state, wire or questions, model, with_image=image is not None)
 		counts = {name: len(q['criteria']) for name, q in questions.items() if name != 'operation' and q['type'] == 'choice'}
 		observed_counts = {op.lower() + '_target': len(obs.candidates[op]) for op in selected_targets}
 		if pruning_stats['before']:
@@ -1639,20 +1648,19 @@ class JevExecutor:
 		}
 		if self._vision_disabled is not None:
 			stats['vision_disabled'] = True
-		return _System1Request(system_state, questions, model, image, stats)
+		return _System1Request(system_state, questions, model, image, stats, wire)
 
 	async def _ask_once(self, request: _System1Request) -> System1Reply | None:
 		"""Send this request, attributing every transport attempt to its text or image payload."""
 		stats = request.stats
 		start = monotonic()
 		self.current_vision_trigger = stats['vision_trigger']
+		wire = request.wire_questions or request.questions
 		try:
 			if request.image is None:
-				reply = await self.backend.ask(request.state, request.questions)
+				reply = await self.backend.ask(request.state, wire)
 			else:
-				reply = await self.backend.ask(
-					request.state, request.questions, images={'page-screenshot': request.image.jpeg_b64}
-				)
+				reply = await self.backend.ask(request.state, wire, images={'page-screenshot': request.image.jpeg_b64})
 		except asyncio.CancelledError:
 			elapsed_ms = round((monotonic() - start) * 1000)
 			attempts = self.backend.last_attempts if isinstance(self.backend, JevBackend) else []
@@ -1867,18 +1875,15 @@ class JevExecutor:
 		enter_field: Candidate | None,
 		initial_stats: dict[str, Any],
 	) -> tuple[_System1Request, System1Reply, decision.Decision, Observation, Stop | None] | None:
-		retry_questions = {
-			name: {
-				**question,
-				'instructions': (
-					question['instructions']
-					+ '\nReconsider this decision independently. Compare the requested outcome with the observed state and '
-					'with the offered alternatives. Distinguish the exact control and effect needed. Choose UNABLE if '
-					'the page lacks enough evidence to select an action.'
-				),
-			}
-			for name, question in request.questions.items()
-		}
+		def reconsider(questions: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+			note = (
+				'\nReconsider this decision independently. Compare the requested outcome with the observed state and '
+				'with the offered alternatives. Distinguish the exact control and effect needed. Choose UNABLE if '
+				'the page lacks enough evidence to select an action.'
+			)
+			return {name: {**q, 'instructions': q['instructions'] + note} for name, q in questions.items()}
+
+		retry_questions = reconsider(request.questions)
 		reviewed_clicks, aliases = {}, {}
 		if (
 			reply.has_probabilities
@@ -1891,7 +1896,9 @@ class JevExecutor:
 			and choice.target_probability < self.settings.min_target_probability
 		):
 			reviewed_clicks, aliases = await self._focus_click_review(summary, obs, reply, retry_questions)
-		size = decision.request_size(request.state, retry_questions, request.model)
+		# Focused review adds pointer evidence and changes the candidate set. Only ordinary retries reuse the wire view.
+		wire = reconsider(request.wire_questions) if request.wire_questions and not reviewed_clicks else None
+		size = decision.request_size(request.state, wire or retry_questions, request.model, with_image=request.image is not None)
 		if size > MAX_REQUEST_CHARS:
 			return None
 		self._confidence_rechecked.add(state.evidence_key(obs))
@@ -1902,7 +1909,7 @@ class JevExecutor:
 			'candidate_counts': {name: len(q['criteria']) for name, q in retry_questions.items() if name != 'operation'},
 			**({'click_review_aliases': aliases} if reviewed_clicks else {}),
 		}
-		retry = replace(request, questions=retry_questions, stats=retry_stats)
+		retry = replace(request, questions=retry_questions, stats=retry_stats, wire_questions=wire)
 		request.stats['outcome'] = 'recheck'
 		self._record_decision(request, reply)
 		retry_reply = await self._ask_once(retry)
@@ -2092,9 +2099,17 @@ class JevExecutor:
 		self._reviewed_click = None
 		self._routed_target = (self.step, agent.browser_session.agent_focus_target_id)
 		self._routed_observation = browser_state_summary
+		self.component_facts = {}
+		self.covered_fields = {}
+		if (self.input_views.planner or self.input_views.jev) and not browser_state_summary.state_error:
+			self.covered_fields = components.covered_fields(
+				browser_state_summary.dom_state, collect_sensitive_data_values(self.agent.sensitive_data)
+			)
 		await self.usage.sync_other(self.step)
 		run = self.active_run
 		if not run:
+			if self.input_views.planner and not browser_state_summary.state_error:
+				self.component_facts = components.relations(browser_state_summary.dom_state.selector_map)
 			await self._drain_summary_tasks()
 			viewport = browser_state_summary.jev_viewport
 			return self._planner((viewport['url'], viewport['text']) if viewport else None)
@@ -2130,6 +2145,11 @@ class JevExecutor:
 			self._emit_result()
 			return await self._handback_after_drain(
 				run, ('unsupported_page', f'Could not observe the current page: {type(exc).__name__}'), None
+			)
+		if (self.input_views.planner or self.input_views.jev) and not obs.state_error:
+			self.component_facts = components.relations(
+				browser_state_summary.dom_state.selector_map,
+				controls=(*obs.candidates.get('CLICK', []), *obs.candidates.get('TYPE_TEXT', [])),
 			)
 		previous = self.last_observation
 		self.last_observation = obs
@@ -2425,7 +2445,7 @@ class JevExecutor:
 		path.parent.mkdir(parents=True, exist_ok=True)
 		record = {
 			'request': decision.request_body(
-				request.state, request.questions, request.model, with_image=request.image is not None
+				request.state, request.wire_questions or request.questions, request.model, with_image=request.image is not None
 			),
 			'reply': reply.model_dump() if reply else None,
 			'decision': {k: v for k, v in stats.items() if k != 'answers'},

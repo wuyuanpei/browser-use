@@ -246,18 +246,23 @@ class FakeJev:
 		httpserver.expect_request('/v1/systemone', method='POST').respond_with_handler(self._handle)
 
 	@staticmethod
+	def field(key: str, detail: dict[str, Any] | str, field: str) -> str:
+		"""Read the fields used by scripted choices from either request format."""
+		if isinstance(detail, dict):
+			return str(detail.get(field, detail.get('context', {}).get(field, '')))
+		if field == 'element':
+			return detail if detail.startswith(f'[{key}] ') else f'[{key}] {detail}'
+		if field == 'role':
+			return 'tab' if key.startswith('tab:') else detail.partition(' ')[0]
+		_, sep, value = detail.partition(f' {field}=')
+		return str(json.JSONDecoder().raw_decode(value)[0]) if sep else ''
+
+	@staticmethod
 	def _find(criteria: dict[str, Any], target: str | dict[str, str]) -> str:
-		if isinstance(target, str):
-			matches = [k for k, v in criteria.items() if target in (v.get('element', '') if isinstance(v, dict) else str(v))]
-		else:
-			matches = [
-				k
-				for k, v in criteria.items()
-				if isinstance(v, dict)
-				and all(
-					str(expected) in str(v.get(field, v.get('context', {}).get(field, ''))) for field, expected in target.items()
-				)
-			]
+		fields = {'element': target} if isinstance(target, str) else target
+		matches = [
+			k for k, v in criteria.items() if all(expected in FakeJev.field(k, v, field) for field, expected in fields.items())
+		]
 		if len(matches) != 1:
 			raise LookupError(f'Target {target!r} matched {matches}')
 		return matches[0]

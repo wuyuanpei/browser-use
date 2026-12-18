@@ -50,7 +50,7 @@ def offline_agent(tmp_path, monkeypatch, enabled=True, task='Report the original
 
 async def render_offline(agent, text=TITLE, links=LINKS, document=10.0):
 	summary = BrowserStateSummary(
-		dom_state=Mock(spec=SerializedDOMState, selector_map={}, llm_representation=Mock(return_value=DOM)),
+		dom_state=Mock(spec=SerializedDOMState, _root=None, selector_map={}, llm_representation=Mock(return_value=DOM)),
 		url=PAGE,
 		title='Item',
 		tabs=[],
@@ -95,6 +95,9 @@ def events(tmp_path, name):
 		('搜索评分，返回标题和链接', '返回链接；未找到可用结果。', None),
 		('查询并列出符合条件的日期', '没有符合筛选条件的结果。', None),
 		('查找如何读取价格', '价格未显示。', None),
+		('查找并返回电影标题', '标题：《未找到》', None),
+		('Find and return the title', 'Title: “Missing”', None),
+		('查找并返回标题和链接', '标题：《未找到》，链接未获取。', '链接'),
 		('Find and return the title and dates', 'Dates were not confirmed.', 'date'),
 		('Compare and list the title', 'The candidate is missing.', None),
 		('Search for films and return a title', 'No missing titles.', None),
@@ -119,7 +122,7 @@ async def test_natural_answer_is_unchanged_and_url_check_only_records_counts(tmp
 	monkeypatch.setattr(agent._jev, '_read_viewport_text', read)
 	quoted = '1. 商家：“这句引文内容不在已保存页面，但交付不得改写它。”'
 	url = 'https://unseen.test/details?source=unseen'
-	draft = f'{quoted}\n[1] [[普通括号]] {ITEM}\n{url}（备注）'
+	draft = f'{quoted}\n[1] [[普通括号]] [[1, 2], [3, 4]] {ITEM}\n{url}（备注）'
 	params = finish(draft, ['p9'])
 	registry = agent.tools.registry
 	assert set(registry.registry.actions['finish'].param_model.model_fields) == {
@@ -259,6 +262,21 @@ async def test_empty_or_internal_protocol_falls_back_once_with_original_payload(
 	assert payload['last_page']['text'] == 'live final viewport'
 	assert payload['collected_pages'][0]['text'] == TITLE
 	assert payload['final_browser_observation']['dom_text'] == DOM
+
+
+async def test_missing_partial_answer_uses_saved_results_without_claiming_success(tmp_path, monkeypatch):
+	agent = offline_agent(tmp_path, monkeypatch)
+	assert agent._jev is not None
+	await render_offline(agent)
+	assert agent._jev._retain_viewport() is None
+	answer = AsyncMock(return_value=f'Only one item verified: {TITLE}.')
+	monkeypatch.setattr(agent._jev.helpers, 'answer', answer)
+	monkeypatch.setattr(agent._jev, '_read_viewport_text', AsyncMock(return_value={'url': PAGE, 'text': TITLE}))
+	params = finish(success=False, reason='One item is still missing.')
+	result = await agent.tools.registry.execute_action('finish', params)
+	await finalize_offline(agent, params, result)
+	assert result.success is False and result.extracted_content == answer.return_value
+	answer.assert_awaited_once()
 
 
 async def test_truncated_structured_finish_uses_separate_answer(tmp_path, monkeypatch):

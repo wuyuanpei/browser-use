@@ -3538,7 +3538,7 @@ class JevExecutor:
 			else:
 				direct, draft_route = checked_finish_answer(finish, pages, links, current)
 			self.trace.write('finish_answer', step, route=draft_route, partial=result.success is False)
-			if direct is not None or not result.success:
+			if direct is not None or (not result.success and not records):
 				_, final_obs = self._build_final_browser_observation(agent, step, item.state.url)
 				if final_obs is not None:
 					self.final_browser_observation = final_obs

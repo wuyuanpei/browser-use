@@ -208,6 +208,7 @@ class CaptureStore:
 			{'url': obs.url, 'title': obs.title, 'text': text, 'links': obs.links},
 			summarize=False,
 			scroll_start=start,
+			observation=obs,
 		)
 
 	def continue_reading(self, run_id: str, before: Observation, after: Observation) -> None:

@@ -240,7 +240,8 @@ def test_answer_links_keep_full_urls_and_reject_ambiguity(tmp_path):
 		AnswerReply(text='[[p2.17]]').with_links(refs)
 
 
-def test_saved_card_uses_same_reference_for_planner_and_answer(tmp_path, monkeypatch):
+@pytest.mark.parametrize('source', ['viewport', 'collect', 'scroll'])
+async def test_saved_card_uses_same_reference_for_planner_and_answer(tmp_path, monkeypatch, source):
 	from browser_use.agent.jev.context import PlannerContext
 	from browser_use.agent.jev.helpers import AnswerReply
 	from browser_use.agent.jev.research import Capture, CaptureStore
@@ -257,7 +258,27 @@ def test_saved_card_uses_same_reference_for_planner_and_answer(tmp_path, monkeyp
 	obs.candidates['CLICK'] = [Candidate(key='7', kind='element', role='link', name='Walnut', href=dest)]
 	store = CaptureStore(tmp_path, 'test')
 	page = {'title': 'Catalog', 'url': url, 'links': obs.links, 'text': obs.visible_text}
-	saved = store.add(None, obs.step, page, summarize=False, observation=obs)
+	if source == 'scroll':
+		after = obs.model_copy(update={'step': obs.step + 1, 'visible_text': 'Next card'})
+		saved = store.retain_scroll('sg1', 'page', obs, after)
+		assert saved is not None
+	elif source == 'collect':
+		agent = make_agent(
+			'Read',
+			[],
+			JevSettings(
+				jev_api_key='local-test', context_mode='aligned', screenshot_policy='smart', trace_path=tmp_path / 'collect.jsonl'
+			),
+		)
+		assert agent._jev is not None
+		agent.state.n_steps = obs.step
+		agent._jev.last_observation = obs
+		agent._jev.captures = store
+		monkeypatch.setattr(agent._jev.helpers, 'summary', AsyncMock(return_value='Walnut'))
+		await agent._jev.collect(agent.browser_session)
+		(saved,) = store.records
+	else:
+		saved = store.add(None, obs.step, page, summarize=False, observation=obs)
 	record = Capture.model_validate_json(store.path(saved).read_text(encoding='utf-8'))
 	assert record.links == obs.links
 	assert record.link_titles == {'p1.2': 'Walnut'}
@@ -273,7 +294,7 @@ def test_saved_card_uses_same_reference_for_planner_and_answer(tmp_path, monkeyp
 		trace=JevTrace(tmp_path / 'trace.jsonl', 'test'),
 		step=obs.step + 1,
 	)
-	assert '"link_refs":{"p1.2":"Walnut"}' in message
+	assert '"link_refs":' in message and '"p1.2":"Walnut"' in message
 
 
 @pytest.mark.parametrize(

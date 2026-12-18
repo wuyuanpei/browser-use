@@ -55,28 +55,105 @@
         ...(description ? {current_description: description} : {}),
         ...(e.tagName === 'SELECT' ? {selected_options: [...e.selectedOptions].map(o => ({value:o.value,label:o.label}))} : {})};
     });
-  const richText = [...document.querySelectorAll('[contenteditable="true"]')]
-    .filter(e => rendered(e) && !e.parentElement?.isContentEditable).slice(0, 8).map(editor => {
-      const format = new Map();
-      const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
-      let current;
-      for (let i = 0; i < 250 && (current = walker.nextNode()); i++) {
-        const parent = current.parentElement;
-        if (!current.textContent.trim() || !rendered(parent)) continue;
-        const style = getComputedStyle(parent);
-        const bold = Number(style.fontWeight) >= 600, italic = /^(italic|oblique)/.test(style.fontStyle);
-        if (!bold && !italic) continue;
-        const key = [bold, italic].join(',');
-        if (!format.has(key)) format.set(key, {bold, italic, runs: []});
-        const runs = format.get(key).runs;
-        if (runs.length < 20) runs.push(bounded(current.textContent, 300, 'rich_text.formatted_text'));
+  const renderedIn = (e, doc) => {
+    if (!e || e.closest('[hidden],[aria-hidden="true"],[inert]')) return false;
+    try {
+      if (typeof e.checkVisibility === 'function' && !e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) return false;
+    } catch (_) {}
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const collectRichEditors = () => {
+    const found = [];
+    const scanDoc = (doc, frame, depth) => {
+      if (!doc || depth > 3 || found.length >= 8) return;
+      const checkVis = frame ? (el => renderedIn(el, doc)) : rendered;
+      if (frame && doc.body && (doc.designMode === 'on' || doc.body.isContentEditable)) {
+        found.push({editor: doc.body, doc, frame});
+      } else {
+        for (const e of doc.querySelectorAll('[contenteditable="true"]')) {
+          if (found.length >= 8) break;
+          if (checkVis(e) && !e.parentElement?.isContentEditable) found.push({editor: e, doc, frame});
+        }
       }
-      return {node: node(editor), label: explicitLabel(editor)?.label || null,
-        text: bounded(text(editor), 5000, 'rich_text.text'), format: [...format.values()],
-        unordered_lists: [...editor.querySelectorAll('ul')].filter(rendered).slice(0, 12)
-          .map(list => [...list.children].filter(item => item.matches('li') && rendered(item)).slice(0, 30)
-            .map(item => bounded(text(item), 300, 'rich_text.list_item')))};
-    });
+      if (depth >= 3 || found.length >= 8) return;
+      for (const iframe of doc.querySelectorAll('iframe')) {
+        if (found.length >= 8) break;
+        if (!checkVis(iframe)) continue;
+        try {
+          const idoc = iframe.contentDocument;
+          if (idoc && idoc.body) scanDoc(idoc, iframe, depth + 1);
+        } catch (_) {}
+      }
+    };
+    scanDoc(document, null, 0);
+    return found.slice(0, 8);
+  };
+  const richText = collectRichEditors().map(({editor, doc, frame}) => {
+    const win = doc.defaultView || window;
+    const rootStyle = win.getComputedStyle(editor);
+    const rootColor = rootStyle.color || '';
+    const rootSize = rootStyle.fontSize || '';
+    const rootFont = (rootStyle.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim();
+    const format = new Map();
+    const walker = doc.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    let current;
+    for (let i = 0; i < 300 && (current = walker.nextNode()); i++) {
+      const parent = current.parentElement;
+      if (!current.textContent.trim() || !renderedIn(parent, doc)) continue;
+      const style = win.getComputedStyle(parent);
+      const fw = parseInt(style.fontWeight, 10);
+      const bold = (!isNaN(fw) && fw >= 600) || style.fontWeight === 'bold' || Boolean(parent.closest('b,strong'));
+      const italic = /^(italic|oblique)/.test(style.fontStyle) || Boolean(parent.closest('i,em'));
+      const td = (style.textDecorationLine || style.textDecoration || '').toLowerCase();
+      const underline = td.includes('underline') || Boolean(parent.closest('u'));
+      const strike = td.includes('line-through') || Boolean(parent.closest('s,strike,del'));
+      const color = style.color && style.color !== rootColor ? style.color : null;
+      const font_size = style.fontSize && style.fontSize !== rootSize ? style.fontSize : null;
+      const ff = (style.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim();
+      const font_family = ff && ff !== rootFont ? ff : null;
+      const anchor = parent.closest('a[href]');
+      const link = anchor ? (anchor.getAttribute('href') || '').trim().slice(0, 200) : null;
+      if (!bold && !italic && !underline && !strike && !color && !font_size && !font_family && !link) continue;
+      const key = [bold, italic, underline, strike, color || '', font_size || '', font_family || '', link || ''].join('|');
+      if (!format.has(key)) {
+        format.set(key, {
+          bold, italic,
+          ...(underline ? {underline: true} : {}),
+          ...(strike ? {strike: true} : {}),
+          ...(color ? {color} : {}),
+          ...(font_size ? {font_size} : {}),
+          ...(font_family ? {font_family} : {}),
+          ...(link ? {link} : {}),
+          runs: [],
+        });
+      }
+      const runs = format.get(key).runs;
+      if (runs.length < 20) runs.push(bounded(current.textContent, 300, 'rich_text.formatted_text'));
+    }
+    const readLists = tag => [...editor.querySelectorAll(tag)].filter(l => renderedIn(l, doc)).slice(0, 12)
+      .map(list => [...list.children].filter(item => item.matches('li') && renderedIn(item, doc)).slice(0, 30)
+        .map(item => bounded((item.innerText || '').trim(), 300, 'rich_text.list_item')));
+    const links = [...editor.querySelectorAll('a[href]')].filter(a => renderedIn(a, doc)).slice(0, 20)
+      .map(a => ({text: bounded((a.innerText || '').trim(), 200, 'rich_text.link_text'), href: (a.getAttribute('href') || '').trim().slice(0, 300)}));
+    const tables = [...editor.querySelectorAll('table')].filter(t => renderedIn(t, doc)).slice(0, 4)
+      .map(tbl => [...tbl.querySelectorAll('tr')].slice(0, 20)
+        .map(tr => [...tr.querySelectorAll('th,td')].slice(0, 10).map(td => bounded((td.innerText || '').trim(), 120, 'rich_text.table_cell'))));
+    const editorLabel = frame
+      ? (explicitLabel(frame)?.label || frame.getAttribute('title') || frame.getAttribute('name') || 'iframe body')
+      : (explicitLabel(editor)?.label || null);
+    return {
+      node: frame ? node(frame) : node(editor),
+      label: editorLabel,
+      ...(frame ? {in_iframe: true} : {}),
+      text: bounded((editor.innerText || '').trim(), 5000, 'rich_text.text'),
+      format: [...format.values()],
+      unordered_lists: readLists('ul'),
+      ordered_lists: readLists('ol'),
+      ...(links.length ? {links} : {}),
+      ...(tables.length ? {tables} : {}),
+    };
+  });
   const article = document.querySelector('.article-content');
   const wiki = document.querySelector('#mw-content-text .mw-parser-output');
   const stay = document.querySelector('.detail-copy');

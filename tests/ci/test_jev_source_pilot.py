@@ -459,7 +459,7 @@ def test_source_and_rich_body_schemas_stay_local_to_opted_in_agents(httpserver, 
 	opts = settings(httpserver, tmp_path)
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
 	reader = make_agent('Read', [], opts)
-	assert action_names(reader._planner_output_format()) == {'delegate_subgoal', 'finish'}
+	assert action_names(reader._planner_output_format()) == {'delegate_subgoal', 'edit_rich_text', 'finish'}
 	assert action_names(reader.PlannerDoneAgentOutput) == {'finish'}
 	reader_schema = json.dumps(reader._planner_output_format().model_json_schema())
 	assert 'read_across_scroll' in reader_schema and 'save_current' in reader_schema
@@ -477,7 +477,7 @@ def test_source_and_rich_body_schemas_stay_local_to_opted_in_agents(httpserver, 
 	assert all(field not in ordinary_schema for field in ('source_body', 'save_current', 'read_across_scroll'))
 	assert 'paste_body' not in action_names(ordinary.AgentOutput)
 	off = make_agent('Native', [], None, tools=writer.tools)
-	assert not {'delegate_subgoal', 'finish', 'paste_body'} & action_names(off.AgentOutput)
+	assert not {'delegate_subgoal', 'edit_rich_text', 'finish', 'paste_body'} & action_names(off.AgentOutput)
 
 
 @pytest.mark.parametrize(

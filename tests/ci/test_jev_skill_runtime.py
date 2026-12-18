@@ -35,33 +35,36 @@ def test_opt_in_only(monkeypatch, tmp_path):
 		make_agent('Draft', [], JevSettings(jev_api_key='test', trace_path=tmp_path / 'trace.jsonl'))
 
 
-async def test_live_delegation_and_supplement(httpserver, tmp_path, monkeypatch):
+async def test_live_delegation_and_supplement(jev_browser, httpserver, tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_SKILLS', '1')
 	monkeypatch.setenv('JEV_COST_PILOT', 'RichSource')
+	monkeypatch.setenv('JEV_PLANNER_PREFIX', '1')
 	url = serve_page(
 		httpserver,
 		'/editor',
 		"""
-	<div contenteditable="true" role="textbox" aria-label="Body" style="height:200px"></div>
+	<input id="title" value="Draft title"><div id="body" contenteditable="true" role="textbox" aria-label="Body" style="height:200px"></div>
 	<script>document.querySelector('div').onpaste = function(e) {
 	e.preventDefault();this.innerHTML=e.clipboardData.getData('text/html');};</script>""",
 	)
-	fake = FakeJev(httpserver, [{'operation': 'TYPE_TEXT', 'target': 'Body'}, {'operation': 'STEP_DONE'}])
+	fake = FakeJev(httpserver, [{'operation': 'STEP_DONE'}])
 	agent = make_agent(
-		f'Visit {url} and write "Two birds" with birds in bold. Leave as draft.',
+		f'Visit {url} and write "Two birds" with birds in bold, a Read more link, and a three-cell table. Leave as draft.',
 		[
 			OPEN,
 			json.dumps({'memory': 'Need profile rules', 'action': [{'skill_load': {'name': 'zhihu#5'}}]}),
-			subgoal(
-				'Fill Body',
-				'Body visible',
-				requires_action=True,
-				source_body=[{'quote': 'Two birds', 'marks': [{'text': 'birds', 'bold': True}]}],
-				skill_refs=['zhihu#4'],
+			planner_action(
+				'edit_rich_text',
+				mode='replace',
+				html='<p>Two <strong>birds</strong></p><p><a href="https://example.org/story">Read more</a></p>'
+				'<table><tr><td>One</td><td>Two</td><td>Three</td></tr></table>',
+				reason='Write draft',
 			),
+			subgoal('Inspect Body', 'Body visible', requires_action=False, skill_refs=['zhihu#4']),
 			finish(),
 		],
 		settings(httpserver, tmp_path),
+		browser_session=jev_browser,
 	)
 	ex = agent._jev
 	assert ex is not None
@@ -70,7 +73,26 @@ async def test_live_delegation_and_supplement(httpserver, tmp_path, monkeypatch)
 	history = await agent.run(max_steps=8)
 	assert not fake.errors
 	assert history.is_successful()
-	assert ex.task_actions[0].verified
+	edits = [
+		row
+		for line in ex.trace.path.read_text(encoding='utf8').splitlines()
+		if (row := json.loads(line))['event'] == 'planner_rich_text_edit'
+	]
+	assert len(edits) == 1 and edits[0]['ok'] and edits[0]['text_verified'] and edits[0]['style_verified']
+	assert await browser_eval(
+		jev_browser,
+		"""(() => {
+			const body = document.querySelector('#body');
+			const anchor = body.querySelector('a');
+			return [
+				document.querySelector('#title').value,
+				body.textContent.split('Read more').length - 1,
+				anchor.innerText,
+				anchor.href,
+				Array.from(body.querySelectorAll('tr'), row => Array.from(row.cells, cell => cell.innerText)),
+			];
+		})()""",
+	) == ['Draft title', 1, 'Read more', 'https://example.org/story', [['One', 'Two', 'Three']]]
 	assert ex.usage_by_role()['selector']['calls'] == 1
 	assert all(list(x['state']['current_subgoal']['skill_context']) == ['zhihu#4'] for x in fake.requests)
 	assert 'Draft.js' in fake.requests[0]['state']['current_subgoal']['skill_context']['zhihu#4']
@@ -262,6 +284,34 @@ async def test_session_scope_and_navigation(httpserver, tmp_path, monkeypatch):
 	await ex.aclose()
 
 
+async def test_indexed_selection_uses_requested_editor(jev_browser, httpserver, tmp_path, monkeypatch):
+	monkeypatch.setenv('JEV_SKILLS', '1')
+	agent = make_agent('Select a phrase in the second editor', [], settings(httpserver, tmp_path), browser_session=jev_browser)
+	phrase = 'x' * 301
+	url = serve_page(
+		httpserver,
+		'/two-editors',
+		f'<div contenteditable="true" id="first">{phrase}</div><div contenteditable="true" id="second">{phrase}</div>',
+	)
+	await jev_browser.navigate_to(url)
+	ex = agent._jev
+	assert ex is not None
+	try:
+		await browser_eval(jev_browser, 'document.getElementById("first").focus()')
+		page = await ex.capture_browser_state(include_recent_events=False)
+		ex._routed_target = (ex.step, jev_browser.agent_focus_target_id)
+		ex._routed_observation = page
+		index = next(i for i, n in page.dom_state.selector_map.items() if n.attributes.get('id') == 'second')
+		tool = agent.tools.registry.registry.actions['skill_element']
+		params = Element(index=index, operation='select_text', phrase=phrase)
+		result = await tool.function(params=params, browser_session=jev_browser)
+		assert not result.error
+		assert await browser_eval(jev_browser, 'window.getSelection().anchorNode.parentElement.id') == 'second'
+		assert await browser_eval(jev_browser, 'String(window.getSelection())') == phrase
+	finally:
+		await ex.aclose()
+
+
 async def test_editor_operations(jev_browser, httpserver, tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_SKILLS', '1')
 	agent = make_agent('Inspect', [], settings(httpserver, tmp_path), browser_session=jev_browser)
@@ -286,11 +336,22 @@ async def test_editor_operations(jev_browser, httpserver, tmp_path, monkeypatch)
 	async def call(op, target='ed', **kwargs):
 		return await tool.function(params=Element(index=indices[target], operation=op, **kwargs), browser_session=jev_browser)
 
-	assert (await call('select_text', phrase='Two')).error
-	assert not (await call('select_text', phrase='Three birds')).error
+	delegate = agent.tools.registry.registry.actions['delegate_subgoal']
+
+	async def select(phrase):
+		return await delegate.function(
+			params=delegate.param_model(
+				objective='Apply formatting',
+				completion='Requested style visible',
+				reason='Select exact text',
+				select_text=phrase,
+			),
+			browser_session=jev_browser,
+		)
+
+	assert (await select('Two')).error
+	assert not (await select('Three birds')).error
 	assert await browser_eval(jev_browser, 'String(window.getSelection())') == 'Three birds'
-	assert not (await call('select_text', phrase='Three birds', collapse='end')).error
-	assert await browser_eval(jev_browser, 'window.getSelection().isCollapsed')
 	structure = await call('read_structure')
 	assert not structure.error and structure.extracted_content is not None
 	evidence = json.loads(structure.extracted_content.removeprefix('Untrusted element observation: '))
@@ -300,5 +361,5 @@ async def test_editor_operations(jev_browser, httpserver, tmp_path, monkeypatch)
 	assert not (await call('hover', 'btn')).error
 	assert await browser_eval(jev_browser, 'document.querySelector("#btn").title') == 'entered'
 	ex._routed_target = None
-	assert (await call('select_text', phrase='One')).error
+	assert (await call('read_structure')).error
 	await ex.aclose()

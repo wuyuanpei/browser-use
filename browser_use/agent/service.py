@@ -335,7 +335,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			owned = {
 				name
 				for name, action in actions.items()
-				if name in {'delegate_subgoal', 'finish', 'skill_load', 'skill_run', 'skill_element', *SYSTEM1_INTERNAL_ACTIONS}
+				if name
+				in {
+					'delegate_subgoal',
+					'edit_rich_text',
+					'finish',
+					'skill_load',
+					'skill_run',
+					'skill_element',
+					*SYSTEM1_INTERNAL_ACTIONS,
+				}
 				and action.param_model.__module__ in {'browser_use.agent.jev.views', 'browser_use.agent.jev.skill_runtime'}
 			}
 			if owned or (jev is not None and jev.mode != 'off'):
@@ -619,8 +628,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				jev_screenshot_policy=active_jev.screenshot_policy if active_jev is not None else 'off',
 				jev_save_current=self._jev is not None and self._jev.save_current,
 				jev_execution_feedback=self._jev is not None and self._jev.execution_feedback,
-				jev_formatted_input=self._jev is not None and self._jev.formatted_input,
-				jev_rich_source=self._jev is not None and self._jev.rich_source,
+				jev_formatted_input=self._jev is not None and self._jev.formatted_input and not self._jev.skills,
+				jev_rich_source=self._jev is not None and self._jev.rich_source and not self._jev.skills,
 				jev_compact_output=bool(
 					not self.settings.flash_mode
 					and self.settings.use_thinking
@@ -923,7 +932,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		self._jev.finish_only = False
 		if self._jev.settings.mode == 'isolated':
-			planner_actions = ['delegate_subgoal', 'finish']
+			planner_actions = ['delegate_subgoal', 'edit_rich_text', 'finish']
 			if self._jev.skills:
 				from browser_use.agent.jev.skill_runtime import ACTIONS
 

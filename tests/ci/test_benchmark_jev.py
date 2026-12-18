@@ -30,7 +30,7 @@ from browser_use.benchmark.models import (
 )
 from browser_use.benchmark.tasks import CaseProbe
 from browser_use.benchmark.token_usage import aggregate_token_usage, token_usage
-from tests.ci.jev_support import capture_logger
+from tests.ci.jev_support import FakeJev, capture_logger
 
 
 def test_baseline_score_keeps_late_evidence_without_counting_it_as_a_pass():
@@ -707,7 +707,7 @@ def _save_work_fixture(
 				if policy == 'smart' and not jpeg:
 					choice = 'UNABLE'
 			elif name == 'click_target':
-				choice = next(k for k, v in criteria.items() if '"Save"' in v['element'])
+				choice = FakeJev._find(criteria, '"Save"')
 			else:
 				choice = next(iter(criteria))
 			assert choice in criteria
@@ -715,7 +715,7 @@ def _save_work_fixture(
 			if name == 'operation' and choice == 'CLICK':
 				probabilities.update(CLICK=0.75, UNABLE=0.25)
 			elif name == 'click_target':
-				other = next(k for k, v in criteria.items() if '"Cancel"' in v['element'])
+				other = FakeJev._find(criteria, '"Cancel"')
 				probabilities.update({choice: 0.65, other: 0.35})
 			answers[name] = {'choice': choice, 'confidence': probabilities[choice], 'probabilities': probabilities}
 		return Response(
@@ -1117,7 +1117,9 @@ def test_workbench_waits_for_body_of_new_tab(httpserver, httpserver_ipv4, tmp_pa
 		run.close()
 
 
-def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+@pytest.mark.parametrize('component_view', ['both', 'off'])
+def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, tmp_path, monkeypatch, component_view):
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', component_view)
 	settings, saved, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'always', image_error=415)
 	manager, batch, running_status = _run_save_batch(httpserver, tmp_path, monkeypatch, settings)
 	run_id = batch['id']
@@ -1163,6 +1165,12 @@ def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, 
 		assert '415' not in evaluate(hint)
 		evaluate(f'document.querySelector(\'[data-call-id="{rejected["id"]}"]\').click()')
 		assert 'HTTP 415' in evaluate(hint)
+		targets = rejected['request']['questions']['click_target']['criteria']
+		for label in ('Save', 'Cancel'):
+			key = FakeJev._find(targets, f'"{label}"')
+			assert isinstance(targets[key], str) == (component_view == 'both')
+			assert label in evaluate(f'document.querySelector(\'#choices [data-action="{key}"]\').textContent')
+			assert evaluate(f'Boolean(document.querySelector(\'#targets [data-action="{key}"]\'))')
 		evaluate(
 			"const mode=document.querySelector('#execution-mode'); mode.value='isolated'; mode.dispatchEvent(new Event('change')); document.querySelector('#screenshot-smart').click()"
 		)

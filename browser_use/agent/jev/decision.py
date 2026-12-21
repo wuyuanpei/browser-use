@@ -784,6 +784,8 @@ def _has_unrequested_parenthetical(value: str, goal: str | None) -> bool:
 
 
 def _unique_nearby_label(candidate: Candidate, fields: list[Candidate]) -> str | None:
+	if candidate.nearby_text_inferred:
+		return None
 	raw = candidate.context.get('nearby_text')
 	if not raw or len(_ALNUM_CJK_RE.findall(raw)) < 2:
 		return None

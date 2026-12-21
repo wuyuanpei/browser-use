@@ -53,6 +53,7 @@ class ComponentRendering:
 	covered: dict[int, str]
 	render_row: Callable[[SimplifiedNode, list[str]], str | None] | None = None
 	keep_indices: bool = False
+	preserve_href: bool = False
 
 
 class DOMTreeSerializer:
@@ -1158,9 +1159,18 @@ class DOMTreeSerializer:
 				if node.is_interactive:
 					assert node.selector_index is not None
 					new_prefix = '*' if node.is_new else ''
-					line += new_prefix if component_hints is not None else f'{new_prefix}[{node.selector_index}]'
+					line += (
+						new_prefix
+						if component_hints is not None and not component_hints.keep_indices
+						else f'{new_prefix}[{node.selector_index}]'
+					)
 				line += '<svg'
-				attributes_html_str = DOMTreeSerializer._build_attributes_string(node.original_node, include_attributes, '')
+				attributes_html_str = DOMTreeSerializer._build_attributes_string(
+					node.original_node,
+					include_attributes,
+					'',
+					preserve_href=bool(component_hints and component_hints.preserve_href),
+				)
 				if attributes_html_str:
 					line += f' {attributes_html_str}'
 				line += '>' if component_hints is not None else ' /> <!-- SVG content collapsed -->'
@@ -1182,7 +1192,10 @@ class DOMTreeSerializer:
 				# Build attributes string with compound component info
 				text_content = ''
 				attributes_html_str = DOMTreeSerializer._build_attributes_string(
-					node.original_node, include_attributes, text_content
+					node.original_node,
+					include_attributes,
+					text_content,
+					preserve_href=bool(component_hints and component_hints.preserve_href),
 				)
 				if node.is_interactive:
 					image_context = DOMTreeSerializer._get_child_image_context(node, include_image_src=include_image_src)
@@ -1382,7 +1395,13 @@ class DOMTreeSerializer:
 		return result
 
 	@staticmethod
-	def _build_attributes_string(node: EnhancedDOMTreeNode, include_attributes: list[str], text: str) -> str:
+	def _build_attributes_string(
+		node: EnhancedDOMTreeNode,
+		include_attributes: list[str],
+		text: str,
+		*,
+		preserve_href: bool = False,
+	) -> str:
 		"""Build the attributes string for an element."""
 		attributes_to_include = {}
 
@@ -1582,7 +1601,7 @@ class DOMTreeSerializer:
 			# Format attributes, wrapping empty values in quotes for clarity
 			formatted_attrs = []
 			for key, value in attributes_to_include.items():
-				capped_value = cap_text_length(value, 100)
+				capped_value = value if (preserve_href and key == 'href') else cap_text_length(value, 100)
 				# Show empty values as key='' instead of key=
 				if not capped_value:
 					formatted_attrs.append(f"{key}=''")

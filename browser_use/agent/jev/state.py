@@ -903,8 +903,8 @@ async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNo
 				const cs = win.getComputedStyle(el);
 				if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') continue;
 				const fw = parseInt(cs.fontWeight, 10);
-				const bold = (!isNaN(fw) && fw >= 600) || cs.fontWeight === 'bold' || Boolean(el.closest('b, strong'));
-				const italic = cs.fontStyle === 'italic' || cs.fontStyle === 'oblique' || Boolean(el.closest('i, em'));
+				const bold = !isNaN(fw) ? fw >= 600 : (cs.fontWeight === 'bold' || (cs.fontWeight !== 'normal' && Boolean(el.closest('b, strong'))));
+				const italic = cs.fontStyle ? /^(italic|oblique)/i.test(cs.fontStyle) : Boolean(el.closest('i, em'));
 				const deco = (cs.textDecorationLine || cs.textDecoration || '').toLowerCase();
 				const underline = deco.includes('underline') || Boolean(el.closest('u'));
 				const strike = deco.includes('line-through') || Boolean(el.closest('s, del, strike'));
@@ -1663,6 +1663,7 @@ def _scope_text(
 	skip_controls: bool = False,
 	viewport: tuple[int, int] | None = None,
 	skip_nodes: set[int] | None = None,
+	skip_foreign_label_for: str | None = None,
 ) -> str:
 	parts = []
 	length = 0
@@ -1682,6 +1683,12 @@ def _scope_text(
 		if (
 			(exclude is not None and node is exclude)
 			or (skip_nodes is not None and node is not scope and id(node) in skip_nodes)
+			or (
+				skip_foreign_label_for is not None
+				and node.tag_name.lower() == 'label'
+				and bool(for_id := (node.attributes.get('for') or '').strip())
+				and for_id != skip_foreign_label_for
+			)
 			or (node.is_visible is False and not boxless_wrapper)
 			or 'hidden' in node.attributes
 			or node.attributes.get('aria-hidden') == 'true'
@@ -1768,11 +1775,13 @@ def _is_form_control_node(node: EnhancedDOMTreeNode) -> bool:
 	return node.attributes.get('role') in {'textbox', 'combobox', 'searchbox', 'spinbutton'}
 
 
-def _container_control_counts(scope: EnhancedDOMTreeNode) -> tuple[int, int]:
-	"""Return (form_control_count, nav_or_button_count) inside scope, bounded to stop early."""
+def _container_control_counts(scope: EnhancedDOMTreeNode) -> tuple[int, int, bool]:
+	"""Return (form_control_count, nav_or_button_count, complete) inside scope, failing closed on truncation."""
 	controls = 0
 	buttons = 0
-	stack = list(scope.children[:80])
+	if len(scope.children) > 80:
+		return controls, buttons, False
+	stack = list(scope.children)
 	visited = 0
 	while stack and visited < 200:
 		cur = stack.pop()
@@ -1783,44 +1792,75 @@ def _container_control_counts(scope: EnhancedDOMTreeNode) -> tuple[int, int]:
 		if _is_form_control_node(cur):
 			controls += 1
 			if controls > 1:
-				return controls, buttons
+				return controls, buttons, True
 			continue
 		if tag in {'a', 'button'} or cur.attributes.get('role') in {'button', 'link'}:
 			buttons += 1
 			if buttons > 4:
-				return controls, buttons
+				return controls, buttons, True
 		if cur.children:
-			stack.extend(cur.children[:40])
-	return controls, buttons
+			if len(cur.children) > 40:
+				return controls, buttons, False
+			stack.extend(cur.children)
+	return controls, buttons, not stack
 
 
-def _exclusive_field_label(node: EnhancedDOMTreeNode, *, exclude_name: str = '') -> str:
-	"""Walk up to 4 exclusive ancestor levels to recover a field's preceding row/question label."""
+def _inspect_label_for_binding(scope: EnhancedDOMTreeNode, target_id: str) -> tuple[bool, bool, bool]:
+	"""Return (has_matching_for, has_foreign_for, complete) for <label for=...> descendants in scope."""
+	has_matching = False
+	has_foreign = False
+	stack = [scope]
+	visited = 0
+	while stack and visited < 80:
+		cur = stack.pop()
+		visited += 1
+		tag = cur.tag_name.lower()
+		if tag in {'script', 'style', 'noscript', 'template'}:
+			continue
+		if tag == 'label':
+			for_id = (cur.attributes.get('for') or '').strip()
+			if for_id:
+				if target_id and for_id == target_id:
+					has_matching = True
+				else:
+					has_foreign = True
+		if cur.children:
+			if len(cur.children) > 40:
+				return has_matching, has_foreign, False
+			stack.extend(cur.children)
+	return has_matching, has_foreign, not stack
+
+
+def _exclusive_field_label(node: EnhancedDOMTreeNode, *, exclude_name: str = '') -> tuple[str, bool]:
+	"""Walk up to 4 exclusive ancestor levels to recover a field's preceding row/question label and explicit-for flag."""
 	cur = node
 	norm_exclude = exclude_name.strip().casefold()
+	node_id = (node.attributes.get('id') or '').strip()
 	for _ in range(4):
 		parent = cur.parent
 		if parent is None:
-			return ''
+			return '', False
 		if parent.tag_name.lower() in _FIELD_LABEL_STOP_TAGS or parent.attributes.get('role') in _FIELD_LABEL_STOP_ROLES:
-			return ''
-		controls, buttons = _container_control_counts(parent)
-		if controls > 1 or buttons > 4:
-			return ''
+			return '', False
+		controls, buttons, complete = _container_control_counts(parent)
+		if not complete or controls > 1 or buttons > 4:
+			return '', False
 		try:
 			branch_idx = parent.children.index(cur)
 		except ValueError:
-			return ''
+			return '', False
 		for sib in reversed(parent.children[:branch_idx]):
 			if sib.tag_name.lower() not in _FIELD_LABEL_SIBLING_TAGS or sib.has_js_click_listener:
 				continue
-			if (
-				sib.tag_name.lower() == 'label'
-				and (for_id := (sib.attributes.get('for') or '').strip())
-				and for_id != (node.attributes.get('id') or '').strip()
-			):
+			has_matching_for, has_foreign_for, binding_complete = _inspect_label_for_binding(sib, node_id)
+			if not binding_complete:
 				continue
-			text = _short(_scope_text(sib, exclude=node, skip_controls=True), 80)
+			if has_foreign_for and not has_matching_for:
+				continue
+			text = _short(
+				_scope_text(sib, exclude=node, skip_controls=True, skip_foreign_label_for=node_id),
+				80,
+			)
 			if not text:
 				continue
 			cleaned = text.strip(' *:：•·\t\r\n')
@@ -1830,9 +1870,9 @@ def _exclusive_field_label(node: EnhancedDOMTreeNode, *, exclude_name: str = '')
 				continue
 			if norm_exclude and cleaned.casefold() == norm_exclude:
 				continue
-			return text
+			return text, has_matching_for
 		cur = parent
-	return ''
+	return '', False
 
 
 def _needs_field_identity(field: Candidate, name_counts: Counter[str]) -> bool:
@@ -1875,9 +1915,10 @@ def _describe_unlabeled_fields(
 		node = nodes.get(field.index)
 		if node is None:
 			continue
-		label = _exclusive_field_label(node, exclude_name=field.name)
+		label, is_explicit = _exclusive_field_label(node, exclude_name=field.name)
 		if label:
 			field.context['nearby_text'] = label
+			field.nearby_text_inferred = not is_explicit
 
 
 def _form_row_label(node: EnhancedDOMTreeNode) -> str:

@@ -275,7 +275,7 @@ class _WhitelistSanitizer(HTMLParser):
 		}
 		for _, delta in self.tag_stack:
 			for k, v in delta.items():
-				if v is not None and v is not False:
+				if v is not None:
 					acc[k] = v
 		return acc
 
@@ -347,14 +347,21 @@ class _WhitelistSanitizer(HTMLParser):
 			fw = styles.get('font-weight', '').lower()
 			if fw in {'bold', 'bolder'} or (fw.isdigit() and int(fw) >= 600):
 				delta['bold'] = True
+			elif fw in {'normal', 'lighter'} or (fw.isdigit() and int(fw) < 600):
+				delta['bold'] = False
 			fs = styles.get('font-style', '').lower()
 			if fs in {'italic', 'oblique'}:
 				delta['italic'] = True
+			elif fs == 'normal':
+				delta['italic'] = False
 			td = styles.get('text-decoration', '').lower()
 			if 'underline' in td:
 				delta['underline'] = True
 			if 'line-through' in td:
 				delta['strike'] = True
+			if td == 'none':
+				delta['underline'] = False
+				delta['strike'] = False
 
 		attr_suffix = (' ' + ' '.join(clean_attrs)) if clean_attrs else ''
 		self.out.append(f'<{tag}{attr_suffix}>')
@@ -1401,10 +1408,63 @@ _PREP_LOCAL_RANGE_JS = (
 	} else if (mode === 'insert_after') {
 		range.collapse(false);
 	}
+	const expectedRange = range.cloneRange();
 	sel.removeAllRanges();
 	sel.addRange(range);
 	try { doc.dispatchEvent(new win.Event('selectionchange')); } catch (_) {}
 	await waitFrames(win, 2);
+
+	const getDeepActiveElement = (root) => {
+		let cur = root && root.activeElement;
+		while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) {
+			cur = cur.shadowRoot.activeElement;
+		}
+		return cur || null;
+	};
+	const rootNode = typeof host.getRootNode === 'function' ? host.getRootNode() : doc;
+	const localActive = (rootNode && rootNode.activeElement) || null;
+	const deepActive = getDeepActiveElement(doc);
+	const hasFocus =
+		localActive === host || (Boolean(localActive) && host.contains(localActive)) ||
+		deepActive === host || (Boolean(deepActive) && host.contains(deepActive));
+
+	const postSel = (rootNode && typeof rootNode.getSelection === 'function' ? rootNode.getSelection() : null) || win.getSelection();
+	let selectionValid = false;
+	if (postSel && postSel.rangeCount > 0) {
+		const postRange = postSel.getRangeAt(0);
+		const inHost = host.contains(postRange.startContainer) && host.contains(postRange.endContainer);
+		if (inHost) {
+			if (mode === 'insert_before' || mode === 'insert_after') {
+				selectionValid = postRange.collapsed;
+			} else if (!postRange.collapsed) {
+				let exactBoundaries = false;
+				try {
+					if (expectedRange.startContainer.isConnected && expectedRange.endContainer.isConnected) {
+						exactBoundaries =
+							postRange.compareBoundaryPoints(win.Range.START_TO_START, expectedRange) === 0 &&
+							postRange.compareBoundaryPoints(win.Range.END_TO_END, expectedRange) === 0;
+					}
+				} catch (_) {}
+				if (exactBoundaries) {
+					selectionValid = true;
+				} else {
+					const wantNorm = normalizeSearchStr(targetText || '').trim();
+					const gotNorm = normalizeSearchStr(postRange.toString()).trim();
+					if (wantNorm && gotNorm === wantNorm) {
+						try {
+							const prefixRange = doc.createRange();
+							prefixRange.selectNodeContents(host);
+							prefixRange.setEnd(postRange.startContainer, postRange.startOffset);
+							const priorCount = findAllMatches(normalizeSearchStr(prefixRange.toString()), wantNorm).length;
+							selectionValid = priorCount === (loc.chosenOccurrence - 1);
+						} catch (_) {
+							selectionValid = false;
+						}
+					}
+				}
+			}
+		}
+	}
 
 	const rootStyle = win.getComputedStyle(host);
 	return JSON.stringify({
@@ -1422,7 +1482,8 @@ _PREP_LOCAL_RANGE_JS = (
 			fontSize: rootStyle.fontSize || '',
 			fontFamily: rootStyle.fontFamily || '',
 		},
-		hasFocus: doc.activeElement === host || host.contains(doc.activeElement),
+		hasFocus,
+		selectionValid,
 	});
 }"""
 )
@@ -1659,12 +1720,31 @@ _VERIFY_RICH_TEXT_JS = (
 		}
 		return first;
 	};
-	const normUrl = (u) => (u || '').trim().replace(/\/+$/, '').toLowerCase();
+	const normUrl = (u) => {
+		const raw = (u || '').trim();
+		if (!raw) return '';
+		try {
+			const baseHref = (win && win.location && /^https?:\/\//i.test(win.location.href || ''))
+				? win.location.href
+				: 'https://placeholder.local/';
+			const parsed = new URL(raw, baseHref);
+			const proto = parsed.protocol.toLowerCase();
+			if (proto === 'http:' || proto === 'https:') {
+				const hostPart = parsed.hostname.toLowerCase() + (parsed.port ? ':' + parsed.port : '');
+				const pathPart = parsed.pathname.replace(/\/+$/, '');
+				return `${proto}//${hostPart}${pathPart}${parsed.search}${parsed.hash}`;
+			}
+			return proto + raw.slice(parsed.protocol.length).replace(/\/+$/, '');
+		} catch (_) {
+			return raw.replace(/\/+$/, '');
+		}
+	};
 
-	// Collect all live text nodes + computed styles (no 320-char truncation, no rootStyle filtering).
+	// Collect all live text nodes + computed styles with exact compact character offsets.
 	const liveNodes = [];
 	const walker = doc.createTreeWalker(host, NodeFilter.SHOW_TEXT);
 	let tn;
+	let compactCursor = 0;
 	while ((tn = walker.nextNode())) {
 		if (isVoidOrReadOnly(tn, host)) continue;
 		const txt = normalizeSearchStr(tn.nodeValue || '').trim();
@@ -1675,9 +1755,16 @@ _VERIFY_RICH_TEXT_JS = (
 		const fw = parseInt(cs.fontWeight, 10);
 		const td = (cs.textDecorationLine || cs.textDecoration || '').toLowerCase();
 		const anchor = el.closest('a[href]');
+		const compactPiece = txt.replace(/\s+/g, '');
+		const cStart = compactCursor;
+		const cEnd = cStart + compactPiece.length;
+		compactCursor = cEnd;
 		liveNodes.push({
 			idx: liveNodes.length,
 			text: txt,
+			compact: compactPiece,
+			cStart,
+			cEnd,
 			bold: !isNaN(fw) ? fw >= 600 : (cs.fontWeight === 'bold' || (cs.fontWeight !== 'normal' && Boolean(el.closest('b, strong')))),
 			italic: cs.fontStyle ? /^(italic|oblique)/i.test(cs.fontStyle) : Boolean(el.closest('i, em')),
 			underline: td.includes('underline') || Boolean(el.closest('u')),
@@ -1690,6 +1777,7 @@ _VERIFY_RICH_TEXT_JS = (
 			anchorEl: anchor || null,
 		});
 	}
+	const docCompact = liveNodes.map(ln => ln.compact).join('');
 
 	const fullLiveText = normalizeSearchStr(host.innerText || '');
 	const flatLiveText = fullLiveText.replace(/\n/g, ' ').replace(/\s+/g, ' ').trim();
@@ -1698,35 +1786,7 @@ _VERIFY_RICH_TEXT_JS = (
 	const stripped = [];
 	let textVerified = true;
 
-	const findCoveringNodes = (needle, minIdx = 0) => {
-		const slice = minIdx > 0 ? liveNodes.slice(minIdx) : liveNodes;
-		const exact = slice.filter(ln => ln.text.includes(needle) || (needle.length >= 2 && needle.includes(ln.text) && ln.text.length >= Math.min(needle.length, 4)));
-		if (exact.some(ln => ln.text.includes(needle))) return exact.filter(ln => ln.text.includes(needle));
-		// Handle runs split across multiple adjacent text nodes (e.g. long paragraph or soft-wrapped nodes).
-		const flatNeedle = needle.replace(/\s+/g, ' ').trim();
-		const tightNeedle = flatNeedle.replace(/\s+/g, '');
-		const matched = [];
-		const seenIdx = new Set();
-		for (let i = minIdx; i < liveNodes.length; i++) {
-			let acc = '';
-			const span = [];
-			for (let j = i; j < Math.min(liveNodes.length, i + 12); j++) {
-				acc = acc ? `${acc} ${liveNodes[j].text}` : liveNodes[j].text;
-				span.push(liveNodes[j]);
-				const accTight = span.map(s => s.text).join('');
-				if (acc.includes(flatNeedle) || accTight.includes(tightNeedle)) {
-					for (const item of span) {
-						if (!seenIdx.has(item.idx)) {
-							seenIdx.add(item.idx);
-							matched.push(item);
-						}
-					}
-					break;
-				}
-			}
-		}
-		return matched.length ? matched : exact;
-	};
+	const nodesOverlappingSpan = (start, end) => liveNodes.filter(ln => ln.cEnd > start && ln.cStart < end);
 
 	const containsFull = (needle) => {
 		const norm = normalizeSearchStr(needle).trim();
@@ -1751,6 +1811,7 @@ _VERIFY_RICH_TEXT_JS = (
 	// Verify mode-specific full-text relationships (prevents leftover old text on replace, or wrong-position local edits).
 	const mode = exp.mode || '';
 	const beforeNormText = typeof exp.beforeNormText === 'string' ? exp.beforeNormText : null;
+	const beforeCompact = beforeNormText !== null ? compactStr(beforeNormText) : '';
 	const expectedCompact = compactStr(exp.plainText || '');
 	const targetCompact = compactStr(exp.targetText || '');
 	if (textVerified && mode === 'replace' && expectedCompact) {
@@ -1761,14 +1822,27 @@ _VERIFY_RICH_TEXT_JS = (
 	} else if (textVerified && mode === 'append' && beforeNormText !== null) {
 		const expectedNorm = normalizeSearchStr(exp.plainText || '').trim();
 		if (expectedNorm) {
-			const beforeCount = findAllMatches(beforeNormText, expectedNorm).length;
-			const afterCount = findAllMatches(fullLiveText, expectedNorm).length;
-			if (fullLiveText === beforeNormText && afterCount <= beforeCount && !exp.htmlChanged) {
-				textVerified = false;
-				stripped.push('editor text unchanged after append (write may have been ignored)');
-			} else if (expectedCompact && !compactLive.endsWith(expectedCompact)) {
-				textVerified = false;
-				stripped.push('appended text was not placed at the end of the editor');
+			if (beforeCompact) {
+				if (!compactLive.startsWith(beforeCompact)) {
+					textVerified = false;
+					stripped.push('append overwrote or dropped existing editor content');
+				} else {
+					const appendedTail = compactLive.slice(beforeCompact.length);
+					if (expectedCompact && !appendedTail.endsWith(expectedCompact)) {
+						textVerified = false;
+						stripped.push('appended text was not placed at the end after existing content');
+					}
+				}
+			} else {
+				const beforeCount = findAllMatches(beforeNormText, expectedNorm).length;
+				const afterCount = findAllMatches(fullLiveText, expectedNorm).length;
+				if (fullLiveText === beforeNormText && afterCount <= beforeCount && !exp.htmlChanged) {
+					textVerified = false;
+					stripped.push('editor text unchanged after append (write may have been ignored)');
+				} else if (expectedCompact && !compactLive.endsWith(expectedCompact)) {
+					textVerified = false;
+					stripped.push('appended text was not placed at the end of the editor');
+				}
 			}
 		}
 	} else if (textVerified && (mode === 'insert_before' || mode === 'insert_after')) {
@@ -1806,8 +1880,30 @@ _VERIFY_RICH_TEXT_JS = (
 		}
 	}
 
-	let lastHrefIdx = -1;
-	let lastHrefAnchor = null;
+	// Anchor sequential run matching at the written block's start offset in docCompact.
+	let blockStart = 0;
+	if (mode === 'append' && beforeCompact && docCompact.startsWith(beforeCompact)) {
+		blockStart = beforeCompact.length;
+	} else if (mode === 'insert_before' && targetCompact && expectedCompact) {
+		const p = docCompact.indexOf(expectedCompact + targetCompact);
+		if (p >= 0) blockStart = p;
+	} else if (mode === 'insert_after' && targetCompact && expectedCompact) {
+		const p = docCompact.indexOf(targetCompact + expectedCompact);
+		if (p >= 0) blockStart = p + targetCompact.length;
+	} else if (mode === 'replace_text' && expectedCompact) {
+		let diffIdx = 0;
+		if (beforeCompact) {
+			const lim = Math.min(beforeCompact.length, docCompact.length);
+			while (diffIdx < lim && beforeCompact[diffIdx] === docCompact[diffIdx]) diffIdx++;
+		}
+		const p = docCompact.indexOf(expectedCompact, Math.max(0, diffIdx - expectedCompact.length));
+		blockStart = p >= 0 ? p : Math.max(0, docCompact.indexOf(expectedCompact));
+	} else if (mode !== 'replace' && expectedCompact) {
+		const p = docCompact.indexOf(expectedCompact);
+		if (p >= 0) blockStart = p;
+	}
+
+	let runCursor = blockStart;
 	for (const run of (exp.runs || [])) {
 		const needle = normalizeSearchStr(run.text || '').trim();
 		if (!needle) continue;
@@ -1817,61 +1913,62 @@ _VERIFY_RICH_TEXT_JS = (
 			stripped.push(`text missing: "${label}"`);
 			continue;
 		}
-		// Match live nodes covering this run's full text.
-		const covering = findCoveringNodes(needle);
+		const tightNeedle = needle.replace(/\s+/g, '');
+		if (!tightNeedle) continue;
+		const pos = docCompact.indexOf(tightNeedle, runCursor);
+		if (pos < 0) {
+			if (run.href) {
+				stripped.push(`link href=${run.href} stripped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar link button`);
+			} else if (run.bold || run.italic || run.underline || run.strike || run.color || run.bg || run.fontSize || run.fontFamily) {
+				stripped.push(`formatting out of order or missing on "${label}"`);
+			}
+			continue;
+		}
+		const matchEnd = pos + tightNeedle.length;
+		const covering = nodesOverlappingSpan(pos, matchEnd);
+		runCursor = matchEnd;
 		if (!covering.length) continue;
 
-		if (run.bold && !covering.some(c => c.bold)) {
+		if (run.bold && !covering.every(c => c.bold)) {
 			stripped.push(`bold stripped on "${label}" — use delegate_subgoal(select_text="${label}") with Bold toolbar button`);
 		}
-		if (run.italic && !covering.some(c => c.italic)) {
+		if (run.italic && !covering.every(c => c.italic)) {
 			stripped.push(`italic stripped on "${label}" — use delegate_subgoal(select_text="${label}") with Italic toolbar button`);
 		}
-		if (run.underline && !covering.some(c => c.underline)) {
+		if (run.underline && !covering.every(c => c.underline)) {
 			stripped.push(`underline stripped on "${label}" — use delegate_subgoal(select_text="${label}") with Underline toolbar button`);
 		}
-		if (run.strike && !covering.some(c => c.strike)) {
+		if (run.strike && !covering.every(c => c.strike)) {
 			stripped.push(`strikethrough stripped on "${label}"`);
 		}
 		if (run.color) {
 			const wantRgb = normColor(run.color);
-			if (wantRgb && !covering.some(c => rgbClose(c.color, wantRgb))) {
+			if (wantRgb && !covering.every(c => rgbClose(c.color, wantRgb))) {
 				stripped.push(`color ${run.color} stripped/remapped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar color control`);
 			}
 		}
 		if (run.bg) {
 			const wantBg = normColor(run.bg);
-			if (wantBg && !covering.some(c => rgbClose(c.bg, wantBg))) {
+			if (wantBg && !covering.every(c => rgbClose(c.bg, wantBg))) {
 				stripped.push(`background-color ${run.bg} stripped on "${label}"`);
 			}
 		}
 		if (run.fontSize) {
 			const wantPx = normSizePx(run.fontSize);
-			if (wantPx && !covering.some(c => c.fontSize !== null && Math.abs(c.fontSize - wantPx) <= Math.max(1.5, wantPx * 0.1))) {
+			if (wantPx && !covering.every(c => c.fontSize !== null && Math.abs(c.fontSize - wantPx) <= Math.max(1.5, wantPx * 0.1))) {
 				stripped.push(`font-size ${run.fontSize} stripped/remapped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar font-size dropdown`);
 			}
 		}
 		if (run.fontFamily) {
 			const wantFam = fontGroupOf(run.fontFamily);
-			if (wantFam && !covering.some(c => fontGroupOf(c.fontFamily) === wantFam)) {
+			if (wantFam && !covering.every(c => fontGroupOf(c.fontFamily) === wantFam)) {
 				stripped.push(`font-family ${run.fontFamily} stripped/remapped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar font dropdown`);
 			}
 		}
 		if (run.href) {
 			const wantHref = normUrl(run.href);
-			const minIdx = lastHrefIdx >= 0 ? lastHrefIdx : 0;
-			const linkCovering = findCoveringNodes(needle, minIdx);
-			const matchedLink = linkCovering.find(
-				c =>
-					c.href &&
-					normUrl(c.href) === wantHref &&
-					(c.idx > lastHrefIdx || (c.idx === lastHrefIdx && c.anchorEl && c.anchorEl === lastHrefAnchor))
-			);
-			if (!matchedLink) {
+			if (!covering.every(c => c.href && normUrl(c.href) === wantHref)) {
 				stripped.push(`link href=${run.href} stripped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar link button`);
-			} else {
-				lastHrefIdx = matchedLink.idx;
-				lastHrefAnchor = matchedLink.anchorEl;
 			}
 		}
 	}
@@ -2266,6 +2363,14 @@ async def execute_rich_text_edit(
 					node=node,
 					engine=engine,
 					error='Rich-text editor did not retain focus before local edit.',
+				)
+			if prep.get('selectionValid') is False:
+				return RichTextEditResult(
+					ok=False,
+					editor_label=editor.label,
+					node=node,
+					engine=engine,
+					error='Rich-text editor selection shifted or was lost before local edit.',
 				)
 
 			if mode == 'delete_text':

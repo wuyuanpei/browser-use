@@ -218,6 +218,11 @@ def add_covered_state(shared: dict, questions: dict, model: str | None, image: b
 			del shared['page']['covered_fields']
 
 
+_SCROLL_NOTE_SUFFIX_RE = re.compile(
+	r'(?: (?:remaining_px=\d+|center_(?:below|above)_px=\d+|can_scroll=(?:true|false)|last=scroll_not_moved))+$'
+)
+
+
 def fit_request(shared: dict, questions: dict, model: str | None, image: bool, limit: int) -> tuple[dict, dict, int]:
 	"""Drop optional summaries before reducing the target set. A retry must not mutate the first recorded request."""
 	size = decision.request_size(shared, questions, model, with_image=image)
@@ -227,12 +232,39 @@ def fit_request(shared: dict, questions: dict, model: str | None, image: bool, l
 	operation = questions['operation']
 	options = operation['criteria']
 	click = options.get('CLICK')
-	if 'covered_fields' in page or 'observed_values' in page or 'scroll_targets' in page:
+	scroll = page.get('scroll')
+	has_optional_scroll = isinstance(scroll, dict) and ('viewports_above' in scroll or 'viewports_below' in scroll)
+	if 'covered_fields' in page or 'observed_values' in page or 'scroll_targets' in page or has_optional_scroll:
 		page = dict(page)
 		page.pop('covered_fields', None)
 		page.pop('observed_values', None)
 		page.pop('scroll_targets', None)
+		if has_optional_scroll:
+			trimmed_scroll = dict(scroll)
+			trimmed_scroll.pop('viewports_above', None)
+			trimmed_scroll.pop('viewports_below', None)
+			page['scroll'] = trimmed_scroll
 		shared = {**shared, 'page': page}
+	updated_questions: dict[str, Any] | None = None
+	for q_name in ('scroll_down_target', 'scroll_up_target'):
+		q_obj = questions.get(q_name)
+		if not isinstance(q_obj, dict) or not isinstance(q_obj.get('criteria'), dict):
+			continue
+		crit = q_obj['criteria']
+		trimmed_crit = None
+		for k, v in crit.items():
+			if isinstance(v, str):
+				cleaned = _SCROLL_NOTE_SUFFIX_RE.sub('', v)
+				if cleaned != v:
+					if trimmed_crit is None:
+						trimmed_crit = dict(crit)
+					trimmed_crit[k] = cleaned
+		if trimmed_crit is not None:
+			if updated_questions is None:
+				updated_questions = dict(questions)
+			updated_questions[q_name] = {**q_obj, 'criteria': trimmed_crit}
+	if updated_questions is not None:
+		questions = updated_questions
 	if isinstance(click, dict) and 'item_states' in click:
 		click = dict(click)
 		del click['item_states']
@@ -302,7 +334,9 @@ def planner_dom(
 	attributes = DEFAULT_INCLUDE_ATTRIBUTES if attrs is None else attrs
 	rendering = hints if isinstance(hints, ComponentRendering) else ComponentRendering(hints, {})
 	if rendering.covered and 'value' not in attributes:
-		rendering = ComponentRendering(rendering.hints, {}, rendering.render_row, rendering.keep_indices)
+		rendering = ComponentRendering(
+			rendering.hints, {}, rendering.render_row, rendering.keep_indices, rendering.preserve_href
+		)
 	return DOMTreeSerializer.serialize_tree(dom._root, attributes, include_image_src=image_src, component_hints=rendering)
 
 
@@ -312,9 +346,16 @@ def planner_hints(
 	*,
 	compact_rows: bool = False,
 	keep_indices: bool = False,
+	preserve_href: bool = False,
 ) -> ComponentRendering:
 	hints = {i: ' '.join(f'{name}={_quote(value)}' for name, value in fields.items()) for i, fields in facts.items()}
-	return ComponentRendering(hints, covered or {}, _compact_row if compact_rows and not keep_indices else None, keep_indices)
+	return ComponentRendering(
+		hints,
+		covered or {},
+		_compact_row if compact_rows and not keep_indices else None,
+		keep_indices,
+		preserve_href,
+	)
 
 
 def _detail(key: str, detail: dict, ctx: dict, section: str | None) -> str:
@@ -378,11 +419,12 @@ def _align_scroll_containers(
 	up_crit = questions.get('scroll_up_target', {}).get('criteria', {})
 	if not down_crit and not up_crit:
 		return
-	# Detect whether the immediately preceding executed action was a failed scroll on a specific target.
-	failed_scroll_target: str | None = None
+	# Detect whether the immediately preceding executed action was a failed scroll on a specific (direction, target) of this page.
+	failed_scroll: tuple[str, str] | None = None
 	if run is not None and run.executed_actions:
 		last = run.executed_actions[-1]
-		if last.operation in ('SCROLL_DOWN', 'SCROLL_UP'):
+		same_page = not (last.url_after and obs.url and last.url_after != obs.url)
+		if same_page and last.operation in ('SCROLL_DOWN', 'SCROLL_UP'):
 			moved: bool | None = None
 			if last.scroll_effect and last.scroll_effect.measurable and last.scroll_effect.url_changed is False:
 				deltas = (
@@ -394,7 +436,7 @@ def _align_scroll_containers(
 			elif last.page_changed is False:
 				moved = False
 			if moved is False:
-				failed_scroll_target = last.target_key or 'page'
+				failed_scroll = (last.operation, last.target_key or 'page')
 	raw_page_scroll = page.get('scroll')
 	page_scroll: dict[str, Any] = raw_page_scroll if isinstance(raw_page_scroll, dict) else {}
 	px_below = int(page_scroll.get('pixels_below') or 0)
@@ -403,7 +445,7 @@ def _align_scroll_containers(
 	center_above = int(page_scroll.get('center_pixels_above') or 0)
 	multi_containers = len(down_crit) > 1 or len(up_crit) > 1
 	center_mismatch = (px_below == 0 and center_below > 0) or (px_above == 0 and center_above > 0)
-	if not (multi_containers or failed_scroll_target is not None or center_mismatch):
+	if not (multi_containers or failed_scroll is not None or center_mismatch):
 		return
 	regions_by_key = {r.key: r for r in obs.scroll_regions}
 	all_keys = list(dict.fromkeys([*down_crit.keys(), *up_crit.keys()]))
@@ -426,18 +468,15 @@ def _align_scroll_containers(
 			info['remaining_up_px'] = rem_up
 			info['can_scroll_down'] = rem_down > 0
 			info['can_scroll_up'] = rem_up > 0
-		else:
-			info['can_scroll_down'] = key in down_crit
-			info['can_scroll_up'] = key in up_crit
-		if failed_scroll_target == key:
-			info['last'] = 'scroll_not_moved'
+		if failed_scroll is not None and failed_scroll[1] == key:
+			info['last_not_moved'] = failed_scroll[0].lower()
 		targets_summary.append(info)
 	if targets_summary:
 		page['scroll_targets'] = targets_summary
 	by_key = {item['key']: item for item in targets_summary}
-	for q_name, rem_field, can_field, center_field in (
-		('scroll_down_target', 'remaining_down_px', 'can_scroll_down', 'center_below_px'),
-		('scroll_up_target', 'remaining_up_px', 'can_scroll_up', 'center_above_px'),
+	for q_name, op_name, rem_field, can_field, center_field in (
+		('scroll_down_target', 'SCROLL_DOWN', 'remaining_down_px', 'can_scroll_down', 'center_below_px'),
+		('scroll_up_target', 'SCROLL_UP', 'remaining_up_px', 'can_scroll_up', 'center_above_px'),
 	):
 		crit = questions.get(q_name, {}).get('criteria')
 		if not isinstance(crit, dict):
@@ -453,13 +492,27 @@ def _align_scroll_containers(
 				notes.append(f'{center_field}={item[center_field]}')
 			if can_field in item:
 				notes.append(f'can_scroll={"true" if item[can_field] else "false"}')
-			if item.get('last') == 'scroll_not_moved':
+			if failed_scroll == (op_name, key):
 				notes.append('last=scroll_not_moved')
 			if notes:
 				crit[key] = rendered + ' ' + ' '.join(notes)
 
 
-_QUOTED_NAME_RE = re.compile(r'"([^"]+)"')
+def _structured_field_name(key: str, field_crit: dict[str, Any], field_names: dict[str, str]) -> str:
+	"""Return a field's authoritative name without mistaking placeholder=... or attributes for its label."""
+	if key in field_names:
+		return field_names[key]
+	elem = str(field_crit.get('element', ''))
+	role = str(field_crit.get('role', ''))
+	prefix = f'[{key}] {role} '
+	if elem.startswith(prefix) and elem[len(prefix) : len(prefix) + 1] == '"':
+		try:
+			decoded, _ = json.JSONDecoder().raw_decode(elem, len(prefix))
+			if isinstance(decoded, str):
+				return decoded.strip()
+		except json.JSONDecodeError:
+			pass
+	return ''
 
 
 def compact_questions(
@@ -508,6 +561,11 @@ def compact_questions(
 	items = []
 	seen = set()
 	fields = original.get('type_text_target', {}).get('criteria', {})
+	field_names = (
+		{c.key: (c.name or '').strip() for c in obs.candidates.get('TYPE_TEXT', [])}
+		if obs is not None
+		else {}
+	)
 	for name, q in questions.items():
 		if not name.endswith('_target'):
 			continue
@@ -529,11 +587,12 @@ def compact_questions(
 					status.append(_quote(ctx['table_row']) + '=' + _quote(ctx['table_column']))
 			elif key in fields:
 				if v.get('current_value'):
-					field_label = ctx.get('nearby_text') or ctx.get('table_row') or ctx.get('row') or ''
-					if not field_label:
-						elem = str(fields[key].get('element', ''))
-						if match := _QUOTED_NAME_RE.search(elem):
-							field_label = match.group(1).strip()
+					field_label = (
+						ctx.get('nearby_text')
+						or ctx.get('table_row')
+						or ctx.get('row')
+						or _structured_field_name(key, fields[key], field_names)
+					)
 					if field_label:
 						status.append(f'[{key}] {_quote(field_label)} value=' + _quote(v['current_value']))
 			elif desc := ctx.get('item') or ctx.get('nearby_text'):

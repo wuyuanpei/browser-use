@@ -640,7 +640,11 @@ class BrowserUseRun:
 
 		async def traced(messages, output_format=None, **kwargs):
 			self._sync_planner_parse_feedback()
-			request = dict(model=execution.model, messages=[message.model_dump(mode='json') for message in messages])
+			request = dict(
+				model=execution.model,
+				max_tokens=execution.max_tokens,
+				messages=[message.model_dump(mode='json') for message in messages],
+			)
 			role = self._model_role.get()
 			kind = role or PROVIDER
 			with self.model_call(kind, model=execution.model, request=request, **({'role': role} if role else {})) as record:
@@ -688,6 +692,7 @@ class BrowserUseRun:
 				{
 					**bundle_updates,
 					'mode': settings.execution_mode,
+					'planner_max_tokens': execution.max_tokens,
 					'context_mode': settings.jev_context_mode,
 					'record_candidate_diagnostics': settings.record_candidate_diagnostics,
 					'checks': {'confidence': settings.confidence_check},

@@ -1,6 +1,8 @@
 """Stage 1B tests: field identity (unlabeled + generic placeholders), offscreen in operation, SlimInst, and scroll alignment."""
 
 from copy import deepcopy
+from types import SimpleNamespace
+from typing import Any, cast
 
 from browser_use.agent.jev import components, decision, helpers, questions, state
 from browser_use.agent.jev.views import (
@@ -12,10 +14,14 @@ from browser_use.agent.jev.views import (
 	ScrollEffect,
 	ScrollRegion,
 	SubgoalRun,
+	System1Reply,
 )
+from browser_use.dom.views import SerializedDOMState
 from tests.ci.jev_support import jev_browser as _jev_browser  # noqa: F401
 from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
 from tests.ci.jev_support import serve_page
+from tests.ci.test_jev_agent_integration import make_agent
+from tests.ci.test_jev_dom_perception import _make_node
 
 
 def _run(objective: str = 'Fill form', completion: str = 'Done') -> SubgoalRun:
@@ -61,21 +67,30 @@ async def test_unlabeled_and_generic_placeholder_inputs_recover_field_identity_i
 				<label for="other-id">他人标签</label>
 				<input id="bare" type="text" />
 			</div>
+			<div class="nested-foreign-label">
+				<div><label for="other-id">Email</label></div>
+				<input id="nested-bare" type="text" />
+			</div>
+			<input id="other-id" type="text" />
 		</form>
 		""",
 	)
 	await jev_browser.navigate_to(url)
 	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
 	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	fields = obs.candidates['TYPE_TEXT']
 	by_id = {}
-	for c in obs.candidates['TYPE_TEXT']:
+	for c in fields:
 		assert c.index is not None
 		node = summary.dom_state.selector_map[c.index]
 		by_id[node.attributes.get('id')] = c
 
-	# 1) Unlabeled Weibo-style inputs recover nearby_text (skipping pure URL prefix)
+	# 1) Unlabeled Weibo-style inputs recover nearby_text (skipping pure URL prefix) with inferred provenance
 	assert by_id['nick'].context.get('nearby_text') == '昵称'
+	assert by_id['nick'].nearby_text_inferred is True
 	assert by_id['domain'].context.get('nearby_text') == '个性域名'
+	# Heuristic nearby_text helps Jev/Text Helper without triggering deterministic literal bypass!
+	assert decision.resolve_input_literal('昵称=WrongBypass', by_id['nick'], fields) is None
 
 	# 2) Generic placeholder "请输入" inputs recover their distinct question titles AND reach Text Helper via field_info()
 	assert '就业帮助' in by_id['q14'].context.get('nearby_text', '')
@@ -83,10 +98,26 @@ async def test_unlabeled_and_generic_placeholder_inputs_recover_field_identity_i
 	assert '就业帮助' in helpers.field_info(by_id['q14'])['context'].get('nearby_text', '')
 	assert '企业招聘会' in helpers.field_info(by_id['q16'])['context'].get('nearby_text', '')
 
-	# 3) Anti-bleed guard: container with 2 controls or <label for="other-id"> MUST NOT leak onto unrelated inputs
+	# 3) Anti-bleed guard: container with 2 controls or direct/nested <label for="other-id"> MUST NOT leak onto unrelated inputs
 	assert 'nearby_text' not in by_id['a1'].context
 	assert 'nearby_text' not in by_id['a2'].context
 	assert 'nearby_text' not in by_id['bare'].context
+	assert 'nearby_text' not in by_id['nested-bare'].context
+	assert decision.resolve_input_literal('Email=leak@test.com', by_id['nested-bare'], fields) is None
+
+
+def test_truncated_container_scan_refuses_to_infer_exclusive_label():
+	# Container with >80 children exceeds scan cap -> must fail closed and NOT infer an exclusive label
+	parent = _make_node('div', node_id=1)
+	lbl = _make_node('div', node_id=2, text='Header Label')
+	inp = _make_node('input', node_id=3, attrs={'id': 'a'})
+	fillers = [_make_node('span', node_id=10 + i, text=f'x{i}') for i in range(85)]
+	inp2 = _make_node('input', node_id=200, attrs={'id': 'b'})
+	parent.children_nodes = [lbl, inp, *fillers, inp2]
+	for ch in parent.children_nodes:
+		ch.parent_node = parent
+	label, explicit = state._exclusive_field_label(inp)
+	assert label == '' and explicit is False
 
 
 def test_operation_target_exposes_offscreen_direction_and_slim_instructions():
@@ -156,6 +187,7 @@ def test_operation_target_exposes_offscreen_direction_and_slim_instructions():
 def test_scroll_container_alignment_and_safe_labeled_observed_values():
 	page_scroll = Candidate(key='page', kind='scroll', role='page', name='the whole page')
 	region = Candidate(key='region:18743', kind='scroll', role='region', name='Scrollable region')
+	unmeasured_idx = Candidate(key='55', kind='scroll', index=55, role='div', name='Scrollable panel')
 	labeled_tb = Candidate(
 		key='10',
 		kind='element',
@@ -167,13 +199,15 @@ def test_scroll_container_alignment_and_safe_labeled_observed_values():
 		editable=True,
 		context={'nearby_text': '昵称'},
 	)
-	unlabeled_tb = Candidate(
+	unlabeled_with_placeholder_tb = Candidate(
 		key='11',
 		kind='element',
 		index=11,
 		role='textbox',
 		tag='input',
+		input_type='text',
 		name='',
+		placeholder='foo',
 		value='secret-default',
 		editable=True,
 	)
@@ -202,7 +236,11 @@ def test_scroll_container_alignment_and_safe_labeled_observed_values():
 		can_go_back=False,
 		is_pdf=False,
 		state_error=None,
-		candidates={'SCROLL_DOWN': [page_scroll, region], 'TYPE_TEXT': [labeled_tb, unlabeled_tb]},
+		candidates={
+			'SCROLL_DOWN': [page_scroll, region, unmeasured_idx],
+			'SCROLL_UP': [page_scroll, region, unmeasured_idx],
+			'TYPE_TEXT': [labeled_tb, unlabeled_with_placeholder_tb],
+		},
 	)
 	run = _run('Scroll list to bottom', 'Last item visible')
 	run.actions.append(
@@ -232,8 +270,12 @@ def test_scroll_container_alignment_and_safe_labeled_observed_values():
 	qs = decision.build_questions(
 		obs,
 		run,
-		['SCROLL_DOWN', 'TYPE_TEXT', 'STEP_DONE'],
-		selected_targets={'SCROLL_DOWN': [page_scroll, region], 'TYPE_TEXT': [labeled_tb, unlabeled_tb]},
+		['SCROLL_DOWN', 'SCROLL_UP', 'TYPE_TEXT', 'STEP_DONE'],
+		selected_targets={
+			'SCROLL_DOWN': [page_scroll, region, unmeasured_idx],
+			'SCROLL_UP': [page_scroll, region, unmeasured_idx],
+			'TYPE_TEXT': [labeled_tb, unlabeled_with_placeholder_tb],
+		},
 	)
 	wire = components.compact_questions(shared, qs, {}, obs=obs, run=run)
 
@@ -242,17 +284,88 @@ def test_scroll_container_alignment_and_safe_labeled_observed_values():
 	# wire page.scroll adds viewports_above/below
 	assert shared['page']['scroll']['viewports_above'] == 2.0
 	assert shared['page']['scroll']['viewports_below'] == 0.0
-	# scroll_targets and scroll_down_target criteria expose physical remaining_px & last=scroll_not_moved
-	assert len(shared['page']['scroll_targets']) == 2
+	# scroll_targets and scroll_down_target criteria expose physical remaining_px & direction-bound last=scroll_not_moved
+	assert len(shared['page']['scroll_targets']) == 3
 	sd = wire['scroll_down_target']['criteria']
+	su = wire['scroll_up_target']['criteria']
 	assert 'remaining_px=0' in sd['page'] and 'can_scroll=false' in sd['page'] and 'last=scroll_not_moved' in sd['page']
+	# SCROLL_DOWN failure MUST NOT leak onto SCROLL_UP!
+	assert 'last=scroll_not_moved' not in su['page']
+	assert 'remaining_px=1440' in su['page'] and 'can_scroll=true' in su['page']
 	assert 'remaining_px=1500' in sd['region:18743'] and 'can_scroll=true' in sd['region:18743']
+	# Unmeasured indexed scroll container MUST NOT fabricate can_scroll=true
+	assert 'can_scroll' not in sd['55'] and 'can_scroll' not in su['55']
+	idx_summary = next(item for item in shared['page']['scroll_targets'] if item['key'] == '55')
+	assert 'can_scroll_down' not in idx_summary and 'can_scroll_up' not in idx_summary
 
-	# observed_values keeps labeled textbox (with label!) and omits unlabeled bare textbox
+	# observed_values keeps labeled textbox and omits unlabeled textbox even when placeholder="foo" is present!
 	ov = shared['page']['observed_values']
 	assert any('[10] "昵称" value="用户7994"' in x for x in ov)
 	assert not any('[11]' in x for x in ov)
+	assert not any('placeholder=' in x for x in ov)
 
-	# fit_request drops scroll_targets before displacing candidates when over budget
-	trimmed_state, _, _ = components.fit_request(shared, wire, 'jev-latest', False, 10)
+	# fit_request drops scroll_targets, viewports_*, AND inline scroll notes so borderline requests stay under budget!
+	base_size = decision.request_size(shared, wire, 'jev-latest', with_image=False)
+	trimmed_state, trimmed_wire, new_size = components.fit_request(shared, wire, 'jev-latest', False, base_size - 1)
+	assert new_size < base_size
 	assert 'scroll_targets' not in trimmed_state['page']
+	assert 'viewports_above' not in trimmed_state['page']['scroll']
+	assert 'remaining_px=' not in trimmed_wire['scroll_down_target']['criteria']['page']
+	assert 'last=scroll_not_moved' not in trimmed_wire['scroll_down_target']['criteria']['page']
+	# All scroll candidates remain intact (not displaced)
+	assert set(trimmed_wire['scroll_down_target']['criteria'].keys()) == {'page', 'region:18743', '55'}
+
+
+async def test_focus_click_review_handles_offscreen_candidate_without_keyerror(tmp_path):
+	agent = make_agent(
+		'Click button',
+		[],
+		JevSettings(jev_api_key='test', trace_path=tmp_path / 'trace.jsonl'),
+	)
+	ex = agent._jev
+	assert ex is not None
+	on_btn = Candidate(key='1', kind='element', index=1, role='button', tag='button', name='Save')
+	off_btn = Candidate(
+		key='2', kind='element', index=2, role='button', tag='button', name='Next', context={'offscreen': 'below'}
+	)
+	obs = Observation(
+		step=1,
+		url='https://example.test/',
+		title='T',
+		visible_text='T',
+		fingerprint='fp',
+		scroll={'x': 0, 'y': 0, 'pixels_above': 0, 'pixels_below': 500},
+		links=[],
+		tabs=[],
+		can_go_back=False,
+		is_pdf=False,
+		state_error=None,
+		candidates={'CLICK': [on_btn]},
+		offscreen_clicks=[off_btn],
+	)
+	summary = cast(
+		Any,
+		SimpleNamespace(
+			url='https://example.test/',
+			state_error=None,
+			jev_alignment_drift=None,
+			jev_viewport={'target_id': 't1', 'document': 1.0, 'url': 'https://example.test/'},
+			dom_state=SerializedDOMState(None, {}),
+		),
+	)
+	questions_dict = {
+		'operation': {'type': 'choice', 'criteria': {'CLICK': {'current_targets': ['[1] button "Save"', '[2] button "Next"']}}, 'instructions': ''},
+		'click_target': {'type': 'choice', 'criteria': {'1': on_btn.criterion(), '2': off_btn.criterion()}, 'instructions': ''},
+	}
+	reply = System1Reply(
+		answers={
+			'operation': {'answer': 'CLICK', 'confidence': 0.9, 'probabilities': {'CLICK': 0.9}},
+			'click_target': {'answer': '2', 'confidence': 0.6, 'probabilities': {'2': 0.6, '1': 0.4}},
+		},
+		latency_ms=10,
+		attempts=[],
+		has_probabilities=True,
+	)
+	proofs, aliases = await ex._focus_click_review(summary, obs, reply, questions_dict)
+	assert proofs == {} and aliases == {}
+	await ex.aclose()

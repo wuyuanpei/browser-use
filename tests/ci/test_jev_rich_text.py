@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from browser_use import Agent
+from browser_use.agent.jev import state as jev_state
 from browser_use.agent.jev.rich_text import execute_rich_text_edit, sanitize_rich_html
 from browser_use.agent.jev.views import JevSettings
 from tests.ci.conftest import create_mock_llm
@@ -849,7 +850,7 @@ async def test_false_positive_guards_delete_prefix_truncation_and_zero_occurrenc
 	pr_res = await execute_rich_text_edit(jev_browser, summary, None, mode='append', html_content='<p>NEW_END</p>')
 	assert not pr_res.ok and not pr_res.text_verified
 
-	# 8) baseline_probe.js must respect CSS font-weight:400 on <strong> and font-style:normal on <em>
+	# 8) baseline_probe.js and read_rich_text_format must respect CSS font-weight:400 on <strong> and font-style:normal on <em>
 	css_reset_url = serve_page(
 		httpserver,
 		'/css-reset-bold',
@@ -867,3 +868,147 @@ async def test_false_positive_guards_delete_prefix_truncation_and_zero_occurrenc
 	assert not any(f.get('bold') and any('取消加粗' in r for r in f.get('runs', [])) for f in formats)
 	assert not any(f.get('italic') and any('取消斜体' in r for r in f.get('runs', [])) for f in formats)
 	assert any(f.get('bold') and any('真正加粗' in r for r in f.get('runs', [])) for f in formats)
+	summary_css = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	ce_node = next(n for n in summary_css.dom_state.selector_map.values() if n.attributes.get('id') == 'ce')
+	rt_fmt = await jev_state.read_rich_text_format(jev_browser, ce_node)
+	assert rt_fmt is not None
+	assert 'bold' in rt_fmt and '真正加粗' in rt_fmt
+	assert 'bold "取消加粗"' not in rt_fmt and 'italic "取消斜体"' not in rt_fmt
+
+	# 9) Real Chromium Probe: append that overwrites existing content (OLD -> NEW) MUST fail text_verified
+	overwrite_append_url = serve_page(
+		httpserver,
+		'/overwrite-on-append',
+		"""
+		<div id="oa" class="public-DraftEditor-content" contenteditable="true" style="width:420px;height:120px">
+			<div data-block="true">OLD_KEEP</div>
+		</div>
+		<script>
+		const oa = document.getElementById('oa');
+		oa.addEventListener('paste', (e) => {
+			e.preventDefault();
+			const txt = e.clipboardData.getData('text/plain') || '';
+			oa.innerHTML = '<div data-block="true">' + txt + '</div>';
+		});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(overwrite_append_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	oa_res = await execute_rich_text_edit(jev_browser, summary, None, mode='append', html_content='<p>NEW_TAIL</p>')
+	assert not oa_res.ok and not oa_res.text_verified
+
+	# 10) Real Chromium Probe: split text nodes on duplicate-text links (A, B, A) MUST pass, while unrelated middle X carrying href or path case mismatch MUST fail
+	split_ok_url = serve_page(
+		httpserver,
+		'/split-links-ok',
+		"""
+		<div id="sp" class="public-DraftEditor-content" contenteditable="true" style="width:420px;height:120px">
+			<div data-block="true">init</div>
+		</div>
+		<script>
+		const sp = document.getElementById('sp');
+		sp.addEventListener('paste', (e) => {
+			e.preventDefault();
+			sp.innerHTML =
+				'<div data-block="true">'
+				+ '<a href="https://a.example/PathA"><span>foo</span><span>bar</span></a> '
+				+ '<a href="https://b.example/PathB">foobar</a> '
+				+ '<a href="https://a.example/PathA">foobar</a>'
+				+ '</div>';
+		});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(split_ok_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	sp_ok = await execute_rich_text_edit(
+		jev_browser,
+		summary,
+		None,
+		mode='replace',
+		html_content=(
+			'<p><a href="https://a.example/PathA">foobar</a> '
+			'<a href="https://b.example/PathB">foobar</a> '
+			'<a href="https://a.example/PathA">foobar</a></p>'
+		),
+	)
+	assert sp_ok.ok and sp_ok.text_verified and sp_ok.style_verified
+
+	# Case-sensitive path mismatch (/patha vs /PathA) MUST fail style_verified
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	sp_case = await execute_rich_text_edit(
+		jev_browser,
+		summary,
+		None,
+		mode='replace',
+		html_content=(
+			'<p><a href="https://a.example/patha">foobar</a> '
+			'<a href="https://b.example/PathB">foobar</a> '
+			'<a href="https://a.example/PathA">foobar</a></p>'
+		),
+	)
+	assert sp_case.text_verified and not sp_case.style_verified
+
+	# Unrelated middle node X carrying href between two unlinked split AB pairs MUST fail style_verified
+	middle_x_url = serve_page(
+		httpserver,
+		'/middle-x-link',
+		"""
+		<div id="mx" class="public-DraftEditor-content" contenteditable="true" style="width:420px;height:120px">
+			<div data-block="true">init</div>
+		</div>
+		<script>
+		const mx = document.getElementById('mx');
+		mx.addEventListener('paste', (e) => {
+			e.preventDefault();
+			mx.innerHTML =
+				'<div data-block="true">'
+				+ '<span>A</span><span>B</span> '
+				+ '<a href="https://a.example/PathA">X</a> '
+				+ '<span>A</span><span>B</span>'
+				+ '</div>';
+		});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(middle_x_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	mx_res = await execute_rich_text_edit(
+		jev_browser,
+		summary,
+		None,
+		mode='replace',
+		html_content='<p><a href="https://a.example/PathA">AB</a> X AB</p>',
+	)
+	assert mx_res.text_verified and not mx_res.style_verified
+
+	# 11) Real Chromium Probe: selectionchange shifting selection to another duplicate occurrence MUST fail delete_text before Backspace
+	sel_shift_url = serve_page(
+		httpserver,
+		'/sel-shift-local',
+		"""
+		<div id="ss" contenteditable="true" style="width:420px;height:120px">first <span id="d1">dup</span> middle <span id="d2">dup</span> end</div>
+		<script>
+		document.addEventListener('selectionchange', () => {
+			const sel = window.getSelection();
+			const d1 = document.getElementById('d1');
+			const d2 = document.getElementById('d2');
+			if (!sel || !sel.rangeCount || !d1 || !d2) return;
+			const r = sel.getRangeAt(0);
+			if (d1.contains(r.startContainer)) {
+				const moved = document.createRange();
+				moved.selectNodeContents(d2);
+				sel.removeAllRanges();
+				sel.addRange(moved);
+			}
+		});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(sel_shift_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	ss_res = await execute_rich_text_edit(jev_browser, summary, None, mode='delete_text', target_text='dup', occurrence=1)
+	assert not ss_res.ok and 'selection' in (ss_res.error or '').lower()
+	ss_text = await browser_eval(jev_browser, "document.getElementById('ss').innerText")
+	assert ss_text.count('dup') == 2

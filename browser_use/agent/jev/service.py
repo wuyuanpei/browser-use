@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
@@ -494,6 +494,9 @@ class JevExecutor:
 		self._source: _SOURCE = 'llm'
 		self._planner_attempt = 0
 		self._first_capture = 0
+		self._first_action = 0
+		self._task_start_step = 0
+		self._legacy_finish_page: tuple[int, tuple[str, str]] | None = None
 		self._failed_finish_basis: _FinishSaveBasis | None = None
 		self._progress_urls: set[str] = set()
 		self._stalled_pages: dict[str, tuple[int, str]] = {}
@@ -609,16 +612,25 @@ class JevExecutor:
 		)
 
 	def _task_scoped_captures(self) -> bool:
-		return self.planner_context is not None or self.save_current or self._finish_answer
+		return self.planner_context is not None or self.save_current
 
 	def _capture_start(self) -> int:
 		return self._first_capture if self._task_scoped_captures() else 0
+
+	def _task_scoped_actions(self) -> list[ActionRecord]:
+		return self.task_actions[self._first_action :] if self._task_scoped_captures() else self.task_actions
+
+	def _task_observation_start(self) -> int:
+		return self._task_start_step if self._task_scoped_captures() else 0
 
 	def on_new_task(self):
 		"""Start a new delegation history, reopening the backend after a completed run."""
 		self._budget_started = monotonic()
 		if self.skills:
 			self.skills.reset()
+		self._task_start_step = self.step
+		self._first_action = len(self.task_actions)
+		self._legacy_finish_page = None
 		if self._finish_answer:
 			self._finish_evidence = FinishEvidence()
 			self._finish_gap_reviewed = False
@@ -761,7 +773,7 @@ class JevExecutor:
 			save_error = self._retain_viewport() if save_requested else None
 			if save_error and not self.finish_recovery:
 				return ActionResult(error=save_error)
-			capture_count = len(self.captures.records) - self._first_capture
+			capture_count = len(self.captures.records) - self._capture_start()
 			prior_failure = self._failed_finish_basis
 			reviewing = self.finish_recovery and (save_error is not None or prior_failure is not None)
 			success = params.success
@@ -802,7 +814,7 @@ class JevExecutor:
 				reason += '\nUnverified requirements: ' + '; '.join(params.unverified_requirements)
 			elif (
 				success
-				and len(self.captures.records) > self._first_capture
+				and len(self.captures.records) > self._capture_start()
 				and params.unverified_requirements is None
 				and self.gate.evaluate('completion', True, 'Planner omitted the unverified requirements list.', self.step)
 			):
@@ -973,14 +985,14 @@ class JevExecutor:
 		last_action = next(
 			(
 				action.step
-				for action in reversed(self.task_actions)
+				for action in reversed(self._task_scoped_actions())
 				if action.status == 'executed_ok' and action.operation not in {'COLLECT', 'WAIT'}
 			),
 			None,
 		)
 		captures = frozenset(
 			sha256(json.dumps([r.url, rules.content_lines(r.text), r.links], sort_keys=True).encode()).digest()
-			for r in self.captures.records[self._first_capture :]
+			for r in self.captures.records[self._capture_start() :]
 		)
 		return _FinishSaveBasis(target, url, document[1] if document else None, last_action, captures)
 
@@ -1620,20 +1632,32 @@ class JevExecutor:
 			step=self.step,
 		)
 
-	def _prepare_legacy_finish_evidence(self, page: tuple[str, str] | None) -> None:
+	def prepare_legacy_finish_evidence(self, rendered_state: str | None = None) -> None:
 		if self._finish_evidence is None or self.planner_context is not None:
 			return
+		pending_page = self._legacy_finish_page
 		summary = self._routed_observation
-		if not summary or not page:
+		if not summary or not pending_page or pending_page[0] != self.step:
 			self._finish_evidence.pending = None
 			return
 		document = state.captured_document(summary)
 		if not document or self._routed_target != (self.step, document[0]):
 			self._finish_evidence.pending = None
 			return
-		url, text = page
+		url, text = pending_page[1]
 		unsafe = bool(summary.state_error or summary.jev_alignment_drift or url != summary.url)
-		dom_text = summary.dom_state.llm_representation(include_attributes=self.agent.settings.include_attributes)
+		dom_text: str | None = None
+		if rendered_state:
+			start_tag = '<browser_state>'
+			end_tag = '</browser_state>'
+			start_idx = rendered_state.find(start_tag)
+			end_idx = rendered_state.rfind(end_tag)
+			if start_idx != -1 and end_idx > start_idx:
+				dom_text = rendered_state[start_idx : end_idx + len(end_tag)]
+			else:
+				dom_text = rendered_state
+		if not dom_text:
+			dom_text = summary.dom_state.llm_representation(include_attributes=self.agent.settings.include_attributes)
 		frame = PageFrame(dom_text, decision.page_text(text), document, unsafe=unsafe)
 		links = (summary.jev_viewport or {}).get('links', [])
 		self._finish_evidence.prepare(self.step, frame, text, rules.observed_link_pairs(links))
@@ -1642,7 +1666,9 @@ class JevExecutor:
 		self._source = 'llm'
 		self._planner_attempt = 0
 		self.usage.roles['planner'].decisions += 1
-		self._prepare_legacy_finish_evidence(page)
+		if self._finish_evidence is not None and self.planner_context is None:
+			self._finish_evidence.pending = None
+			self._legacy_finish_page = (self.step, page) if page is not None else None
 		run = self.runs[-1] if len(self.runs) > self._first_run else None
 		handback = self._handback_message
 		omit_objective = False
@@ -2068,7 +2094,7 @@ class JevExecutor:
 			if text is None:
 				try:
 					text = await self.helpers.text(
-						self.agent.task, run, obs, target, [a for a in self.task_actions if a.executed]
+						self.agent.task, run, obs, target, [a for a in self._task_scoped_actions() if a.executed]
 					)
 				except Exception:
 					text = None
@@ -2160,7 +2186,7 @@ class JevExecutor:
 		error = None
 		try:
 			review = await self.helpers.authorize(
-				self.agent.task, run, obs, proposed, [a for a in self.task_actions if a.executed]
+				self.agent.task, run, obs, proposed, [a for a in self._task_scoped_actions() if a.executed]
 			)
 			allowed, reason = review.authorized, review.reason
 		except Exception as exc:
@@ -2244,7 +2270,7 @@ class JevExecutor:
 			obs,
 			run,
 			task,
-			self.task_actions,
+			self._task_scoped_actions(),
 			research,
 			vision=(str(uuid4()), image) if image else None,
 			execution_effects=self._effects if self.execution_feedback else None,
@@ -2457,14 +2483,22 @@ class JevExecutor:
 		if document is None:
 			return {}, {}
 		original = questions['click_target']['criteria']
-		candidates = {c.key: c for c in obs.candidates['CLICK']}
+		candidates = {c.key: c for c in (*obs.offscreen_clicks, *obs.candidates['CLICK'])}
 		criteria: dict[str, Any] = {}
 		proofs: dict[str, _ReviewedClick] = {}
 		aliases: dict[str, str] = {}
 		for key in decision.review_click_keys(reply):
+			if key not in original or key not in candidates:
+				continue
 			criteria[key] = original[key]
 			candidate = candidates[key]
-			if candidate.index is None or candidate.risky_effect or candidate.is_submit or candidate.editable:
+			if (
+				candidate.index is None
+				or candidate.risky_effect
+				or candidate.is_submit
+				or candidate.editable
+				or candidate.context.get('offscreen')
+			):
 				continue
 			node = summary.dom_state.selector_map.get(candidate.index)
 			if node is None:
@@ -2505,7 +2539,7 @@ class JevExecutor:
 	async def _review_persisting_click_split(
 		self, run: SubgoalRun, obs: Observation, proofs: dict[str, _ReviewedClick], criteria: dict[str, Any]
 	) -> Candidate | None:
-		candidates = {c.key: c for c in obs.candidates['CLICK'] if c.key in proofs}
+		candidates = {c.key: c for c in (*obs.offscreen_clicks, *obs.candidates['CLICK']) if c.key in proofs}
 		pairs = [
 			(outer.key, inner.key)
 			for outer in candidates.values()
@@ -3280,6 +3314,13 @@ class JevExecutor:
 			if self.planner_context is not None:
 				self.planner_context.commit(output, results)
 			if self._finish_evidence is not None:
+				if (
+					self.planner_context is None
+					and self._finish_evidence.pending is None
+					and self._legacy_finish_page is not None
+					and self._legacy_finish_page[0] == self.step
+				):
+					self.prepare_legacy_finish_evidence()
 				self._finish_evidence.commit()
 			executed_names: list[str] = []
 			for i, result in enumerate(results):
@@ -3699,6 +3740,8 @@ class JevExecutor:
 				target_id=target_id,
 				source_document=document,
 				dom_text=dom_text,
+				alignment_drift=dict(observation.jev_alignment_drift) if observation.jev_alignment_drift else None,
+				captured_at=time(),
 			)
 		return dom_text, final_obs
 
@@ -3724,7 +3767,7 @@ class JevExecutor:
 			else None
 		)
 		covered = self.covered_fields or components.covered_fields(observation.dom_state, secrets)
-		hints = components.planner_hints(facts, covered, compact_rows=False, keep_indices=False)
+		hints = components.planner_hints(facts, covered, compact_rows=False, keep_indices=False, preserve_href=True)
 		compact = components.planner_dom(observation.dom_state, attrs, False, hints)
 		compact = compact[: agent.settings.max_clickable_elements_length]
 		if agent.sensitive_data:
@@ -3734,8 +3777,9 @@ class JevExecutor:
 	def _trace_finish_urls(self, step: int, answer: str, records: Sequence[Capture]) -> None:
 		observed = {record.url for record in records}
 		observed.update(link['url'] for record in records for link in record.links)
+		obs_start = self._task_observation_start()
 		for obs in self.observations:
-			if not obs.state_error and obs.step >= self._finish_task_start:
+			if not obs.state_error and obs.step >= obs_start:
 				observed.add(obs.url)
 				observed.update(link['url'] for link in obs.links)
 		summary = self._routed_observation
@@ -3791,6 +3835,13 @@ class JevExecutor:
 			links = {}
 			current = None
 			if has_finish_refs(finish.get('answer') or ''):
+				if (
+					self.planner_context is None
+					and evidence.pending is None
+					and self._legacy_finish_page is not None
+					and self._legacy_finish_page[0] == step
+				):
+					self.prepare_legacy_finish_evidence()
 				current = evidence.saved_current(records, step, save_requested=bool(finish.get('save_current')))
 				if self.save_current:
 					links = {key: link for r in records for key, link in r.answer_links().items()}
@@ -3842,8 +3893,9 @@ class JevExecutor:
 		recent = []
 		seen_urls = set()
 		remaining = 12_000
+		obs_start = self._task_observation_start()
 		for obs in reversed(self.observations):
-			if evidence is not None and obs.step < self._finish_task_start:
+			if obs.step < obs_start:
 				break
 			if obs.state_error or not obs.visible_text or (url := rules.document_key(obs.url)) in seen_urls:
 				continue
@@ -3854,7 +3906,7 @@ class JevExecutor:
 			if not remaining:
 				break
 		answer_records = self.captures.records[self._capture_start() :]
-		action_history = [decision.action_state(a, include_run=True) for a in self.task_actions if a.executed]
+		action_history = [decision.action_state(a, include_run=True) for a in self._task_scoped_actions() if a.executed]
 		if self._planner_actions:
 			action_history.extend(self._planner_actions)
 		payload = {
@@ -3879,12 +3931,15 @@ class JevExecutor:
 		skip_final_dom = self.settings.trim_answer_dom and (bool(answer_records) or bool(last_page['text']))
 		if not skip_final_dom and dom_text and self._routed_observation is not None:
 			answer_dom_text = self._compact_answer_dom_text(agent, dom_text) if self.compact_answer_dom else dom_text
-			payload['final_browser_observation'] = {
+			final_payload: dict[str, Any] = {
 				'url': self._routed_observation.url,
 				'title': self._routed_observation.title,
 				'step': item.metadata.step_number,
 				'dom_text': answer_dom_text,
 			}
+			if self._routed_observation.jev_alignment_drift:
+				final_payload['alignment_drift'] = dict(self._routed_observation.jev_alignment_drift)
+			payload['final_browser_observation'] = final_payload
 		error = None
 		answer_budget = asyncio.timeout(self._answer_time_left())
 		try:

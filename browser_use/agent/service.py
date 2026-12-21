@@ -667,6 +667,21 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			max_clickable_elements_length=self.settings.max_clickable_elements_length,
 			include_image_src=planner_include_image_src,
 		)
+		if self._jev is not None and override_system_message is None:
+			saved_system = self._message_manager.state.history.system_message
+			current_system = self._message_manager.system_prompt
+			is_framework_prompt = saved_system is None or (
+				isinstance(saved_system.content, str)
+				and (
+					saved_system.content.startswith('You are the planner of a browser agent.')
+					or (
+						self._jev.settings.mode == 'collaborative'
+						and saved_system.content.startswith('You are an AI agent')
+					)
+				)
+			)
+			if is_framework_prompt and (saved_system is None or saved_system.content != current_system.content):
+				self._message_manager._set_message_with_type(current_system, 'system')
 
 		if self.sensitive_data:
 			# Check if sensitive_data has domain-specific credentials
@@ -1400,6 +1415,12 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				elif self._jev.skills and self._jev.skills.opening:
 					pending_state_kwargs['task_skills'] = self._jev.skills.opening
 			self._message_manager.create_state_messages(**pending_state_kwargs)
+			if (
+				self._jev is not None
+				and self._jev.planner_context is None
+				and self._jev._finish_evidence is not None
+			):
+				self._jev.prepare_legacy_finish_evidence(self._message_manager.last_state_message_text)
 		input_messages = self._message_manager.get_messages()
 		self.logger.debug(
 			f'🤖 Step {self.state.n_steps}: Calling LLM with {len(input_messages)} messages (model: {self.llm.model})...'
@@ -1862,10 +1883,15 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		else:
 			self._jev.finish_only = True
 			if self._isolated_jev():
+				detail_line = (
+					'Keep "reason" short and put your complete verified response in "answer" of "finish".'
+					if self._jev._finish_answer
+					else 'Put everything you verified into the reason of "finish".'
+				)
 				message = (
 					f'{reason} Your only tool available is the "finish" tool. No other tool is available.\n'
 					'If the task is not yet fully finished as requested by the user, set success in "finish" to false. Else set it to true.\n'
-					'Put everything you verified into the reason of "finish".'
+					f'{detail_line}'
 				)
 		self._message_manager._add_context_message(UserMessage(content=message))
 

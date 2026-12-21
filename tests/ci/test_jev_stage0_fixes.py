@@ -9,10 +9,10 @@ import httpx
 import pytest
 from openai import BadRequestError
 
-from browser_use.agent.jev.rich_text import ResolvedEditor, execute_rich_text_edit
-from browser_use.agent.jev.skill_catalog import create_builtin_skill_store, parse_skill_picks
-from browser_use.agent.jev.skill_runtime import Load
-from browser_use.agent.jev.snapshot import PageFrame, render_snapshot
+from browser_use.agent.jev.rich_text import ResolvedEditor, execute_rich_text_edit, sanitize_rich_html
+from browser_use.agent.jev.skill_catalog import SkillSession, create_builtin_skill_store, parse_skill_picks
+from browser_use.agent.jev.skill_runtime import Load, Opening
+from browser_use.agent.jev.snapshot import PageFrame, planner_outline, render_snapshot
 from browser_use.agent.jev.views import JevSettings
 from browser_use.dom.views import SerializedDOMState, SimplifiedNode
 from browser_use.llm.deepseek.chat import ChatDeepSeek
@@ -92,6 +92,33 @@ async def test_rich_text_local_edit_refuses_when_editor_lacks_focus(monkeypatch)
 	assert 'focus' in (res.error or '').lower()
 	backspace.assert_not_awaited()
 	insert.assert_not_awaited()
+
+	# Also refuse if selection shifted or was lost after waitFrames
+	prep_shifted = json.dumps(
+		{'ok': True, 'engine': 'ce', 'hasFocus': True, 'selectionValid': False, 'matchCount': 2, 'beforeNormText': 'hello hello'}
+	)
+	monkeypatch.setattr('browser_use.agent.jev.rich_text._call_on_node', AsyncMock(return_value=prep_shifted))
+	res_shifted = await execute_rich_text_edit(
+		cast(Any, SimpleNamespace()),
+		cast(Any, summary),
+		None,
+		mode='delete_text',
+		target_text='hello',
+	)
+	assert res_shifted.ok is False
+	assert 'selection' in (res_shifted.error or '').lower()
+	backspace.assert_not_awaited()
+
+
+def test_rich_text_sanitizer_respects_css_bold_and_italic_resets():
+	sanitized = sanitize_rich_html(
+		'<p><strong style="font-weight:400">PlainStrong</strong> '
+		'<em style="font-style:normal">PlainEm</em> '
+		'<strong>RealBold</strong></p>'
+	)
+	assert not any(r.bold and 'PlainStrong' in r.text for r in sanitized.runs)
+	assert not any(r.italic and 'PlainEm' in r.text for r in sanitized.runs)
+	assert any(r.bold and 'RealBold' in r.text for r in sanitized.runs)
 
 
 async def test_format_retry_preserves_long_url_restoration_and_finish_only_hint(tmp_path):
@@ -188,28 +215,38 @@ async def test_aligned_skills_skips_planner_outline_to_preserve_indices(tmp_path
 		JevSettings(context_mode='aligned', screenshot_policy='smart', jev_api_key='test', trace_path=tmp_path / 'trace.jsonl'),
 	)
 	ex = agent._jev
-	assert ex is not None and ex.skills is not None
-	nodes = {i: _make_node('div', node_id=i, attrs={'title': f'Item {i}'}) for i in range(1, 20)}
+	assert ex is not None and ex.skills is not None and ex.planner_context is not None
+	nodes = {
+		i: _make_node('button', node_id=i, attrs={'title': f'Action Button {i}', 'class': f'btn-item-{i}'})
+		for i in range(1, 25)
+	}
 	root = SimplifiedNode(
 		_make_node('main', node_id=100), [SimplifiedNode(n, [], is_interactive=True, selector_index=i) for i, n in nodes.items()]
 	)
 	dom = SerializedDOMState(root, nodes)
-	raw_dom = dom.llm_representation(['title'])
+	raw_dom = dom.llm_representation(['title', 'class'])
 	browser_state = '<browser_state>\nCurrent tab: 1\nInteractive elements:\n' + raw_dom + '\n</browser_state>\n'
+	# Prove the fixture actually triggers planner_outline() without the skills guard (non-vacuous test)
+	control_frame = PageFrame(browser_state, 'Action Button 1', DOC)
+	outlined = planner_outline(control_frame, nodes)
+	assert outlined.browser_state != control_frame.browser_state
+	assert '[1]' not in outlined.browser_state
+
+	ex._routed_target = (ex.step, DOC[0])
+	ex.planner_context.page = (DOC[2], 'Action Button 1')
 	ex._routed_observation = cast(
 		Any,
 		SimpleNamespace(
-			url='https://example.test/page',
+			url=DOC[2],
 			state_error=None,
 			jev_alignment_drift=None,
 			jev_document=DOC,
-			jev_viewport={'url': 'https://example.test/page', 'text': 'Item 1', 'links': []},
+			jev_viewport={'target_id': DOC[0], 'document': DOC[1], 'url': DOC[2], 'text': 'Action Button 1', 'links': []},
 			dom_state=dom,
 		),
 	)
 	rendered = ex.render_planner_state('task', '<agent_state>\n</agent_state>\n', browser_state)
-	assert 'Interactive outline' not in rendered
-	assert '[1]' in rendered and '[19]' in rendered
+	assert '[1]' in rendered and '[24]' in rendered
 	assert rendered.count('<browser_state>') == 1
 	await ex.aclose()
 
@@ -232,6 +269,24 @@ async def test_skill_invalid_sections_do_not_widen_and_skill_load_errors_use_err
 	# All-invalid sections on a sectioned skill must be skipped, not widened to load the full skill
 	picks = parse_skill_picks([{'name': 'zhihu', 'sections': [99, 'bad', 0]}], store)
 	assert picks == []
+	# SkillSession.opening() must NOT fall back to keywords and widen zhihu#1..#7 when sections are invalid
+	sess_invalid_num = SkillSession(store)
+	body_num = sess_invalid_num.opening('在知乎看热榜', 'https://www.zhihu.com/hot', [{'name': 'zhihu', 'sections': [99]}])
+	assert body_num == ''
+	assert sess_invalid_num.sections == {}
+	assert sess_invalid_num.last_opening_used_fallback is False
+	# Opening.legacy_picks must NOT collapse ['bad'] into [] (whole skill)
+	opening_bad = Opening.model_validate({'decision': True, 'skills': [{'name': 'zhihu', 'sections': ['bad']}]})
+	sess_invalid_str = SkillSession(store)
+	body_str = sess_invalid_str.opening('在知乎看热榜', 'https://www.zhihu.com/hot', opening_bad.model_dump()['skills'])
+	assert body_str == ''
+	assert sess_invalid_str.sections == {}
+	assert sess_invalid_str.last_opening_used_fallback is False
+	# Unknown skill still triggers keyword fallback as before
+	sess_unknown = SkillSession(store)
+	body_unknown = sess_unknown.opening('在知乎看热榜', 'https://www.zhihu.com/hot', ['bogus-skill'])
+	assert '## Skill: zhihu' in body_unknown
+	assert sess_unknown.last_opening_used_fallback is True
 	# Mixed valid + invalid still preserves only valid sections
 	mixed = parse_skill_picks([{'name': 'zhihu', 'sections': [99, 2]}], store)
 	assert mixed is not None and [(p.name, p.sections) for p in mixed] == [('zhihu', [2])]

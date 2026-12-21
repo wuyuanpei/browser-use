@@ -274,6 +274,8 @@ def observed_effect(
 				effect[label + '_count'] = len(changed)
 	selected_others: list[str] = []
 	cleared_others: list[str] = []
+	appeared_selected: list[str] = []
+	is_scroll = record.operation in ('SCROLL_DOWN', 'SCROLL_UP')
 	for other_key, after_ctrl in new.items():
 		if other_key == key:
 			continue
@@ -285,8 +287,8 @@ def observed_effect(
 				selected_others.append(after_ctrl.element()[:80])
 			elif old_on and not new_on:
 				cleared_others.append(after_ctrl.element()[:80])
-		elif after_ctrl.role in ('checkbox', 'radio') and after_ctrl.states.get('checked') is True:
-			selected_others.append(after_ctrl.element()[:80])
+		elif not is_scroll and after_ctrl.role in ('checkbox', 'radio') and after_ctrl.states.get('checked') is True:
+			appeared_selected.append(after_ctrl.element()[:80])
 	if selected_others:
 		effect['other_selected'] = selected_others[:3]
 		if len(selected_others) > 3:
@@ -295,6 +297,10 @@ def observed_effect(
 		effect['other_cleared'] = cleared_others[:3]
 		if len(cleared_others) > 3:
 			effect['other_cleared_count'] = len(cleared_others)
+	if appeared_selected:
+		effect['appeared_selected'] = appeared_selected[:3]
+		if len(appeared_selected) > 3:
+			effect['appeared_selected_count'] = len(appeared_selected)
 	focus = [next((c.element()[:120] for c in values.values() if c.states.get('focused')), None) for values in (old, new)]
 	if focus[0] != focus[1]:
 		effect['focus'] = focus

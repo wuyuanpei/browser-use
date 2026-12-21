@@ -313,9 +313,10 @@ def finish_answer_prompt(template: str, *, save_current: bool = True) -> str:
 			'"reason":"...","answer":"...","save_current":true,"unverified_requirements"',
 		)
 	if '"reason":"...","answer":"..."' not in updated:
-		updated = updated.replace(
-			'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.',
-			'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish '
-			'(for finish: {"finish":{"success":true,"reason":"...","answer":"..."}}).',
-		)
+		finish_shape = ' Finish shape: {"action":[{"finish":{"success":true,"reason":"...","answer":"..."}}]}.'
+		base_line = 'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.'
+		if base_line in updated:
+			updated = updated.replace(base_line, base_line + finish_shape, 1)
+		elif 'Output exactly one action.' in updated:
+			updated = updated.replace('Output exactly one action.', 'Output exactly one action.' + finish_shape, 1)
 	return updated

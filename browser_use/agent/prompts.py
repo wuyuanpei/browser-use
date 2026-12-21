@@ -43,13 +43,13 @@ class SystemPrompt:
 		jev_screenshot_policy: Literal['off', 'always', 'smart'] = 'off',
 		jev_compact_output: bool = False,
 		jev_component_view: bool = False,
-		jev_keep_indices: bool = False,
-		jev_skills: bool = False,
-		jev_finish_answer: bool = False,
 		jev_save_current: bool = False,
 		jev_execution_feedback: bool = False,
 		jev_formatted_input: bool = False,
 		jev_rich_source: bool = False,
+		jev_keep_indices: bool = False,
+		jev_skills: bool = False,
+		jev_finish_answer: bool = False,
 	):
 		self.max_actions_per_step = max_actions_per_step
 		self.use_thinking = use_thinking

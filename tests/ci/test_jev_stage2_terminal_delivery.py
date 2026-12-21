@@ -224,20 +224,22 @@ async def test_compact_answer_dom_preserves_single_screen_form_values_and_raw_of
 	assert ex.final_browser_observation is not None
 	offline_dom = ex.final_browser_observation.dom_text
 
-	# 1) Offline provenance stays full raw indexed DOM (with concrete [n] and id=) for benchmark/evaluation.py
+	# 1) Default attributes (href not forced): compact DOM is strictly shorter than raw DOM AND preserves form values & radio state
 	assert re.search(r'\[\d+\]<input[^>]*id=advanced-search-all', offline_dom) is not None
 	assert '/>' in offline_dom
-
-	# 2) Online Answer payload uses compact component DOM (no id=, no [n], shorter structural footprint)
-	#    YET preserves values, radio state, and FULL untruncated >120-char href!
+	assert len(online_dom) < len(offline_dom)
 	assert 'id=advanced-search-all' not in online_dom
 	assert 'value=浏览器操控' in online_dom
 	assert 'value=2010' in online_dom
 	assert 'checked=true' in online_dom
 	assert '检索帮助' in online_dom
-	assert f'href={long_href}' in online_dom
-	assert '...' not in online_dom
-	assert len(online_dom.replace(f' href={long_href}', '')) < len(offline_dom)
+	assert 'href=' not in online_dom
+
+	# 2) When include_attributes explicitly requests href, compact DOM preserves the FULL untruncated >120-char href!
+	agent.settings.include_attributes = ['id', 'value', 'checked', 'href']
+	compact_with_href = ex._compact_answer_dom_text(agent, offline_dom)
+	assert f'href={long_href}' in compact_with_href
+	assert '...' not in compact_with_href
 
 
 async def test_cross_task_scope_decoupled_from_finish_answer_and_drift_recorded(tmp_path, monkeypatch):

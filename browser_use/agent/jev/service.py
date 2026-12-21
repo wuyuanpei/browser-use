@@ -3746,7 +3746,7 @@ class JevExecutor:
 		return dom_text, final_obs
 
 	def _compact_answer_dom_text(self, agent: 'Agent', fallback_dom_text: str) -> str:
-		"""Render a compact component DOM for online Answer payload while preserving field values, states, and links."""
+		"""Render a compact component DOM for online Answer payload while preserving form values, states, and requested links."""
 		observation = self._routed_observation
 		if observation is None or observation.dom_state._root is None:
 			return fallback_dom_text
@@ -3755,24 +3755,37 @@ class JevExecutor:
 			if agent.settings.include_attributes is not None
 			else list(components.DEFAULT_INCLUDE_ATTRIBUTES)
 		)
-		# Guarantee form values, selection states, and links remain visible even on single-screen forms.
-		for required_attr in ('value', 'checked', 'selected', 'href', 'placeholder', 'aria-label', 'role', 'type', 'name'):
+		include_href = 'href' in base_attrs
+		# Guarantee form values and selection states remain visible even on single-screen forms,
+		# without forcing unrequested href onto link-heavy pages where raw DOM omits href.
+		for required_attr in ('value', 'checked', 'selected', 'placeholder', 'aria-label', 'role', 'type', 'name'):
 			if required_attr not in base_attrs:
 				base_attrs.append(required_attr)
 		attrs = [a for a in base_attrs if a != 'id']
-		facts = self.component_facts or components.relations(observation.dom_state.selector_map)
+		raw_facts = self.component_facts or components.relations(observation.dom_state.selector_map)
+		# Drop redundant `item` card summaries whose text already lives in the DOM tree; keep form/table relations.
+		facts = {
+			idx: {k: v for k, v in rels.items() if k != 'item'}
+			for idx, rels in raw_facts.items()
+			if any(k != 'item' for k in rels)
+		}
 		secrets = (
 			{str(i): val for i, val in enumerate(collect_sensitive_data_values(agent.sensitive_data))}
 			if agent.sensitive_data
 			else None
 		)
 		covered = self.covered_fields or components.covered_fields(observation.dom_state, secrets)
-		hints = components.planner_hints(facts, covered, compact_rows=False, keep_indices=False, preserve_href=True)
+		hints = components.planner_hints(facts, covered, compact_rows=False, keep_indices=False, preserve_href=include_href)
 		compact = components.planner_dom(observation.dom_state, attrs, False, hints)
 		compact = compact[: agent.settings.max_clickable_elements_length]
 		if agent.sensitive_data:
 			compact = redact_sensitive_string(compact, collect_sensitive_data_values(agent.sensitive_data))
-		return compact.strip() or fallback_dom_text
+		compact = compact.strip()
+		if not compact:
+			return fallback_dom_text
+		if not include_href and len(compact) >= len(fallback_dom_text):
+			return fallback_dom_text
+		return compact
 
 	def _trace_finish_urls(self, step: int, answer: str, records: Sequence[Capture]) -> None:
 		observed = {record.url for record in records}

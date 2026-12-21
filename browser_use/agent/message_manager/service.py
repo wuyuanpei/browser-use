@@ -440,6 +440,7 @@ class MessageManager:
 		compact_jev_history: bool = False,
 		calendar_first: bool = False,
 		render_state: Callable[[str, str, str], str] | None = None,
+		task_skills: str | None = None,
 	) -> None:
 		"""Create single state message with all content"""
 
@@ -510,6 +511,7 @@ class MessageManager:
 			plan_description=plan_description,
 			include_image_src=self.include_image_src,
 			component_hints=component_hints,
+			task_skills=task_skills,
 		).get_user_message(effective_use_vision, render_state=render_state)
 
 		# Store state message text for history

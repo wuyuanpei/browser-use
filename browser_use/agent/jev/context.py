@@ -267,11 +267,34 @@ def observed_effect(
 		if old[key].name != new[key].name:
 			effect['label'] = [old[key].name, new[key].name]
 	for label, controls, other in [('appeared', new, old), ('left_view', old, new)]:
-		changed = [c.element()[:120] for key, c in controls.items() if key not in other]
+		changed = [c.element()[:120] for k, c in controls.items() if k not in other]
 		if changed:
 			effect[label] = changed[:3]
 			if len(changed) > 3:
 				effect[label + '_count'] = len(changed)
+	selected_others: list[str] = []
+	cleared_others: list[str] = []
+	for other_key, after_ctrl in new.items():
+		if other_key == key:
+			continue
+		before_ctrl = old.get(other_key)
+		if before_ctrl is not None:
+			old_on = any(before_ctrl.states.get(flag) is True for flag in ('checked', 'selected', 'pressed'))
+			new_on = any(after_ctrl.states.get(flag) is True for flag in ('checked', 'selected', 'pressed'))
+			if not old_on and new_on:
+				selected_others.append(after_ctrl.element()[:80])
+			elif old_on and not new_on:
+				cleared_others.append(after_ctrl.element()[:80])
+		elif after_ctrl.role in ('checkbox', 'radio') and after_ctrl.states.get('checked') is True:
+			selected_others.append(after_ctrl.element()[:80])
+	if selected_others:
+		effect['other_selected'] = selected_others[:3]
+		if len(selected_others) > 3:
+			effect['other_selected_count'] = len(selected_others)
+	if cleared_others:
+		effect['other_cleared'] = cleared_others[:3]
+		if len(cleared_others) > 3:
+			effect['other_cleared_count'] = len(cleared_others)
 	focus = [next((c.element()[:120] for c in values.values() if c.states.get('focused')), None) for values in (old, new)]
 	if focus[0] != focus[1]:
 		effect['focus'] = focus

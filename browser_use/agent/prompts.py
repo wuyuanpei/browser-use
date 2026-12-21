@@ -43,6 +43,8 @@ class SystemPrompt:
 		jev_screenshot_policy: Literal['off', 'always', 'smart'] = 'off',
 		jev_compact_output: bool = False,
 		jev_component_view: bool = False,
+		jev_keep_indices: bool = False,
+		jev_skills: bool = False,
 		jev_save_current: bool = False,
 		jev_execution_feedback: bool = False,
 		jev_formatted_input: bool = False,
@@ -120,7 +122,10 @@ class SystemPrompt:
 				prompt += f'\n{COLLABORATIVE_EXTENSION}'
 
 		if override_system_message is None and jev_component_view:
-			prompt = prompt.replace('interactive elements with indices', 'an indented tree of page components')
+			replacement = (
+				'an indented tree of page components with indices' if jev_keep_indices else 'an indented tree of page components'
+			)
+			prompt = prompt.replace('interactive elements with indices', replacement)
 		if extend_system_message:
 			prompt += f'\n{extend_system_message}'
 		if override_system_message is None and jev_mode is not None and jev_screenshot_policy == 'smart':
@@ -131,6 +136,10 @@ class SystemPrompt:
 			from browser_use.agent.jev.prompts import COMPACT_OUTPUT_EXTENSION
 
 			prompt += f'\n{COMPACT_OUTPUT_EXTENSION}'
+		if override_system_message is None and jev_mode == 'isolated' and jev_skills:
+			from browser_use.agent.jev.skill_runtime import planner_prompt
+
+			prompt = planner_prompt(prompt)
 
 		self.system_message = SystemMessage(content=prompt, cache=True)
 
@@ -218,6 +227,7 @@ class AgentMessagePrompt:
 		include_image_src: bool = True,
 		component_hints: 'ComponentRendering | None' = None,
 		calendar_first: bool = False,
+		task_skills: str | None = None,
 	):
 		self.browser_state: BrowserStateSummary = browser_state_summary
 		self.file_system: FileSystem | None = file_system
@@ -228,6 +238,7 @@ class AgentMessagePrompt:
 		self.include_image_src = include_image_src
 		self.component_hints = component_hints
 		self.calendar_first = calendar_first
+		self.task_skills = task_skills
 		self.step_info = step_info
 		self.page_filtered_actions: str | None = page_filtered_actions
 		self.max_clickable_elements_length: int = max_clickable_elements_length
@@ -533,6 +544,7 @@ Available tabs:
 			history = self.agent_history_description.strip('\n') if self.agent_history_description else ''
 			state_description = (
 				request
+				+ (f'<task_skills>\n{self.task_skills}\n</task_skills>\n' if self.task_skills else '')
 				+ (self._calendar_description() + '\n' if self.calendar_first else '')
 				+ '<agent_history>\n'
 				+ history

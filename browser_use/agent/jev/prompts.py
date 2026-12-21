@@ -190,6 +190,7 @@ def render_handback(
 	rich_text_format: str | None = None,
 	review_in_prompt: bool = False,
 	effects: dict[int, dict[str, Any]] | None = None,
+	include_new_text_on_done: bool | None = None,
 	reminders: list[str] | None = None,
 	execution_feedback: bool = False,
 ) -> str:
@@ -264,7 +265,8 @@ def render_handback(
 			target_prob = 'n/a' if handback.target_probability is None else f'{handback.target_probability:.2f}'
 			probabilities += f', target p={target_prob}'
 		lines.append(f'Last System1 answer: {handback.operation}{target} ({probabilities}).')
-	if (handback.reason != 'step_done' or effects is not None) and handback.new_text:
+	show_new_text_on_done = (effects is not None) if include_new_text_on_done is None else include_new_text_on_done
+	if (handback.reason != 'step_done' or show_new_text_on_done) and handback.new_text:
 		lines.append(new_text_block(handback.new_text))
 	if candidate_limit_omitted > 0:
 		lines.append(f'Candidate limit omitted {candidate_limit_omitted} visible clickable control(s) on this page.')

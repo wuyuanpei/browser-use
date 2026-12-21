@@ -511,17 +511,19 @@ class JevExecutor:
 		self._finalize_lock = asyncio.Lock()
 		self.usage = UsageLedger(agent.token_cost_service, self.trace)
 		self.helpers = ModelHelpers(settings, agent.llm, self.invoke_llm, agent.settings.llm_timeout or 60)
-		layout = (
-			self.planner_context is not None
-			and settings.mode == 'isolated'
+		skills_ready = (
+			settings.mode == 'isolated'
 			and not agent.sensitive_data
 			and agent.settings.override_system_message is None
 		)
+		layout = self.planner_context is not None and skills_ready
 		self.skills = None
 		if os.getenv('JEV_SKILLS') == '1':
-			if not layout:
-				raise ValueError('JEV_SKILLS requires aligned isolated mode without sensitive_data or a system override.')
+			if not skills_ready:
+				raise ValueError('JEV_SKILLS requires isolated mode without sensitive_data or a system override.')
 			self.skills = skill_runtime.SkillRuntime(self)
+			if self.input_views.compact_rows:
+				self.input_views = replace(self.input_views, compact_rows=False)
 		self._finish_answer = (
 			layout
 			and not settings.answer_prompt
@@ -620,9 +622,9 @@ class JevExecutor:
 			self._finish_task_start = self.step
 		if self.planner_context is not None:
 			self.planner_context = PlannerContext()
-			self._handback_message = None
-			self._effect_basis = None
-			self._effects.clear()
+		self._handback_message = None
+		self._effect_basis = None
+		self._effects.clear()
 		self._first_run = len(self.runs)
 		self._first_capture = len(self.captures.records)
 		if self._task_scoped_captures():
@@ -685,9 +687,6 @@ class JevExecutor:
 			and isinstance(messages[0].content, str)
 		):
 			system = messages[0].model_copy(update={'content': finish_answer_prompt(messages[0].content)})
-			messages = [system, *messages[1:]]
-		if role == 'planner' and self.skills and not self.finish_only and messages and isinstance(messages[0].content, str):
-			system = messages[0].model_copy(update={'content': skill_runtime.planner_prompt(messages[0].content)})
 			messages = [system, *messages[1:]]
 		current = self.step if step is None else step
 		reply = await self.usage.invoke(current, role, llm, messages, **kwargs)
@@ -1818,7 +1817,8 @@ class JevExecutor:
 			),
 			rich_text_format=self._last_rich_text_format,
 			review_in_prompt=self.planner_views.layout,
-			effects=self._effects if self.planner_context is not None else None,
+			effects=self._effects,
+			include_new_text_on_done=self.planner_context is not None,
 			reminders=self.planner_context.reminders if self.planner_context else None,
 			execution_feedback=(
 				self.execution_feedback
@@ -3137,8 +3137,7 @@ class JevExecutor:
 		self.task_actions.append(record)
 		self.pending_record = record
 		self._record_target = target
-		if self.planner_context is not None:
-			self._effect_basis = EffectBasis.capture(obs, browser_state_summary, target)
+		self._effect_basis = EffectBasis.capture(obs, browser_state_summary, target)
 		self._source = 'system1'
 		stats.update(outcome='execute', bu_action=bu_action)
 		self._record_decision(request, reply)
@@ -3607,7 +3606,7 @@ class JevExecutor:
 				and abs(obs.scroll['y'] - previous.scroll['y']) < 5
 			)
 			run.no_effect_streak = run.no_effect_streak + 1 if unchanged else 0
-		if self.planner_context is not None and record.executed:
+		if record.executed:
 			self._effects[record.n] = observed_effect(record, self._effect_basis, obs, summary, readback)
 		self._emit_result()
 
@@ -3630,9 +3629,9 @@ class JevExecutor:
 			)
 			if record.executed and record.operation in ('SCROLL_UP', 'SCROLL_DOWN'):
 				fields['scroll_effect'] = (record.scroll_effect or ScrollEffect(target_key=record.target_key)).model_dump()
-			if self.planner_context is not None:
+			if record.executed:
 				fields['observed_effect'] = self._effects.get(record.n, {})
-				self._effect_basis = None
+			self._effect_basis = None
 			self.trace.write('action_result', self.step, record_step=record.step, **fields)
 		self.pending_record = None
 		self._record_target = None

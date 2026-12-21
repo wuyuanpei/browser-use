@@ -301,15 +301,19 @@ def planner_dom(
 	attributes = DEFAULT_INCLUDE_ATTRIBUTES if attrs is None else attrs
 	rendering = hints if isinstance(hints, ComponentRendering) else ComponentRendering(hints, {})
 	if rendering.covered and 'value' not in attributes:
-		rendering = ComponentRendering(rendering.hints, {}, rendering.render_row)
+		rendering = ComponentRendering(rendering.hints, {}, rendering.render_row, rendering.keep_indices)
 	return DOMTreeSerializer.serialize_tree(dom._root, attributes, include_image_src=image_src, component_hints=rendering)
 
 
 def planner_hints(
-	facts: dict[int, dict[str, str]], covered: dict[int, str] | None = None, *, compact_rows: bool = False
+	facts: dict[int, dict[str, str]],
+	covered: dict[int, str] | None = None,
+	*,
+	compact_rows: bool = False,
+	keep_indices: bool = False,
 ) -> ComponentRendering:
 	hints = {i: ' '.join(f'{name}={_quote(value)}' for name, value in fields.items()) for i, fields in facts.items()}
-	return ComponentRendering(hints, covered or {}, _compact_row if compact_rows else None)
+	return ComponentRendering(hints, covered or {}, _compact_row if compact_rows and not keep_indices else None, keep_indices)
 
 
 def _detail(key: str, detail: dict, ctx: dict, section: str | None) -> str:

@@ -52,6 +52,7 @@ class ComponentRendering:
 	hints: dict[int, str]
 	covered: dict[int, str]
 	render_row: Callable[[SimplifiedNode, list[str]], str | None] | None = None
+	keep_indices: bool = False
 
 
 class DOMTreeSerializer:
@@ -1256,14 +1257,16 @@ class DOMTreeSerializer:
 					line = f'{depth_str}{shadow_prefix}<{node.original_node.tag_name}'
 
 				if component_hints is not None:
-					# The isolated planner cannot issue indexed actions. Keep structure and scroll/iframe markers.
+					# The isolated planner normally omits indices, except when indexed skill tools are active.
 					if node.is_interactive:
-						prefix = '|scroll element|' if should_show_scroll else ''
-						line = f'{depth_str}{shadow_prefix}{new_prefix}{prefix}<{node.original_node.tag_name}'
+						if not component_hints.keep_indices:
+							prefix = '|scroll element|' if should_show_scroll else ''
+							line = f'{depth_str}{shadow_prefix}{new_prefix}{prefix}<{node.original_node.tag_name}'
 						if node.selector_index is not None and (hint := component_hints.hints.get(node.selector_index)):
 							attributes_html_str = f'{attributes_html_str} {hint}'.strip()
 					if (
-						not attributes_html_str
+						not (component_hints.keep_indices and node.is_interactive)
+						and not attributes_html_str
 						and not should_show_scroll
 						and not is_any_scrollable
 						and not shadow_prefix

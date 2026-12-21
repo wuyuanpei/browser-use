@@ -629,6 +629,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				jev_mode=active_jev.mode if active_jev is not None and active_jev.mode != 'off' else None,
 				jev_screenshot_policy=active_jev.screenshot_policy if active_jev is not None else 'off',
 				jev_component_view=self._jev is not None and self._jev.input_views.planner,
+				jev_keep_indices=self._jev is not None and bool(self._jev.skills),
+				jev_skills=self._jev is not None and bool(self._jev.skills),
 				jev_save_current=self._jev is not None and self._jev.save_current,
 				jev_execution_feedback=self._jev is not None and self._jev.execution_feedback,
 				jev_formatted_input=self._jev is not None and self._jev.formatted_input and not self._jev.skills,
@@ -1375,13 +1377,18 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				from browser_use.agent.jev.components import planner_hints
 
 				pending_state_kwargs['component_hints'] = planner_hints(
-					self._jev.component_facts, self._jev.covered_fields, compact_rows=self._jev.input_views.compact_rows
+					self._jev.component_facts,
+					self._jev.covered_fields,
+					compact_rows=self._jev.input_views.compact_rows,
+					keep_indices=bool(self._jev.skills),
 				)
 			if self._jev is not None:
 				pending_state_kwargs['compact_jev_history'] = self._jev.planner_views.history
 				pending_state_kwargs['calendar_first'] = self._jev.planner_views.layout
 				if self._jev.planner_context is not None:
 					pending_state_kwargs['render_state'] = self._jev.render_planner_state
+				elif self._jev.skills and self._jev.skills.opening:
+					pending_state_kwargs['task_skills'] = self._jev.skills.opening
 			self._message_manager.create_state_messages(**pending_state_kwargs)
 		input_messages = self._message_manager.get_messages()
 		self.logger.debug(

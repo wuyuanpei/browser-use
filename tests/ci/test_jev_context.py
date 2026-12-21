@@ -163,7 +163,7 @@ async def test_smart_jevs_hand_back_verified_changes_without_repeating_actions(h
 	assert 'Book 19' in before[1].text
 	assert after[1].text.startswith(before[1].text.split('<step_info>')[0])
 	text = '\n'.join(m.text for m in after[1:])
-	assert text.count('<time_budget>') == 1 and text.count('<step_info>') == 1
+	assert text.count('<time_budget>') == 0 and text.count('<step_info>') == 1
 	assert text.count('<system1_handback>') == 1 and 'Selected' in text and 'Evaluate the visible evidence' in text
 	assert text.count('1. CLICK') == 1 and 'observed=' in text
 	events = [json.loads(line) for line in trace.read_text(encoding='utf8').splitlines()]

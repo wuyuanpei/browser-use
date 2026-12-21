@@ -103,7 +103,7 @@ async def test_context_through_real_agent_messages(planner):
 	rest = '\n'.join(m.text for m in messages[2:])
 	assert 'COLLECT available: yes' in rest and 'COLLECT saves' not in rest
 	assert 'STEP_DONE is only a request.' not in rest
-	assert 'remaining_seconds:' in rest and 'Current viewport' in rest
+	assert 'remaining_seconds:' not in rest and '<time_budget>' not in rest and 'Current viewport' in rest
 	assert 'Objective: see sg1 in agent_history.' in rest
 	assert 'Completion: Both dates visible.' in rest
 	assert 'thinking' in planner.PlannerAgentOutput.model_json_schema()['properties']

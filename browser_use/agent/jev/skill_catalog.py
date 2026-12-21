@@ -699,6 +699,8 @@ def parse_skill_picks(raw: object, store: SkillStore) -> list[SkillPick] | None:
 				index = _to_section_index(raw_sec)
 				if 1 <= index <= count and index not in pick.sections:
 					pick.sections.append(index)
+			if count > 0 and wanted and not pick.sections:
+				continue
 		pick.sections.sort()
 		picks.append(pick)
 	return picks

@@ -796,3 +796,74 @@ async def test_false_positive_guards_delete_prefix_truncation_and_zero_occurrenc
 		jev_browser, summary, None, mode='replace_text', target_text='OLD_BODY', html_content='<b>REPLACED_BODY</b>'
 	)
 	assert not rt_bad.ok and not rt_bad.text_verified
+
+	# 6) Swapped hrefs across two identical-text links -> MUST fail style_verified
+	swapped_url = serve_page(
+		httpserver,
+		'/swapped-links',
+		"""
+		<div id="sw" class="public-DraftEditor-content" contenteditable="true" style="width:420px;height:120px">
+			<div data-block="true">init</div>
+		</div>
+		<script>
+		const sw = document.getElementById('sw');
+		sw.addEventListener('paste', (e) => {
+			e.preventDefault();
+			sw.innerHTML = '<div data-block="true"><a href="https://b.example/">阅读</a> <a href="https://a.example/">阅读</a></div>';
+		});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(swapped_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	sw_res = await execute_rich_text_edit(
+		jev_browser,
+		summary,
+		None,
+		mode='replace',
+		html_content='<p><a href="https://a.example/">阅读</a> <a href="https://b.example/">阅读</a></p>',
+	)
+	assert sw_res.text_verified and not sw_res.style_verified
+	assert any('https://b.example/' in s for s in sw_res.stripped_or_remapped)
+
+	# 7) Editor that prepends instead of appending on mode='append' -> MUST fail text_verified
+	prepend_url = serve_page(
+		httpserver,
+		'/prepend-on-append',
+		"""
+		<div id="pr" class="public-DraftEditor-content" contenteditable="true" style="width:420px;height:120px">
+			<div data-block="true">EXISTING_TAIL</div>
+		</div>
+		<script>
+		const pr = document.getElementById('pr');
+		pr.addEventListener('paste', (e) => {
+			e.preventDefault();
+			const txt = e.clipboardData.getData('text/plain') || '';
+			pr.innerHTML = '<div data-block="true">' + txt + '</div>' + pr.innerHTML;
+		});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(prepend_url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	pr_res = await execute_rich_text_edit(jev_browser, summary, None, mode='append', html_content='<p>NEW_END</p>')
+	assert not pr_res.ok and not pr_res.text_verified
+
+	# 8) baseline_probe.js must respect CSS font-weight:400 on <strong> and font-style:normal on <em>
+	css_reset_url = serve_page(
+		httpserver,
+		'/css-reset-bold',
+		"""
+		<div id="ce" contenteditable="true" style="width:420px;height:120px">
+			<strong style="font-weight:400">取消加粗</strong>
+			<em style="font-style:normal">取消斜体</em>
+			<strong>真正加粗</strong>
+		</div>
+		""",
+	)
+	await jev_browser.navigate_to(css_reset_url)
+	probe_result = await browser_eval(jev_browser, f"(() => {{ const page = {{text: ''}}; return {_BASELINE_PROBE_JS}; }})()")
+	formats = probe_result['rich_text'][0]['format']
+	assert not any(f.get('bold') and any('取消加粗' in r for r in f.get('runs', [])) for f in formats)
+	assert not any(f.get('italic') and any('取消斜体' in r for r in f.get('runs', [])) for f in formats)
+	assert any(f.get('bold') and any('真正加粗' in r for r in f.get('runs', [])) for f in formats)

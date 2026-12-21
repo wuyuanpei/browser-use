@@ -193,7 +193,7 @@ class ChatDeepSeek(BaseChatModel):
 			except RateLimitError as e:
 				raise ModelRateLimitError(str(e), model=self.name) from e
 			except (APIError, APIConnectionError, APITimeoutError, APIStatusError) as e:
-				raise ModelProviderError(str(e), model=self.name) from e
+				raise ModelProviderError(str(e), status_code=getattr(e, 'status_code', None) or 502, model=self.name) from e
 			except Exception as e:
 				raise ModelProviderError(str(e), model=self.name) from e
 
@@ -271,7 +271,7 @@ class ChatDeepSeek(BaseChatModel):
 			except RateLimitError as e:
 				raise ModelRateLimitError(str(e), model=self.name) from e
 			except (APIError, APIConnectionError, APITimeoutError, APIStatusError) as e:
-				raise ModelProviderError(str(e), model=self.name) from e
+				raise ModelProviderError(str(e), status_code=getattr(e, 'status_code', None) or 502, model=self.name) from e
 			except Exception as e:
 				raise ModelProviderError(str(e), model=self.name) from e
 
@@ -296,7 +296,7 @@ class ChatDeepSeek(BaseChatModel):
 			except RateLimitError as e:
 				raise ModelRateLimitError(str(e), model=self.name) from e
 			except (APIError, APIConnectionError, APITimeoutError, APIStatusError) as e:
-				raise ModelProviderError(str(e), model=self.name) from e
+				raise ModelProviderError(str(e), status_code=getattr(e, 'status_code', None) or 502, model=self.name) from e
 			except Exception as e:
 				raise ModelProviderError(str(e), model=self.name) from e
 

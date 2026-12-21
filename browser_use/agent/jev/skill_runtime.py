@@ -391,6 +391,8 @@ class SkillRuntime:
 			else:
 				body = self.session.find(params.query, page.url if page else '')
 			ex.trace.write('skill_load', ex.step, query=bool(params.query), added=sorted(set(self.session.sections) - before))
+			if body.startswith('ERROR '):
+				return ActionResult(error=body)
 			return ActionResult(extracted_content=body, long_term_memory=body)
 
 		@registry.action(

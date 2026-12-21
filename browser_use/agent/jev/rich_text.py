@@ -1676,9 +1676,10 @@ _VERIFY_RICH_TEXT_JS = (
 		const td = (cs.textDecorationLine || cs.textDecoration || '').toLowerCase();
 		const anchor = el.closest('a[href]');
 		liveNodes.push({
+			idx: liveNodes.length,
 			text: txt,
-			bold: (!isNaN(fw) && fw >= 600) || cs.fontWeight === 'bold' || Boolean(el.closest('b, strong')),
-			italic: /^(italic|oblique)/i.test(cs.fontStyle || '') || Boolean(el.closest('i, em')),
+			bold: !isNaN(fw) ? fw >= 600 : (cs.fontWeight === 'bold' || (cs.fontWeight !== 'normal' && Boolean(el.closest('b, strong')))),
+			italic: cs.fontStyle ? /^(italic|oblique)/i.test(cs.fontStyle) : Boolean(el.closest('i, em')),
 			underline: td.includes('underline') || Boolean(el.closest('u')),
 			strike: td.includes('line-through') || Boolean(el.closest('s, strike, del')),
 			color: parseRgb(cs.color),
@@ -1686,6 +1687,7 @@ _VERIFY_RICH_TEXT_JS = (
 			fontSize: parseFloat(cs.fontSize) || null,
 			fontFamily: cs.fontFamily || '',
 			href: anchor ? (anchor.getAttribute('href') || '') : '',
+			anchorEl: anchor || null,
 		});
 	}
 
@@ -1696,24 +1698,34 @@ _VERIFY_RICH_TEXT_JS = (
 	const stripped = [];
 	let textVerified = true;
 
-	const findCoveringNodes = (needle) => {
-		const exact = liveNodes.filter(ln => ln.text.includes(needle) || (needle.length >= 2 && needle.includes(ln.text) && ln.text.length >= Math.min(needle.length, 4)));
+	const findCoveringNodes = (needle, minIdx = 0) => {
+		const slice = minIdx > 0 ? liveNodes.slice(minIdx) : liveNodes;
+		const exact = slice.filter(ln => ln.text.includes(needle) || (needle.length >= 2 && needle.includes(ln.text) && ln.text.length >= Math.min(needle.length, 4)));
 		if (exact.some(ln => ln.text.includes(needle))) return exact.filter(ln => ln.text.includes(needle));
 		// Handle runs split across multiple adjacent text nodes (e.g. long paragraph or soft-wrapped nodes).
 		const flatNeedle = needle.replace(/\s+/g, ' ').trim();
-		for (let i = 0; i < liveNodes.length; i++) {
+		const tightNeedle = flatNeedle.replace(/\s+/g, '');
+		const matched = [];
+		const seenIdx = new Set();
+		for (let i = minIdx; i < liveNodes.length; i++) {
 			let acc = '';
 			const span = [];
 			for (let j = i; j < Math.min(liveNodes.length, i + 12); j++) {
 				acc = acc ? `${acc} ${liveNodes[j].text}` : liveNodes[j].text;
 				span.push(liveNodes[j]);
 				const accTight = span.map(s => s.text).join('');
-				if (acc.includes(flatNeedle) || accTight.includes(flatNeedle.replace(/\s+/g, ''))) {
-					return span;
+				if (acc.includes(flatNeedle) || accTight.includes(tightNeedle)) {
+					for (const item of span) {
+						if (!seenIdx.has(item.idx)) {
+							seenIdx.add(item.idx);
+							matched.push(item);
+						}
+					}
+					break;
 				}
 			}
 		}
-		return exact;
+		return matched.length ? matched : exact;
 	};
 
 	const containsFull = (needle) => {
@@ -1754,6 +1766,9 @@ _VERIFY_RICH_TEXT_JS = (
 			if (fullLiveText === beforeNormText && afterCount <= beforeCount && !exp.htmlChanged) {
 				textVerified = false;
 				stripped.push('editor text unchanged after append (write may have been ignored)');
+			} else if (expectedCompact && !compactLive.endsWith(expectedCompact)) {
+				textVerified = false;
+				stripped.push('appended text was not placed at the end of the editor');
 			}
 		}
 	} else if (textVerified && (mode === 'insert_before' || mode === 'insert_after')) {
@@ -1791,6 +1806,8 @@ _VERIFY_RICH_TEXT_JS = (
 		}
 	}
 
+	let lastHrefIdx = -1;
+	let lastHrefAnchor = null;
 	for (const run of (exp.runs || [])) {
 		const needle = normalizeSearchStr(run.text || '').trim();
 		if (!needle) continue;
@@ -1842,8 +1859,19 @@ _VERIFY_RICH_TEXT_JS = (
 		}
 		if (run.href) {
 			const wantHref = normUrl(run.href);
-			if (!covering.some(c => c.href && normUrl(c.href) === wantHref)) {
+			const minIdx = lastHrefIdx >= 0 ? lastHrefIdx : 0;
+			const linkCovering = findCoveringNodes(needle, minIdx);
+			const matchedLink = linkCovering.find(
+				c =>
+					c.href &&
+					normUrl(c.href) === wantHref &&
+					(c.idx > lastHrefIdx || (c.idx === lastHrefIdx && c.anchorEl && c.anchorEl === lastHrefAnchor))
+			);
+			if (!matchedLink) {
 				stripped.push(`link href=${run.href} stripped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar link button`);
+			} else {
+				lastHrefIdx = matchedLink.idx;
+				lastHrefAnchor = matchedLink.anchorEl;
 			}
 		}
 	}
@@ -2231,6 +2259,14 @@ async def execute_rich_text_edit(
 			root_style = prep.get('rootStyle') or {}
 			before_norm_text = prep.get('beforeNormText') if isinstance(prep.get('beforeNormText'), str) else None
 			before_match_count = int(prep.get('matchCount') or 0)
+			if prep.get('hasFocus') is False:
+				return RichTextEditResult(
+					ok=False,
+					editor_label=editor.label,
+					node=node,
+					engine=engine,
+					error='Rich-text editor did not retain focus before local edit.',
+				)
 
 			if mode == 'delete_text':
 				await _cdp_press_backspace(browser, node)
@@ -2329,10 +2365,16 @@ async def execute_rich_text_edit(
 				await_promise=False,
 			)
 			ver = json.loads(ver_raw) if isinstance(ver_raw, str) else {}
-			text_verified = bool(ver.get('textVerified', True))
-			style_verified = bool(ver.get('styleVerified', True))
-			stripped = list(ver.get('strippedOrRemapped') or [])
-			if ver.get('engine'):
+			if not isinstance(ver, dict) or not ver.get('ok') or 'textVerified' not in ver:
+				text_verified = False
+				style_verified = False
+				err_msg = (ver.get('error') if isinstance(ver, dict) else None) or 'Rich-text verification failed.'
+				stripped = [str(err_msg)]
+			else:
+				text_verified = bool(ver['textVerified'])
+				style_verified = bool(ver.get('styleVerified', False))
+				stripped = list(ver.get('strippedOrRemapped') or [])
+			if isinstance(ver, dict) and ver.get('engine'):
 				engine = str(ver['engine'])
 		elif mode == 'delete_text':
 			# Verify target_text match count actually decreased after Backspace.

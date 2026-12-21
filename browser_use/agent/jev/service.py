@@ -602,6 +602,12 @@ class JevExecutor:
 			self.settings, self.settings.jev_api_key or os.getenv('TYPESAFE_API_KEY'), self.agent.llm, invoke=self._invoke_system1
 		)
 
+	def _task_scoped_captures(self) -> bool:
+		return self.planner_context is not None or self.save_current or self._finish_answer
+
+	def _capture_start(self) -> int:
+		return self._first_capture if self._task_scoped_captures() else 0
+
 	def on_new_task(self):
 		"""Start a new delegation history, reopening the backend after a completed run."""
 		self._budget_started = monotonic()
@@ -619,7 +625,7 @@ class JevExecutor:
 			self._effects.clear()
 		self._first_run = len(self.runs)
 		self._first_capture = len(self.captures.records)
-		if self.save_current:
+		if self._task_scoped_captures():
 			self.captures.start_task()
 		self._failed_finish_basis = None
 		self._planner_actions.clear()
@@ -732,7 +738,7 @@ class JevExecutor:
 		)
 		async def delegate_subgoal(params: DelegateSubgoalParams, browser_session: BrowserSession):
 			if isinstance(params, SourceProgressDelegateParams) and params.evidence_ids:
-				records = self.captures.records[self._first_capture :] if not self.agent.sensitive_data else []
+				records = self.captures.records[self._capture_start() :] if not self.agent.sensitive_data else []
 				params = params.model_copy(
 					update={'evidence_ids': valid_evidence_ids(params.evidence_ids, {record.id for record in records})}
 				)
@@ -1598,7 +1604,7 @@ class JevExecutor:
 				or (not self.save_current and any(effect.get('document_changed') for effect in self._effects.values()))
 			),
 		)
-		if context.experiment in ('outline', 'AB', 'Source'):
+		if not self.skills and context.experiment in ('outline', 'AB', 'Source'):
 			frame = planner_outline(frame, summary.dom_state.selector_map)
 		if self._finish_evidence is not None:
 			if document and self._routed_target == (self.step, document[0]):
@@ -1615,7 +1621,7 @@ class JevExecutor:
 			run=self.runs[-1] if len(self.runs) > self._first_run else None,
 			handback=self._handback_message,
 			force_full=self.save_current and any(e.get('document_changed') for e in self._effects.values()),
-			captures=self.captures.records[self._first_capture :],
+			captures=self.captures.records[self._capture_start() :],
 			trace=self.trace,
 			step=self.step,
 		)
@@ -1644,12 +1650,12 @@ class JevExecutor:
 			collect_in_prompt=self.planner_views.layout,
 			include_records=self.planner_context is None,
 			save_current=self.save_current,
-			first_capture=self._first_capture if self.save_current else 0,
+			first_capture=self._capture_start(),
 		)
 		messages = [UserMessage(content=context)]
 		if self.planner_context is not None:
 			self.planner_context.page = page
-		elif records := self.captures.records[self._first_capture :]:
+		elif records := self.captures.records[self._capture_start() :]:
 			limit = min(PAGE_TEXT_LIMIT, VISIBLE_TEXT_LIMIT // len(records))
 			sensitive = collect_sensitive_data_values(self.agent.sensitive_data or {})
 			evidence = [
@@ -2878,7 +2884,9 @@ class JevExecutor:
 				aligned=known_url and not browser_state_summary.jev_alignment_drift,
 			)
 		else:
-			research = self.captures.research_state(obs, run.id, first_capture=self._first_capture if self.save_current else None)
+			research = self.captures.research_state(
+				obs, run.id, first_capture=self._first_capture if self._task_scoped_captures() else None
+			)
 		enter_field = self._enter_field(browser_state_summary, obs)
 		clicks, pruning_stats = await pruning.prune_click_targets(
 			agent.browser_session,
@@ -3732,7 +3740,7 @@ class JevExecutor:
 		if evidence is not None:
 			finish = last['finish']
 			step = item.metadata.step_number
-			records = self.captures.records[self._first_capture :]
+			records = self.captures.records[self._capture_start() :]
 			pages = {r.id: r.url for r in records}
 			links = {}
 			current = None
@@ -3799,9 +3807,7 @@ class JevExecutor:
 			remaining -= len(text)
 			if not remaining:
 				break
-		answer_records = (
-			self.captures.records[self._first_capture :] if self.save_current or evidence is not None else self.captures.records
-		)
+		answer_records = self.captures.records[self._capture_start() :]
 		action_history = [decision.action_state(a, include_run=True) for a in self.task_actions if a.executed]
 		if self._planner_actions:
 			action_history.extend(self._planner_actions)

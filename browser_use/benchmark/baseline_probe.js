@@ -103,8 +103,8 @@
       if (!current.textContent.trim() || !renderedIn(parent, doc)) continue;
       const style = win.getComputedStyle(parent);
       const fw = parseInt(style.fontWeight, 10);
-      const bold = (!isNaN(fw) && fw >= 600) || style.fontWeight === 'bold' || Boolean(parent.closest('b,strong'));
-      const italic = /^(italic|oblique)/.test(style.fontStyle) || Boolean(parent.closest('i,em'));
+      const bold = !isNaN(fw) ? fw >= 600 : (style.fontWeight === 'bold' || (style.fontWeight !== 'normal' && Boolean(parent.closest('b,strong'))));
+      const italic = style.fontStyle ? /^(italic|oblique)/i.test(style.fontStyle) : Boolean(parent.closest('i,em'));
       const td = (style.textDecorationLine || style.textDecoration || '').toLowerCase();
       const underline = td.includes('underline') || Boolean(parent.closest('u'));
       const strike = td.includes('line-through') || Boolean(parent.closest('s,strike,del'));

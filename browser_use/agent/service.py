@@ -2008,10 +2008,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			self.logger.warning(reason)
 			feedback = f'{reason} Return a valid JSON action matching the action schema.'
 			if self._isolated_jev() and 'action: missing' in reason:
-				feedback += (
-					' Keep your decision and parameters. Nest the parameters under the matching tool in the action array: '
-					'{"action":[{"delegate_subgoal":{...}}]} or {"action":[{"finish":{...}}]}.'
-				)
+				if self._jev is not None and self._jev.finish_only:
+					feedback += (
+						' Keep your decision and parameters. Nest the parameters under finish in the action array: '
+						'{"action":[{"finish":{...}}]}.'
+					)
+				else:
+					feedback += (
+						' Keep your decision and parameters. Nest the parameters under the matching tool in the action array: '
+						'{"action":[{"delegate_subgoal":{...}}]} or {"action":[{"finish":{...}}]}.'
+					)
 			messages = input_messages + [UserMessage(content=feedback)]
 
 		failure_action = (
@@ -2269,7 +2275,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 	async def get_model_output(self, input_messages: list[BaseMessage]) -> AgentOutput:
 		"""Get next action from LLM based on current state"""
 
-		urls_replaced = self._process_messsages_and_replace_long_urls_shorter_ones(input_messages)
+		request_messages = [message.model_copy(deep=True) for message in input_messages]
+		urls_replaced = self._process_messsages_and_replace_long_urls_shorter_ones(request_messages)
 
 		# Build kwargs for ainvoke
 		# Note: ChatBrowserUse will automatically generate action descriptions from output_format schema
@@ -2277,9 +2284,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		try:
 			if self._jev is None:
-				response = await self.llm.ainvoke(input_messages, **kwargs)
+				response = await self.llm.ainvoke(request_messages, **kwargs)
 			else:
-				response = await self._jev.invoke_llm('planner', self.llm, input_messages, **kwargs)
+				response = await self._jev.invoke_llm('planner', self.llm, request_messages, **kwargs)
 			parsed: AgentOutput = response.completion  # type: ignore[assignment]
 
 			# Replace any shortened URLs in the LLM response back to original URLs

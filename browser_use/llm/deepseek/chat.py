@@ -188,6 +188,7 @@ class ChatDeepSeek(BaseChatModel):
 				return ChatInvokeCompletion(
 					completion=resp.choices[0].message.content or '',
 					usage=self._get_usage(resp),
+					stop_reason=getattr(resp.choices[0], 'finish_reason', None),
 				)
 			except RateLimitError as e:
 				raise ModelRateLimitError(str(e), model=self.name) from e
@@ -230,7 +231,11 @@ class ChatDeepSeek(BaseChatModel):
 					if output_format is not None and content.strip():
 						salvaged = self._salvage_json_output(content, output_format)
 						if salvaged is not None:
-							return ChatInvokeCompletion(completion=salvaged, usage=self._get_usage(resp))
+							return ChatInvokeCompletion(
+								completion=salvaged,
+								usage=self._get_usage(resp),
+								stop_reason=getattr(resp.choices[0], 'finish_reason', None),
+							)
 						raise ModelOutputFormatError(
 							'Expected tool_calls in response but got text content',
 							model=self.name,
@@ -253,7 +258,11 @@ class ChatDeepSeek(BaseChatModel):
 						finish_reason=getattr(resp.choices[0], 'finish_reason', None),
 						usage=self._get_usage(resp),
 					) from e
-				return ChatInvokeCompletion(completion=completion, usage=self._get_usage(resp))
+				return ChatInvokeCompletion(
+					completion=completion,
+					usage=self._get_usage(resp),
+					stop_reason=getattr(resp.choices[0], 'finish_reason', None),
+				)
 			except ModelOutputFormatError:
 				raise
 			except RateLimitError as e:
@@ -279,6 +288,7 @@ class ChatDeepSeek(BaseChatModel):
 				return ChatInvokeCompletion(
 					completion=parsed,
 					usage=self._get_usage(resp),
+					stop_reason=getattr(resp.choices[0], 'finish_reason', None),
 				)
 			except RateLimitError as e:
 				raise ModelRateLimitError(str(e), model=self.name) from e

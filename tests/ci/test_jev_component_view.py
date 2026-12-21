@@ -48,7 +48,7 @@ async def test_agent_component_modes(monkeypatch, tmp_path, mode, backend, view,
 	assert agent._jev is not None
 	try:
 		assert agent._jev.input_views == components.InputViews(planner=planner, jev=jev, compact_rows=planner)
-		assert agent._jev.planner_context.layout is planner
+		assert agent._jev.planner_views.layout is planner
 		assert ('an indented tree of page components' in str(agent._message_manager.system_prompt.content)) is planner
 	finally:
 		await agent.eventbus.stop(clear=True, timeout=3)

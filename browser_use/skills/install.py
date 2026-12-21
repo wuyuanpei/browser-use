@@ -78,7 +78,13 @@ def _load_skill_text_from_browser_harness_cli() -> str:
 	if exe is None:
 		return _load_skill_text_from_package()
 
-	result = subprocess.run([exe, 'skill'], capture_output=True, text=True)
+	# The harness emits UTF-8 even if the Windows parent uses a legacy code page.
+	result = subprocess.run(
+		[exe, 'skill'],
+		capture_output=True,
+		encoding='utf-8',
+		env={**os.environ, 'PYTHONIOENCODING': 'utf-8'},
+	)
 	if result.returncode != 0:
 		error = result.stderr.strip() or result.stdout.strip() or 'unknown error'
 		raise RuntimeError(f'Failed to read skill from `{exe} skill`: {error}')
@@ -160,7 +166,14 @@ def handle(argv: list[str]) -> int:
 		except RuntimeError as exc:
 			print(f'Error: {exc}', file=sys.stderr)
 			return 1
-		print(text, end='')
+		# Keep redirected Markdown lossless without reconfiguring the caller's stdout.
+		buffer = getattr(sys.stdout, 'buffer', None)
+		if buffer is None:
+			print(text, end='')
+		else:
+			sys.stdout.flush()
+			buffer.write(text.encode('utf-8'))
+			buffer.flush()
 		return 0
 
 	if command == 'install':

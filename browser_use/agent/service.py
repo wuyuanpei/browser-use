@@ -335,8 +335,17 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			owned = {
 				name
 				for name, action in actions.items()
-				if name in {'delegate_subgoal', 'finish', *SYSTEM1_INTERNAL_ACTIONS}
-				and action.param_model.__module__ == 'browser_use.agent.jev.views'
+				if name
+				in {
+					'delegate_subgoal',
+					'edit_rich_text',
+					'finish',
+					'skill_load',
+					'skill_run',
+					'skill_element',
+					*SYSTEM1_INTERNAL_ACTIONS,
+				}
+				and action.param_model.__module__ in {'browser_use.agent.jev.views', 'browser_use.agent.jev.skill_runtime'}
 			}
 			if owned or (jev is not None and jev.mode != 'off'):
 				self.tools = copy(self.tools)
@@ -605,7 +614,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			planner_include_image_src = False
 
 		if self._jev is not None:
-			extend_system_message = self._jev.planner_context.extend_prompt(extend_system_message)
+			extend_system_message = self._jev.planner_views.extend_prompt(extend_system_message)
 		self._message_manager = MessageManager(
 			task=self.task,
 			system_message=SystemPrompt(
@@ -620,6 +629,10 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				jev_mode=active_jev.mode if active_jev is not None and active_jev.mode != 'off' else None,
 				jev_screenshot_policy=active_jev.screenshot_policy if active_jev is not None else 'off',
 				jev_component_view=self._jev is not None and self._jev.input_views.planner,
+				jev_save_current=self._jev is not None and self._jev.save_current,
+				jev_execution_feedback=self._jev is not None and self._jev.execution_feedback,
+				jev_formatted_input=self._jev is not None and self._jev.formatted_input and not self._jev.skills,
+				jev_rich_source=self._jev is not None and self._jev.rich_source and not self._jev.skills,
 				jev_compact_output=bool(
 					not self.settings.flash_mode
 					and self.settings.use_thinking
@@ -922,7 +935,11 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		self._jev.finish_only = False
 		if self._jev.settings.mode == 'isolated':
-			planner_actions = ['delegate_subgoal', 'finish']
+			planner_actions = ['delegate_subgoal', 'edit_rich_text', 'finish']
+			if self._jev.skills:
+				from browser_use.agent.jev.skill_runtime import ACTIONS
+
+				planner_actions.extend(ACTIONS)
 			if self.available_file_paths and 'upload_file' in self.tools.registry.registry.actions:
 				planner_actions.append('upload_file')
 			self.PlannerDoneAgentOutput = self._planner_output_model_for_actions(
@@ -1326,6 +1343,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 	async def _maybe_compact_messages(self, step_info: AgentStepInfo | None = None) -> None:
 		"""Optionally compact message history to keep prompts small."""
+		if self._jev is not None and self._jev.planner_context is not None:
+			return  # The isolated planner owns its history. Do not summarize unrelated BU history.
 		settings = self.settings.message_compaction
 		if not settings or not settings.enabled:
 			return
@@ -1359,8 +1378,10 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 					self._jev.component_facts, self._jev.covered_fields, compact_rows=self._jev.input_views.compact_rows
 				)
 			if self._jev is not None:
-				pending_state_kwargs['compact_jev_history'] = self._jev.planner_context.history
-				pending_state_kwargs['calendar_first'] = self._jev.planner_context.layout
+				pending_state_kwargs['compact_jev_history'] = self._jev.planner_views.history
+				pending_state_kwargs['calendar_first'] = self._jev.planner_views.layout
+				if self._jev.planner_context is not None:
+					pending_state_kwargs['render_state'] = self._jev.render_planner_state
 			self._message_manager.create_state_messages(**pending_state_kwargs)
 		input_messages = self._message_manager.get_messages()
 		self.logger.debug(
@@ -1907,14 +1928,47 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				self.logger.info(judge_log)
 
 	@staticmethod
-	def _planner_format_error(error: Exception) -> str | None:
+	def _planner_format_error(error: Exception, *, isolated: bool = False) -> str | None:
 		cause = error.__cause__ if isinstance(error, ModelOutputFormatError) else error
 		if isinstance(cause, json.JSONDecodeError):
-			return f'Invalid JSON at line {cause.lineno}, column {cause.colno}: {cause.msg}'
+			location = f'Invalid JSON at line {cause.lineno}, column {cause.colno}'
+			return location if isolated else f'{location}: {cause.msg}'
 		if isinstance(cause, ValidationError):
-			issues = cause.errors(include_input=False, include_context=False, include_url=False)
-			return '; '.join(f'{".".join(map(str, issue["loc"]))}: {issue["type"]}' for issue in issues[:5])[:500]
+			issues = cause.errors(include_input=False, include_context=isolated, include_url=False)
+			if not isolated:
+				return '; '.join(f'{".".join(map(str, issue["loc"]))}: {issue["type"]}' for issue in issues[:5])[:500]
+			structural_errors = {'missing', 'extra_forbidden'}
+			branches: dict[tuple, set[str]] = {}
+			for issue in issues:
+				loc = issue['loc']
+				if loc[:1] == ('action',) and len(loc) >= 4 and (len(loc) > 4 or issue['type'] not in structural_errors):
+					branches.setdefault(loc[:2], set()).add(str(loc[2]))
+			details = []
+			for issue in issues:
+				loc, kind = issue['loc'], issue['type']
+				selected = branches.get(loc[:2], set())
+				if len(loc) == 4 and kind in structural_errors and len(selected) == 1 and str(loc[2]) not in selected:
+					continue
+				# Extra keys come from the response, so report their parent rather than copying their names.
+				path = loc[:-1] if kind == 'extra_forbidden' else loc
+				if len(loc) >= 4 and loc[:1] == ('action',) and str(loc[2]).endswith('ActionModel'):
+					path = path[:2] + path[3:]
+				field = '.'.join(map(str, path)) or 'response'
+				detail = f'{field}: {kind}'
+				if kind in {'requirements_total_length', 'too_long', 'too_short', 'string_too_long', 'string_too_short'}:
+					ctx = issue.get('ctx', {})
+					short = kind.endswith('too_short')
+					limit = ctx.get('min_length' if short else 'max_length')
+					if type(limit) is int:
+						actual = ctx.get('actual_length')
+						count = f'got {actual}, ' if type(actual) is int else ''
+						unit = 'characters' if kind == 'requirements_total_length' or kind.startswith('string_') else 'items'
+						detail += f' ({count}{"minimum" if short else "maximum"} {limit} {unit})'
+				details.append(detail)
+			return '; '.join(list(dict.fromkeys(details))[:5])[:500]
 		if isinstance(error, ModelOutputFormatError):
+			if isolated:
+				return 'Model returned no usable structured tool action'
 			return (str(error) or 'Model returned text instead of calling the required tool')[:500]
 		return None
 
@@ -1929,7 +1983,11 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				with planner_feedback_scope():
 					model_output = await self.get_model_output(messages)
 			except (ValidationError, ModelProviderError) as error:
-				problem = self._planner_format_error(error) if self._jev is not None else None
+				problem = (
+					self._planner_format_error(error, isolated=self._isolated_jev() and self._jev.execution_feedback)
+					if self._jev is not None
+					else None
+				)
 				if self._jev is not None and isinstance(error, ModelOutputFormatError):
 					await self._jev.usage.record_format_error(
 						self._jev.step,
@@ -1948,7 +2006,13 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 					return model_output
 				reason = 'No next action returned by LLM!'
 			self.logger.warning(reason)
-			messages = input_messages + [UserMessage(content=f'{reason} Return a valid JSON action matching the action schema.')]
+			feedback = f'{reason} Return a valid JSON action matching the action schema.'
+			if self._isolated_jev() and 'action: missing' in reason:
+				feedback += (
+					' Keep your decision and parameters. Nest the parameters under the matching tool in the action array: '
+					'{"action":[{"delegate_subgoal":{...}}]} or {"action":[{"finish":{...}}]}.'
+				)
+			messages = input_messages + [UserMessage(content=feedback)]
 
 		failure_action = (
 			{'finish': {'success': False, 'reason': reason}}

@@ -2,12 +2,15 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from browser_use.agent.jev import decision, prompts
+from browser_use.agent.jev.rules import http_url
 from browser_use.agent.jev.views import (
 	ANSWER_LIMIT,
 	PAGE_TEXT_LIMIT,
@@ -38,6 +41,17 @@ class SummaryReply(BaseModel):
 class AnswerReply(BaseModel):
 	model_config = ConfigDict(extra='forbid')
 	text: str = Field(min_length=1, max_length=ANSWER_LIMIT)
+
+	def with_links(self, links: dict[str, dict[str, str]]) -> str:
+		"""Expand only references known to this answer, and enforce the limit after substitution."""
+
+		def resolve(match: re.Match[str]) -> str:
+			link = links.get(match[1])
+			if not link:
+				raise ValueError('Unknown capture link')
+			return f'{link["text"]} ({link["url"]})'
+
+		return AnswerReply(text=re.sub(r'\[\[(p\d+\.\d+)\]\]', resolve, self.text)).text
 
 
 class RiskAuthorization(BaseModel):
@@ -103,6 +117,15 @@ class ModelHelpers:
 		subgoal = run.params.model_dump(include={'objective', 'completion', 'inputs', 'text_mode'})
 		effective_mode = decision.resolve_text_mode(run.params.text_mode, field)
 		subgoal['text_mode'] = effective_mode
+		prompt = self.settings.text_prompt or prompts.TEXT_PROMPT
+		if run.skill_context:
+			subgoal['skill_context'] = run.skill_context
+			if field.rich_text:
+				prompt += (
+					'\nThis field accepts literal text. Never generate HTML or Markdown to create formatting. '
+					'For a hyperlink in the body return only the visible label and requested spacing, never its address. '
+					'The link dialog handles the destination. If only a formatting action remains, return null for text.'
+				)
 		payload = {
 			'original_goal': goal,
 			'subgoal': subgoal,
@@ -115,9 +138,7 @@ class ModelHelpers:
 			},
 			'recent_actions': [action_info(a) for a in actions[-6:]],
 		}
-		response = await asyncio.wait_for(
-			self._call('text', self.settings.text_prompt or prompts.TEXT_PROMPT, payload, TextReply), self.timeout
-		)
+		response = await asyncio.wait_for(self._call('text', prompt, payload, TextReply), self.timeout)
 		if response.text is None:
 			return None
 		stripped = response.text.strip()
@@ -177,17 +198,78 @@ class ModelHelpers:
 			return ClickTargetReply.model_validate_json(response.completion)
 		return ClickTargetReply.model_validate(response.completion)
 
-	async def answer(self, payload: dict) -> str:
+	async def answer(self, payload: dict, *, links: dict[str, dict[str, str]] | None = None, single_attempt: bool = False) -> str:
 		async with asyncio.timeout(self.settings.answer_timeout):
 			prompt = self.settings.answer_prompt or prompts.ANSWER_PROMPT
-			for attempt in (1, 2):
+			if links:
+				prompt += (
+					'\nOnly when item links are requested, use [[key]] in place of the item name and URL, '
+					'using the exact key from link_refs. Each key expands to the observed label and URL. '
+					'Keys are not ranks. A link does not establish its destination content or date.'
+				)
+			for attempt in (1,) if single_attempt else (1, 2):
 				try:
 					response = await self._call('answer', prompt, payload, AnswerReply, attempt)
 					if not response.text.strip():
 						raise ValueError('Empty final answer')
-					return response.text
+					return response.with_links(links) if links and not single_attempt else response.text
 				except (ValidationError, ValueError, ModelOutputFormatError):
-					if attempt == 2:
+					if single_attempt or attempt == 2:
 						raise
 					prompt += '\n\n' + prompts.OUTPUT_FORMAT_RETRY
 		raise RuntimeError('Final answer was not produced')
+
+
+# Match only the internal syntax (including old numeric/observation tokens
+# and clearly unterminated references). Ordinary brackets remain user text.
+_FINISH_REF = re.compile(
+	r'\[\[(?P<key>[po][0-9]+(?:\.[\w.:-]*)?|current(?:\.[\w.:-]*)?|[0-9]+(?=\]\]))(?:(?P<end>\]\])|(?![\w.:-]))',
+	re.ASCII,
+)
+
+
+def has_finish_refs(text: str) -> bool:
+	return bool(_FINISH_REF.search(text))
+
+
+def scrub_finish_refs(text: str) -> str:
+	return _FINISH_REF.sub('', text)
+
+
+def checked_finish_answer(
+	finish: dict,
+	pages: dict[str, str],
+	links: dict[str, dict[str, str]],
+	current: str | None,
+) -> tuple[str | None, str]:
+	"""Keep natural text and resolve only the program's own capture placeholders."""
+	text = finish.get('answer') or ''
+	if not text.strip():
+		return None, 'no_answer'
+	if len(text) > ANSWER_LIMIT:
+		return None, 'invalid_answer'
+	if not _FINISH_REF.search(text):
+		return text, 'direct'
+	supplied = set(finish.get('refs') or ())
+	allowed = supplied or set(pages)
+	if current and 'current' in allowed:
+		allowed = allowed | {current}
+
+	def expand(match: re.Match[str]) -> str:
+		key = match['key']
+		source = current if key == 'current' else key.partition('.')[0]
+		if not match['end'] or source not in allowed or source not in pages:
+			raise ValueError('Unresolved capture reference')
+		link = links.get(key) if '.' in key else None
+		url = link['url'] if link else pages[source] if key in {source, 'current'} else ''
+		if not http_url(url) or urlsplit(url).username is not None or any(ch.isspace() for ch in url):
+			raise ValueError('Invalid capture URL')
+		return f'{link["text"]} ({url})' if link else url
+
+	try:
+		answer = _FINISH_REF.sub(expand, text)
+	except ValueError:
+		return None, 'unresolved_reference'
+	if _FINISH_REF.search(answer):
+		return None, 'unresolved_reference'
+	return (answer, 'direct') if len(answer) <= ANSWER_LIMIT else (None, 'invalid_answer')

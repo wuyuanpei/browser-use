@@ -1,3 +1,4 @@
+import io
 import os
 import re
 import subprocess
@@ -189,3 +190,53 @@ def test_browser_use_cli_validates_destination_before_installing_harness(tmp_pat
 	assert result.returncode == 1
 	assert 'is not a directory' in result.stderr
 	assert not uv_args.exists()
+
+
+def test_browser_use_cli_skill_show_handles_utf8_with_windows_cp1252_pipes(tmp_path, monkeypatch):
+	from browser_use.skills import install as install_skill
+	from browser_use.skills.browser_use import as_browser_use_skill
+
+	upstream_skill = '---\nname: browser-harness\n---\n\n# Browser Harness\n\nUse “smart quotes” — and 中文说明.\n'
+	bin_dir = _fake_browser_harness_tools(tmp_path, upstream_skill)
+	expected = as_browser_use_skill(upstream_skill)
+
+	home = tmp_path / 'home'
+	env = os.environ.copy()
+	env['HOME'] = str(home)
+	if os.name == 'nt':
+		env['USERPROFILE'] = str(home)
+	env['PATH'] = os.pathsep.join(part for part in (str(bin_dir), env.get('PATH', '')) if part)
+	env['PYTHONPATH'] = os.pathsep.join(part for part in (str(ROOT), env.get('PYTHONPATH', '')) if part)
+	env['PYTHONUTF8'] = '0'
+	env['PYTHONIOENCODING'] = 'cp1252'
+
+	result = subprocess.run(
+		[sys.executable, '-m', 'browser_use.cli', 'skill', 'show'],
+		cwd=ROOT,
+		env=env,
+		capture_output=True,
+		timeout=10,
+	)
+
+	assert result.returncode == 0, result.stderr.decode('utf-8', errors='replace')
+	assert b'UnicodeDecodeError' not in result.stderr
+	assert result.stdout.decode('utf-8').replace('\r\n', '\n') == expected
+
+	real_run = subprocess.run
+
+	def windows_cp1252_default_run(*popenargs, **kwargs):
+		if kwargs.get('text') or kwargs.get('universal_newlines') or kwargs.get('encoding'):
+			kwargs.setdefault('encoding', 'cp1252')
+		return real_run(*popenargs, **kwargs)
+
+	raw_stdout = io.BytesIO()
+	cp1252_stdout = io.TextIOWrapper(raw_stdout, encoding='cp1252')
+	monkeypatch.setenv('PATH', env['PATH'])
+	monkeypatch.setenv('PYTHONUTF8', '0')
+	monkeypatch.setenv('PYTHONIOENCODING', 'cp1252')
+	monkeypatch.setattr(install_skill.subprocess, 'run', windows_cp1252_default_run)
+	monkeypatch.setattr(sys, 'stdout', cp1252_stdout)
+
+	assert install_skill.handle(['show']) == 0
+	assert cp1252_stdout.encoding == 'cp1252'
+	assert raw_stdout.getvalue().decode('utf-8').replace('\r\n', '\n') == expected

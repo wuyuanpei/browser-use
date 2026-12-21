@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
 from browser_use.agent.message_manager.views import (
@@ -438,6 +439,7 @@ class MessageManager:
 		component_hints: ComponentRendering | None = None,
 		compact_jev_history: bool = False,
 		calendar_first: bool = False,
+		render_state: Callable[[str, str, str], str] | None = None,
 	) -> None:
 		"""Create single state message with all content"""
 
@@ -486,7 +488,9 @@ class MessageManager:
 		state_message = AgentMessagePrompt(
 			browser_state_summary=browser_state_summary,
 			file_system=self.file_system,
-			agent_history_description=self._render_agent_history(compact_jev_history=compact_jev_history),
+			agent_history_description=(
+				self._render_agent_history(compact_jev_history=compact_jev_history) if render_state is None else ''
+			),
 			calendar_first=calendar_first,
 			read_state_description=self.state.read_state_description,
 			task=self.task,
@@ -506,7 +510,7 @@ class MessageManager:
 			plan_description=plan_description,
 			include_image_src=self.include_image_src,
 			component_hints=component_hints,
-		).get_user_message(effective_use_vision)
+		).get_user_message(effective_use_vision, render_state=render_state)
 
 		# Store state message text for history
 		self.last_state_message_text = state_message.text

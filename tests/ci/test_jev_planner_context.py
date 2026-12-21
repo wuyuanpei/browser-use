@@ -161,7 +161,7 @@ async def test_baseline_rules_stay_in_dynamic_messages(tmp_path, monkeypatch, mo
 	ex = agent._jev
 	assert ex is not None
 	try:
-		assert ex.planner_context == PlannerContext()
+		assert ex.planner_views == PlannerContext()
 		run = _stage(agent)
 		ex._handback(run, ('step_done', 'review'), None)
 		msgs = ex._planner(('https://example.org', 'visible page text')).context_messages

@@ -43,7 +43,7 @@ from browser_use.agent.jev.finish_evidence import FinishEvidence, answer_url_cou
 from browser_use.agent.jev.helpers import ModelHelpers, checked_finish_answer, has_finish_refs, scrub_finish_refs
 from browser_use.agent.jev.planner_context import PlannerContext as PlannerViewOptions
 from browser_use.agent.jev.planner_context import delegation
-from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, finish_answer_prompt, handback_header, render_handback
+from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, handback_header, render_handback
 from browser_use.agent.jev.research import Capture, CaptureStore, valid_evidence_ids
 from browser_use.agent.jev.snapshot import PageFrame, planner_outline
 from browser_use.agent.jev.trace import JevTrace
@@ -99,7 +99,7 @@ from browser_use.browser.session import BrowserSession
 from browser_use.browser.views import BrowserStateSummary
 from browser_use.dom.views import EnhancedDOMTreeNode
 from browser_use.llm.base import BaseChatModel
-from browser_use.llm.messages import BaseMessage, SystemMessage, UserMessage
+from browser_use.llm.messages import BaseMessage, UserMessage
 from browser_use.utils import collect_sensitive_data_values, get_browser_use_version, redact_sensitive_string
 
 if TYPE_CHECKING:
@@ -525,10 +525,13 @@ class JevExecutor:
 			if self.input_views.compact_rows:
 				self.input_views = replace(self.input_views, compact_rows=False)
 		self._finish_answer = (
-			layout
+			skills_ready
 			and not settings.answer_prompt
 			and self.helpers.models['answer'] is agent.llm
 			and os.getenv('JEV_FINISH_ANSWER') == '1'
+		)
+		self.compact_answer_dom = bool(
+			settings.compact_answer_dom or os.getenv('BROWSER_USE_JEV_ANSWER_COMPACT_DOM', '').strip() == '1'
 		)
 		self._finish_evidence = FinishEvidence() if self._finish_answer else None
 		self._finish_gap_reviewed = False
@@ -546,6 +549,7 @@ class JevExecutor:
 			planner_context=vars(self.planner_views),
 			execution_feedback=self.execution_feedback,
 			finish_answer=self._finish_answer,
+			compact_answer_dom=self.compact_answer_dom,
 			finish_recovery=self.finish_recovery,
 			candidate_pipeline=settings.effective_candidate_pipeline,
 			candidate_pipeline_requested=settings.candidate_pipeline,
@@ -679,15 +683,6 @@ class JevExecutor:
 		if role == 'planner':
 			self._planner_attempt += 1
 			kwargs.setdefault('attempt', self._planner_attempt)
-		if (
-			role == 'planner'
-			and self._finish_answer
-			and messages
-			and isinstance(messages[0], SystemMessage)
-			and isinstance(messages[0].content, str)
-		):
-			system = messages[0].model_copy(update={'content': finish_answer_prompt(messages[0].content)})
-			messages = [system, *messages[1:]]
 		current = self.step if step is None else step
 		reply = await self.usage.invoke(current, role, llm, messages, **kwargs)
 		if role == 'planner' and self._finish_answer:
@@ -1625,10 +1620,29 @@ class JevExecutor:
 			step=self.step,
 		)
 
+	def _prepare_legacy_finish_evidence(self, page: tuple[str, str] | None) -> None:
+		if self._finish_evidence is None or self.planner_context is not None:
+			return
+		summary = self._routed_observation
+		if not summary or not page:
+			self._finish_evidence.pending = None
+			return
+		document = state.captured_document(summary)
+		if not document or self._routed_target != (self.step, document[0]):
+			self._finish_evidence.pending = None
+			return
+		url, text = page
+		unsafe = bool(summary.state_error or summary.jev_alignment_drift or url != summary.url)
+		dom_text = summary.dom_state.llm_representation(include_attributes=self.agent.settings.include_attributes)
+		frame = PageFrame(dom_text, decision.page_text(text), document, unsafe=unsafe)
+		links = (summary.jev_viewport or {}).get('links', [])
+		self._finish_evidence.prepare(self.step, frame, text, rules.observed_link_pairs(links))
+
 	def _planner(self, page: tuple[str, str] | None = None) -> RouteResult:
 		self._source = 'llm'
 		self._planner_attempt = 0
 		self.usage.roles['planner'].decisions += 1
+		self._prepare_legacy_finish_evidence(page)
 		run = self.runs[-1] if len(self.runs) > self._first_run else None
 		handback = self._handback_message
 		omit_objective = False
@@ -3688,6 +3702,35 @@ class JevExecutor:
 			)
 		return dom_text, final_obs
 
+	def _compact_answer_dom_text(self, agent: 'Agent', fallback_dom_text: str) -> str:
+		"""Render a compact component DOM for online Answer payload while preserving field values, states, and links."""
+		observation = self._routed_observation
+		if observation is None or observation.dom_state._root is None:
+			return fallback_dom_text
+		base_attrs = (
+			list(agent.settings.include_attributes)
+			if agent.settings.include_attributes is not None
+			else list(components.DEFAULT_INCLUDE_ATTRIBUTES)
+		)
+		# Guarantee form values, selection states, and links remain visible even on single-screen forms.
+		for required_attr in ('value', 'checked', 'selected', 'href', 'placeholder', 'aria-label', 'role', 'type', 'name'):
+			if required_attr not in base_attrs:
+				base_attrs.append(required_attr)
+		attrs = [a for a in base_attrs if a != 'id']
+		facts = self.component_facts or components.relations(observation.dom_state.selector_map)
+		secrets = (
+			{str(i): val for i, val in enumerate(collect_sensitive_data_values(agent.sensitive_data))}
+			if agent.sensitive_data
+			else None
+		)
+		covered = self.covered_fields or components.covered_fields(observation.dom_state, secrets)
+		hints = components.planner_hints(facts, covered, compact_rows=False, keep_indices=False)
+		compact = components.planner_dom(observation.dom_state, attrs, False, hints)
+		compact = compact[: agent.settings.max_clickable_elements_length]
+		if agent.sensitive_data:
+			compact = redact_sensitive_string(compact, collect_sensitive_data_values(agent.sensitive_data))
+		return compact.strip() or fallback_dom_text
+
 	def _trace_finish_urls(self, step: int, answer: str, records: Sequence[Capture]) -> None:
 		observed = {record.url for record in records}
 		observed.update(link['url'] for record in records for link in record.links)
@@ -3835,11 +3878,12 @@ class JevExecutor:
 					answer_links.update(links)
 		skip_final_dom = self.settings.trim_answer_dom and (bool(answer_records) or bool(last_page['text']))
 		if not skip_final_dom and dom_text and self._routed_observation is not None:
+			answer_dom_text = self._compact_answer_dom_text(agent, dom_text) if self.compact_answer_dom else dom_text
 			payload['final_browser_observation'] = {
 				'url': self._routed_observation.url,
 				'title': self._routed_observation.title,
 				'step': item.metadata.step_number,
-				'dom_text': dom_text,
+				'dom_text': answer_dom_text,
 			}
 		error = None
 		answer_budget = asyncio.timeout(self._answer_time_left())

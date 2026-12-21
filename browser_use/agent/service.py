@@ -441,8 +441,17 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			if active_jev.mode == 'isolated':
 				max_actions_per_step = 1
 			if active_jev.planner_max_tokens is not None and getattr(self.llm, 'max_tokens', False) is None:
+				import os
+
 				caller_llm = self.llm
 				cap = active_jev.planner_max_tokens
+				if (
+					active_jev.mode == 'isolated'
+					and os.getenv('JEV_FINISH_ANSWER') == '1'
+					and not active_jev.answer_prompt
+					and 'planner_max_tokens' not in active_jev.model_fields_set
+				):
+					cap = max(cap, 4096)
 				caller_dict = getattr(caller_llm, '__dict__', {})
 				patched_ainvoke = caller_dict.get('ainvoke')
 				cloned: BaseChatModel | None = None
@@ -631,6 +640,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				jev_component_view=self._jev is not None and self._jev.input_views.planner,
 				jev_keep_indices=self._jev is not None and bool(self._jev.skills),
 				jev_skills=self._jev is not None and bool(self._jev.skills),
+				jev_finish_answer=self._jev is not None and self._jev._finish_answer,
 				jev_save_current=self._jev is not None and self._jev.save_current,
 				jev_execution_feedback=self._jev is not None and self._jev.execution_feedback,
 				jev_formatted_input=self._jev is not None and self._jev.formatted_input and not self._jev.skills,

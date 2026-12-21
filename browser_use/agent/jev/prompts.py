@@ -290,20 +290,32 @@ def render_handback(
 	return '\n'.join(lines)
 
 
-def finish_answer_prompt(template: str) -> str:
+def finish_answer_prompt(template: str, *, save_current: bool = True) -> str:
 	"""Keep the Planner's completion policy and replace only the response-writing instruction."""
-	return (
-		template.replace(' After you call finish, an answer helper writes the final answer from all saved originals.', '')
-		.replace(
-			'The reason of finish lists the concrete observations. Do not write the final answer yourself; '
-			'the answer helper writes it from the saved pages and the history.',
-			'In finish, keep reason to one short verification. Put the complete response in answer in the user’s language. '
-			'For actions confirm only verified outcomes. For reading, use original observations, deduplicate, preserve '
-			'requested order and exact text for quotations. Copy original URLs or use [[p1.2]] from link_refs. '
-			'If you need separate synthesis, omit answer.',
-		)
-		.replace(
+	url_guidance = (
+		'Copy original URLs or use [[p1.2]] from link_refs.'
+		if save_current
+		else 'Copy original URLs verbatim from observed pages.'
+	)
+	updated = template.replace(
+		' After you call finish, an answer helper writes the final answer from all saved originals.', ''
+	).replace(
+		'The reason of finish lists the concrete observations. Do not write the final answer yourself; '
+		'the answer helper writes it from the saved pages and the history.',
+		'In finish, keep reason to one short verification. Put the complete response in answer in the user’s language. '
+		'For actions confirm only verified outcomes. For reading, use original observations, deduplicate, preserve '
+		f'requested order and exact text for quotations. {url_guidance} '
+		'If you need separate synthesis, omit answer.',
+	)
+	if save_current:
+		return updated.replace(
 			'"reason":"...","unverified_requirements"',
 			'"reason":"...","answer":"...","save_current":true,"unverified_requirements"',
 		)
-	)
+	if '"reason":"...","answer":"..."' not in updated:
+		updated = updated.replace(
+			'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.',
+			'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish '
+			'(for finish: {"finish":{"success":true,"reason":"...","answer":"..."}}).',
+		)
+	return updated

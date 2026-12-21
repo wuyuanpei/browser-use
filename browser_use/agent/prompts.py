@@ -45,6 +45,7 @@ class SystemPrompt:
 		jev_component_view: bool = False,
 		jev_keep_indices: bool = False,
 		jev_skills: bool = False,
+		jev_finish_answer: bool = False,
 		jev_save_current: bool = False,
 		jev_execution_feedback: bool = False,
 		jev_formatted_input: bool = False,
@@ -136,6 +137,10 @@ class SystemPrompt:
 			from browser_use.agent.jev.prompts import COMPACT_OUTPUT_EXTENSION
 
 			prompt += f'\n{COMPACT_OUTPUT_EXTENSION}'
+		if override_system_message is None and jev_mode == 'isolated' and jev_finish_answer:
+			from browser_use.agent.jev.prompts import finish_answer_prompt
+
+			prompt = finish_answer_prompt(prompt, save_current=jev_save_current)
 		if override_system_message is None and jev_mode == 'isolated' and jev_skills:
 			from browser_use.agent.jev.skill_runtime import planner_prompt
 

@@ -1726,6 +1726,160 @@ def _option_rows(node: EnhancedDOMTreeNode) -> Iterator[EnhancedDOMTreeNode]:
 			yield parent
 
 
+_GENERIC_FIELD_NAMES = frozenset(
+	{
+		'请输入',
+		'请填写',
+		'请输入内容',
+		'请输入文字',
+		'请填写内容',
+		'输入内容',
+		'输入',
+		'填写',
+		'请输入答案',
+		'请填写答案',
+		'搜索',
+		'请选择',
+		'search',
+		'enter',
+		'input',
+		'type here',
+		'enter text',
+		'please enter',
+		'select',
+	}
+)
+_URL_PREFIX_ONLY_RE = re.compile(r'^(?:https?://)?[a-z0-9.-]+\.[a-z]{2,}(?:/\S*)?$', re.I)
+_FIELD_LABEL_STOP_TAGS = frozenset({'form', 'dialog', 'table', 'tbody', 'main', 'body', 'html', '#document'})
+_FIELD_LABEL_STOP_ROLES = frozenset({'form', 'dialog', 'alertdialog', 'table', 'grid', 'main'})
+_FIELD_LABEL_SIBLING_TAGS = frozenset(
+	{'#text', 'label', 'span', 'div', 'p', 'dt', 'th', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'legend'}
+)
+
+
+def _is_form_control_node(node: EnhancedDOMTreeNode) -> bool:
+	tag = node.tag_name.lower()
+	if tag == 'input':
+		return node.attributes.get('type', 'text').lower() != 'hidden'
+	if tag in {'textarea', 'select'}:
+		return True
+	if node.attributes.get('contenteditable', '').lower() in {'', 'true', 'plaintext-only'} and 'contenteditable' in node.attributes:
+		return True
+	return node.attributes.get('role') in {'textbox', 'combobox', 'searchbox', 'spinbutton'}
+
+
+def _container_control_counts(scope: EnhancedDOMTreeNode) -> tuple[int, int]:
+	"""Return (form_control_count, nav_or_button_count) inside scope, bounded to stop early."""
+	controls = 0
+	buttons = 0
+	stack = list(scope.children[:80])
+	visited = 0
+	while stack and visited < 200:
+		cur = stack.pop()
+		visited += 1
+		tag = cur.tag_name.lower()
+		if tag in {'script', 'style', 'noscript', 'template'}:
+			continue
+		if _is_form_control_node(cur):
+			controls += 1
+			if controls > 1:
+				return controls, buttons
+			continue
+		if tag in {'a', 'button'} or cur.attributes.get('role') in {'button', 'link'}:
+			buttons += 1
+			if buttons > 4:
+				return controls, buttons
+		if cur.children:
+			stack.extend(cur.children[:40])
+	return controls, buttons
+
+
+def _exclusive_field_label(node: EnhancedDOMTreeNode, *, exclude_name: str = '') -> str:
+	"""Walk up to 4 exclusive ancestor levels to recover a field's preceding row/question label."""
+	cur = node
+	norm_exclude = exclude_name.strip().casefold()
+	for _ in range(4):
+		parent = cur.parent
+		if parent is None:
+			return ''
+		if parent.tag_name.lower() in _FIELD_LABEL_STOP_TAGS or parent.attributes.get('role') in _FIELD_LABEL_STOP_ROLES:
+			return ''
+		controls, buttons = _container_control_counts(parent)
+		if controls > 1 or buttons > 4:
+			return ''
+		try:
+			branch_idx = parent.children.index(cur)
+		except ValueError:
+			return ''
+		for sib in reversed(parent.children[:branch_idx]):
+			if sib.tag_name.lower() not in _FIELD_LABEL_SIBLING_TAGS or sib.has_js_click_listener:
+				continue
+			if (
+				sib.tag_name.lower() == 'label'
+				and (for_id := (sib.attributes.get('for') or '').strip())
+				and for_id != (node.attributes.get('id') or '').strip()
+			):
+				continue
+			text = _short(_scope_text(sib, exclude=node, skip_controls=True), 80)
+			if not text:
+				continue
+			cleaned = text.strip(' *:：•·\t\r\n')
+			if not cleaned or not any(ch.isalnum() for ch in cleaned):
+				continue
+			if _URL_PREFIX_ONLY_RE.fullmatch(cleaned):
+				continue
+			if norm_exclude and cleaned.casefold() == norm_exclude:
+				continue
+			return text
+		cur = parent
+	return ''
+
+
+def _needs_field_identity(field: Candidate, name_counts: Counter[str]) -> bool:
+	if field.index is None:
+		return False
+	if not (field.editable or field.role in {'textbox', 'combobox', 'searchbox', 'spinbutton'}):
+		return False
+	if any(k in field.context for k in ('nearby_text', 'table_row', 'row')):
+		return False
+	raw_name = (field.name or '').strip()
+	if not raw_name:
+		return True
+	if raw_name.casefold() in _GENERIC_FIELD_NAMES:
+		return True
+	placeholder = (field.placeholder or '').strip()
+	if placeholder and raw_name == placeholder and name_counts[raw_name] > 1:
+		return True
+	return False
+
+
+def _describe_unlabeled_fields(
+	fields: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]
+) -> None:
+	"""Attach preceding exclusive-row labels to unlabeled or generic-placeholder input controls."""
+	unique: list[Candidate] = []
+	seen_ids: set[int] = set()
+	for field in fields:
+		if id(field) not in seen_ids:
+			seen_ids.add(id(field))
+			unique.append(field)
+	name_counts = Counter(
+		(f.name or '').strip()
+		for f in unique
+		if f.index is not None and (f.editable or f.role in {'textbox', 'combobox', 'searchbox', 'spinbutton'}) and f.name
+	)
+	for field in unique:
+		if not _needs_field_identity(field, name_counts):
+			continue
+		assert field.index is not None
+		node = nodes.get(field.index)
+		if node is None:
+			continue
+		label = _exclusive_field_label(node, exclude_name=field.name)
+		if label:
+			field.context['nearby_text'] = label
+
+
 def _form_row_label(node: EnhancedDOMTreeNode) -> str:
 	for row in _control_ancestors(node):
 		classes = row.attributes.get('class', '').split()
@@ -3438,6 +3592,7 @@ async def _observe_body(
 					node=summary.dom_state.selector_map.get(candidate.index) if candidate.index is not None else None,
 				)
 	_describe_repeated_controls(clicks, summary.dom_state.selector_map, viewport=(width, height))
+	_describe_unlabeled_fields([*candidates['TYPE_TEXT'], *clicks], summary.dom_state.selector_map)
 	_describe_unlabeled_icons(clicks, summary.dom_state.selector_map)
 	_describe_toolbar_toggles(clicks, summary.dom_state.selector_map)
 	_describe_color_swatches(clicks, summary.dom_state.selector_map)

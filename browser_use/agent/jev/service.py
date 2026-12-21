@@ -2247,7 +2247,11 @@ class JevExecutor:
 			include_operation_href=include_operation_href,
 		)
 		model = self.settings.jev_model if self.backend.name == 'jev' else None
-		wire = components.compact_questions(system_state, questions, self.component_facts) if self.input_views.jev else None
+		wire = (
+			components.compact_questions(system_state, questions, self.component_facts, obs=obs, run=run)
+			if self.input_views.jev
+			else None
+		)
 		if wire:
 			limit = min(MAX_REQUEST_CHARS, _VISION_REQUEST_CHAR_BUDGET) if image else MAX_REQUEST_CHARS
 			if self.covered_fields:

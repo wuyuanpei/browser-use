@@ -331,6 +331,8 @@ def _limit_targets(
 def _operation_target(candidate: Candidate, *, include_href: bool = True) -> str:
 	label = candidate.element(include_href=include_href)
 	notes: list[str] = []
+	if offscreen := candidate.context.get('offscreen'):
+		notes.append(f'offscreen:{offscreen}')
 	if candidate.editable and candidate.states.get('focused'):
 		notes.append('editable and already focused')
 	for state_name in ('pressed', 'checked', 'indeterminate', 'selected', 'expanded'):
@@ -446,11 +448,24 @@ def build_questions(
 				'description': description,
 				'current_targets': [_operation_target(c, include_href=include_operation_href) for c in targets],
 			}
-		target_rules = [f'Operation: {op}', wording.TARGET_RULES]
-		if op == 'TYPE_TEXT':
-			target_rules.append(wording.TYPE_TEXT_TARGET_RULE)
-		if op == 'CLICK' and research_active:
-			target_rules.append(wording.COLLECTION_BOUNDARY)
+		if op in ('SCROLL_DOWN', 'SCROLL_UP'):
+			target_rules = [f'Operation: {op}', wording.SCROLL_TARGET_RULES]
+		elif op == 'TYPE_TEXT':
+			target_rules = [f'Operation: {op}', wording.TYPE_TEXT_TARGET_RULES, wording.TYPE_TEXT_TARGET_RULE]
+		elif op == 'SELECT':
+			target_rules = [f'Operation: {op}', wording.SELECT_TARGET_RULES]
+		else:
+			target_rules = [f'Operation: {op}', wording.CLICK_TARGET_RULES]
+		if op not in ('SCROLL_DOWN', 'SCROLL_UP'):
+			if any('table_row' in c.context or 'table_column' in c.context for c in targets):
+				target_rules.append(wording.TARGET_TABLE_RULE)
+			if any('item_position' in c.context or 'nearby_text' in c.context for c in targets):
+				target_rules.append(wording.TARGET_REPEATED_RULE)
+		if op == 'CLICK':
+			if any('inside_same_label' in c.context or 'contains_same_label' in c.context for c in targets):
+				target_rules.append(wording.TARGET_NESTED_RULE)
+			if research_active:
+				target_rules.append(wording.COLLECTION_BOUNDARY)
 		if vision:
 			target_rules.append(wording.VISION_TARGET_RULES)
 		target_criteria = {

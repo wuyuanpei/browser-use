@@ -31,6 +31,8 @@ async def test_agent_component_modes(monkeypatch, tmp_path, mode, backend, view,
 	from browser_use.agent.jev.views import JevSettings
 	from tests.ci.conftest import create_mock_llm
 
+	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_CONTEXT', raising=False)
+	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_ROWS', raising=False)
 	if view is None:
 		monkeypatch.delenv('BROWSER_USE_JEV_COMPONENT_VIEW', raising=False)
 	else:
@@ -45,7 +47,8 @@ async def test_agent_component_modes(monkeypatch, tmp_path, mode, backend, view,
 	agent = Agent(task='Check the form', llm=create_mock_llm(), jev=settings)
 	assert agent._jev is not None
 	try:
-		assert agent._jev.input_views == components.InputViews(planner=planner, jev=jev)
+		assert agent._jev.input_views == components.InputViews(planner=planner, jev=jev, compact_rows=planner)
+		assert agent._jev.planner_context.layout is planner
 		assert ('an indented tree of page components' in str(agent._message_manager.system_prompt.content)) is planner
 	finally:
 		await agent.eventbus.stop(clear=True, timeout=3)
@@ -272,6 +275,90 @@ def test_optional_summaries_do_not_displace_candidates_or_change_the_previous_re
 	assert size == limit and request == trimmed and state['page'] == {}
 	assert (shared, wire) == before
 	assert components.fit_request(shared, wire, 'jev-latest', False, 10_000)[:2] == before
+
+
+def test_grid_with_explicit_columns_preserves_dates_and_rejects_ambiguity():
+	# Exercise the row encoder independently of how each page exposes single-digit dates.
+	nodes = [SimplifiedNode(original_node=_make_node(node_id=i, tag_name='td'), children=[]) for i in range(3)]
+	row = SimplifiedNode(original_node=_make_node(node_id=5, tag_name='tr'), children=nodes)
+	blocks = [
+		f'<td selected={selected}>\n\t<div table_column="{col}">\n\t\t<span table_column="{col}">\n\t\t\t{day}'
+		for col, day, selected in [('日', '29', 'false'), ('一', '30', 'false'), ('二', '1', 'true')]
+	]
+	expected = '<grid-cells fields=[column,text,selected]> [["日","29",false],["一","30",false],["二","1",true]]'
+	assert components._compact_row(row, blocks) == expected
+	assert components._compact_row(row, [blocks[0], blocks[0], blocks[2]]) is None
+	assert components._compact_row(row, [*blocks[:2], blocks[2].removesuffix('1')]) is None
+	assert components._compact_row(row, blocks[:2]) is None
+	nodes[0].original_node.attributes['rowspan'] = '2'
+	assert components._compact_row(row, blocks) is None
+
+
+@pytest.mark.parametrize('kind', ['radio', 'checkbox'])
+async def test_planner_rows_preserve_explicit_states_and_fall_back(jev_browser, httpserver, kind):
+	from browser_use.agent.jev import state
+	from browser_use.agent.jev.views import JevSettings
+	from tests.ci.jev_support import serve_page
+
+	grid = ''.join(
+		f'<td aria-selected="{selected}" tabindex="0"><div onclick="void(0)"><span onclick="void(0)">{day}</span></div></td>'
+		for day, selected in [('29', 'false'), ('30', 'false'), ('1', 'true')]
+	)
+	choices = ''.join(
+		f'<td onclick="void(0)"><span onclick="void(0)"><input type="{kind}" name="grade" value="{i}" {checked}></span></td>'
+		for i, checked in enumerate(['', 'checked', ''])
+	)
+	page = f"""
+	<table role="grid"><tr><th>日</th><th>一</th><th>二</th></tr><tr>{grid}</tr></table>
+	<table><tr><th>Skill</th><th>Low</th><th>Medium</th><th>High</th></tr>
+	<tr><td>Writing</td>{choices}</tr></table>"""
+	await jev_browser.navigate_to(serve_page(httpserver, '/compact-rows', page))
+
+	async def views():
+		summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+		dom = summary.dom_state
+		obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+		facts = components.relations(dom.selector_map, controls=obs.candidates['CLICK'])
+		before = dom.llm_representation()
+		original = components.planner_dom(dom, None, False, components.planner_hints(facts))
+		compact = components.planner_dom(dom, None, False, components.planner_hints(facts, compact_rows=True))
+		assert dom.llm_representation() == before
+		return original, compact
+
+	original, compact = await views()
+	# The original perception pipeline produces row hints for the date grid. Do not discard them.
+	assert 'table_row="29"' in original and 'table_row="Writing"' in original
+	assert '<grid-cells' not in original and '<choices' not in original
+	assert '<grid-cells' not in compact
+	assert compact.split('Writing')[0] == original.split('Writing')[0]
+	assert f'<choices type={kind} name="grade" table_row="Writing"' in compact
+	assert '["Low","0",false]' in compact and '["Medium","1",true]' in compact and '["High","2",false]' in compact
+	assert len(compact) < len(original)
+
+	# A partially hidden grid or a control with extra evidence cannot use the plain row encoding.
+	await browser_eval(
+		jev_browser,
+		"""(() => {
+		document.querySelector('td[aria-selected] span').textContent = '';
+		document.querySelector('input').setAttribute('title', 'Help with this choice');
+	})()""",
+	)
+	original, fallback = await views()
+	assert 'Help with this choice' in original
+	assert fallback == original
+
+
+def test_row_switch_defaults_on_and_requires_planner_components(monkeypatch):
+	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_ROWS', raising=False)
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'both')
+	assert components.InputViews.configured(True).compact_rows
+	monkeypatch.setenv('BROWSER_USE_JEV_PLANNER_ROWS', 'off')
+	assert not components.InputViews.configured(True).compact_rows
+	monkeypatch.setenv('BROWSER_USE_JEV_PLANNER_ROWS', 'on')
+	assert components.InputViews.configured(True).compact_rows
+	assert not components.InputViews.configured(False).compact_rows
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'jev')
+	assert not components.InputViews.configured(True).compact_rows
 
 
 def test_grid_axes_do_not_guess_on_spans():

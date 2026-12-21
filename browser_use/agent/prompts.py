@@ -163,6 +163,7 @@ class AgentMessagePrompt:
 		plan_description: str | None = None,
 		include_image_src: bool = True,
 		component_hints: 'ComponentRendering | None' = None,
+		calendar_first: bool = False,
 	):
 		self.browser_state: BrowserStateSummary = browser_state_summary
 		self.file_system: FileSystem | None = file_system
@@ -172,6 +173,7 @@ class AgentMessagePrompt:
 		self.include_attributes = include_attributes
 		self.include_image_src = include_image_src
 		self.component_hints = component_hints
+		self.calendar_first = calendar_first
 		self.step_info = step_info
 		self.page_filtered_actions: str | None = page_filtered_actions
 		self.max_clickable_elements_length: int = max_clickable_elements_length
@@ -412,21 +414,23 @@ Available tabs:
 		return f'<user_request>\n{self.task}\n</user_request>\n\n'
 
 	def _get_step_meta_description(self) -> str:
-		# Per-step varying metadata (step counter, wall-clock date). Kept out of <agent_state> so it
-		# lives at the tail of the user message — anything before this block can in principle be
-		# treated as the cacheable prefix.
 		if self.step_info:
 			step_info_description = f'Step{self.step_info.step_number + 1} maximum:{self.step_info.max_steps}\n'
 		else:
 			step_info_description = ''
+		if self.calendar_first:
+			return f'<step_info>{step_info_description.rstrip()}</step_info>\n' if step_info_description else ''
+		return f'<step_info>{step_info_description}{self._calendar_description()}</step_info>\n'
+
+	@staticmethod
+	def _calendar_description() -> str:
 		today = datetime.now().date()
 		weekdays = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
 		calendar = [f'today {today.isoformat()} {weekdays[today.weekday()]}']
 		for offset in range(1, 8):
 			day = today + timedelta(days=offset)
 			calendar.append(f'+{offset}d {day.isoformat()} {weekdays[day.weekday()]}')
-		step_info_description += f'Today:{today.isoformat()}\nCalendar: {"; ".join(calendar)}'
-		return f'<step_info>{step_info_description}</step_info>\n'
+		return f'Today:{today.isoformat()}\nCalendar: {"; ".join(calendar)}'
 
 	def _resize_screenshot(self, screenshot_b64: str) -> str:
 		"""Resize screenshot to llm_screenshot_size if configured."""
@@ -466,6 +470,7 @@ Available tabs:
 		# Build complete state description
 		state_description = (
 			self._get_user_request_description()
+			+ (self._calendar_description() + '\n' if self.calendar_first else '')
 			+ '<agent_history>\n'
 			+ (self.agent_history_description.strip('\n') if self.agent_history_description else '')
 			+ '\n</agent_history>\n\n'
@@ -486,8 +491,7 @@ Available tabs:
 		if self.unavailable_skills_info:
 			state_description += '\n' + self.unavailable_skills_info + '\n'
 
-		# Per-step varying metadata (step counter, date) lives at the tail of the message so that
-		# everything above can in principle be treated as a cacheable prefix.
+		# Keep the changing step counter out of the cacheable prefix.
 		state_description += self._get_step_meta_description()
 
 		# Sanitize surrogates from all text content

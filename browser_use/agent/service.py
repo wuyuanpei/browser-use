@@ -604,6 +604,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			planner_include_attributes = [attr for attr in base_attrs if attr != 'id']
 			planner_include_image_src = False
 
+		if self._jev is not None:
+			extend_system_message = self._jev.planner_context.extend_prompt(extend_system_message)
 		self._message_manager = MessageManager(
 			task=self.task,
 			system_message=SystemPrompt(
@@ -1353,7 +1355,12 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			if self._jev is not None and self._jev.input_views.planner:
 				from browser_use.agent.jev.components import planner_hints
 
-				pending_state_kwargs['component_hints'] = planner_hints(self._jev.component_facts, self._jev.covered_fields)
+				pending_state_kwargs['component_hints'] = planner_hints(
+					self._jev.component_facts, self._jev.covered_fields, compact_rows=self._jev.input_views.compact_rows
+				)
+			if self._jev is not None:
+				pending_state_kwargs['compact_jev_history'] = self._jev.planner_context.history
+				pending_state_kwargs['calendar_first'] = self._jev.planner_context.layout
 			self._message_manager.create_state_messages(**pending_state_kwargs)
 		input_messages = self._message_manager.get_messages()
 		self.logger.debug(

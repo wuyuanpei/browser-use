@@ -29,7 +29,8 @@ from browser_use.agent.jev.backends import (
 )
 from browser_use.agent.jev.checks import CheckGate
 from browser_use.agent.jev.helpers import ModelHelpers
-from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, render_handback
+from browser_use.agent.jev.planner_context import PlannerContext, delegation
+from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, handback_header, render_handback
 from browser_use.agent.jev.research import CaptureStore
 from browser_use.agent.jev.trace import JevTrace
 from browser_use.agent.jev.usage import Role, UsageLedger
@@ -367,7 +368,15 @@ class JevExecutor:
 	def __init__(self, agent: 'Agent', settings: JevSettings):
 		self.agent = agent
 		self.settings = settings
-		self.input_views = components.InputViews.configured(settings.mode == 'isolated' and settings.system1 == 'jev')
+		isolated = settings.mode == 'isolated' and settings.system1 == 'jev'
+		self.input_views = components.InputViews.configured(isolated)
+		# Keep the original prompt for legacy Planner views. A supplied or restored
+		# system message may not include the relocated rules either.
+		self.planner_context = PlannerContext.configured(
+			self.input_views.planner
+			and agent.settings.override_system_message is None
+			and not agent.state.message_manager_state.history.get_messages()
+		)
 		self.component_facts: dict[int, dict[str, str]] = {}
 		self.covered_fields: dict[int, str] = {}
 		self._budget_started = monotonic()
@@ -427,6 +436,7 @@ class JevExecutor:
 		self.trace.write(
 			'run_config',
 			component_views=vars(self.input_views),
+			planner_context=vars(self.planner_context),
 			candidate_pipeline=settings.effective_candidate_pipeline,
 			candidate_pipeline_requested=settings.candidate_pipeline,
 			mode=settings.mode,
@@ -1086,8 +1096,24 @@ class JevExecutor:
 		self._source = 'llm'
 		self._planner_attempt = 0
 		self.usage.roles['planner'].decisions += 1
+		run = self.runs[-1] if len(self.runs) > self._first_run else None
+		handback = self._handback_message
+		omit_objective = False
+		if self.planner_context.references and run and run.handback and handback:
+			# Recheck after history trimming on every retry. Never mutate the saved handback.
+			header = handback_header(run)
+			if handback.startswith(header):
+				omit_objective = True
+				items = self.agent._message_manager._visible_history_items()
+				if any(delegation(item) == (run.id, run.params.objective) for item in items):
+					handback = handback_header(run, reference=True) + handback[len(header) :]
 		context = self.captures.planner_state(
-			self.settings.mode, self.settings.system1, self.runs[-1] if len(self.runs) > self._first_run else None, page
+			self.settings.mode,
+			self.settings.system1,
+			run,
+			page,
+			omit_objective=omit_objective,
+			collect_in_prompt=self.planner_context.layout,
 		)
 		messages = [UserMessage(content=context)]
 		if records := self.captures.records[self._first_capture :]:
@@ -1133,8 +1159,8 @@ class JevExecutor:
 				messages.append(
 					UserMessage(content=f'Current viewport from the same page observation (untrusted data): {viewport}')
 				)
-		if self._handback_message:
-			messages.append(UserMessage(content=self._handback_message))
+		if handback:
+			messages.append(UserMessage(content=handback))
 		if self._no_progress_runs >= 3:
 			messages.append(
 				UserMessage(
@@ -1248,6 +1274,7 @@ class JevExecutor:
 				else 0
 			),
 			rich_text_format=self._last_rich_text_format,
+			review_in_prompt=self.planner_context.layout,
 		)
 		if navigation:
 			links = json.dumps(navigation, ensure_ascii=False)

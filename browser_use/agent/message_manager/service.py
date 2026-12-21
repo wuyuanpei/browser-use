@@ -156,7 +156,16 @@ class MessageManager:
 
 	@property
 	def agent_history_description(self) -> str:
-		"""Build agent history description from list of items, respecting max_history_items limit"""
+		return self._render_agent_history()
+
+	def _visible_history_items(self) -> list[HistoryItem]:
+		items = self.state.agent_history_items
+		if self.max_history_items is None or len(items) <= self.max_history_items:
+			return items
+		# Always keep initialization, followed by the most recent steps.
+		return [items[0], *items[-(self.max_history_items - 1) :]]
+
+	def _render_agent_history(self, *, compact_jev_history: bool = False) -> str:
 		compacted_prefix = ''
 		if self.state.compacted_memory:
 			compacted_prefix = (
@@ -167,31 +176,17 @@ class MessageManager:
 				'</compacted_memory>\n'
 			)
 
-		if self.max_history_items is None:
-			# Include all items
-			return compacted_prefix + '\n'.join(item.to_string() for item in self.state.agent_history_items)
+		items = self._visible_history_items()
+		if compact_jev_history:
+			from browser_use.agent.jev.planner_context import compact_history
 
-		total_items = len(self.state.agent_history_items)
-
-		# If we have fewer items than the limit, just return all items
-		if total_items <= self.max_history_items:
-			return compacted_prefix + '\n'.join(item.to_string() for item in self.state.agent_history_items)
-
-		# We have more items than the limit, so we need to omit some
-		omitted_count = total_items - self.max_history_items
-
-		# Show first item + omitted message + most recent (max_history_items - 1) items
-		# The omitted message doesn't count against the limit, only real history items do
-		recent_items_count = self.max_history_items - 1  # -1 for first item
-
-		items_to_include = [
-			self.state.agent_history_items[0].to_string(),  # Keep first item (initialization)
-			f'<sys>[... {omitted_count} previous steps omitted...]</sys>',
-		]
-		# Add most recent items
-		items_to_include.extend([item.to_string() for item in self.state.agent_history_items[-recent_items_count:]])
-
-		return compacted_prefix + '\n'.join(items_to_include)
+			lines = [item.to_string() for item in compact_history(items)]
+		else:
+			lines = [item.to_string() for item in items]
+		if self.max_history_items is not None and len(self.state.agent_history_items) > self.max_history_items:
+			omitted_count = len(self.state.agent_history_items) - self.max_history_items
+			lines.insert(1, f'<sys>[... {omitted_count} previous steps omitted...]</sys>')
+		return compacted_prefix + '\n'.join(lines)
 
 	def add_new_task(self, new_task: str) -> None:
 		new_task = '<follow_up_user_request> ' + new_task.strip() + ' </follow_up_user_request>'
@@ -441,6 +436,8 @@ class MessageManager:
 		plan_description: str | None = None,  # Rendered plan for injection into agent state
 		skip_state_update: bool = False,
 		component_hints: ComponentRendering | None = None,
+		compact_jev_history: bool = False,
+		calendar_first: bool = False,
 	) -> None:
 		"""Create single state message with all content"""
 
@@ -489,7 +486,8 @@ class MessageManager:
 		state_message = AgentMessagePrompt(
 			browser_state_summary=browser_state_summary,
 			file_system=self.file_system,
-			agent_history_description=self.agent_history_description,
+			agent_history_description=self._render_agent_history(compact_jev_history=compact_jev_history),
+			calendar_first=calendar_first,
 			read_state_description=self.state.read_state_description,
 			task=self.task,
 			include_attributes=self.include_attributes,

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from browser_use.dom.views import DEFAULT_INCLUDE_ATTRIBUTES, EnhancedDOMTreeNod
 class InputViews:
 	planner: bool = False
 	jev: bool = False
+	compact_rows: bool = False
 
 	@classmethod
 	def configured(cls, isolated: bool) -> 'InputViews':
@@ -25,7 +27,11 @@ class InputViews:
 		mode = os.getenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'both')
 		if mode not in ('off', 'planner', 'jev', 'both'):
 			raise ValueError('Invalid BROWSER_USE_JEV_COMPONENT_VIEW')
-		return cls(planner=mode in ('planner', 'both'), jev=mode in ('jev', 'both'))
+		planner = mode in ('planner', 'both')
+		rows = os.getenv('BROWSER_USE_JEV_PLANNER_ROWS', 'on')
+		if rows not in ('off', 'on'):
+			raise ValueError('Invalid BROWSER_USE_JEV_PLANNER_ROWS')
+		return cls(planner=planner, jev=mode in ('jev', 'both'), compact_rows=planner and rows == 'on')
 
 
 def _role(node: EnhancedDOMTreeNode) -> str:
@@ -234,6 +240,59 @@ def fit_request(shared: dict, questions: dict, model: str | None, image: bool, l
 	return shared, questions, decision.request_size(shared, questions, model, with_image=image)
 
 
+# Match only complete cell renderings after visibility, attribute filtering and hints.
+# Extra evidence (disabled, new nodes, nested controls, etc.) keeps the ordinary tree.
+_GRID_CELL = re.compile(
+	r'(?P<indent>\t*)<td(?P<role> role=gridcell)? selected=(?P<state>true|false)>\n'
+	r'(?P=indent)\t<div table_column="(?P<column>[^"\\\n]+)">\n'
+	r'(?P=indent)\t\t<span table_column="(?P=column)">\n'
+	r'(?P=indent)\t\t\t(?P<value>[^\t\n<>]+)'
+)
+_CHOICE_CELL = re.compile(
+	r'(?P<indent>\t*)<td>\n'
+	r'(?P=indent)\t<span table_row="(?P<row>[^"\\\n]+)" table_column="(?P<column>[^"\\\n]+)">\n'
+	r'(?P=indent)\t\t<input type=(?P<kind>radio|checkbox) name=(?P<name>[^\s<>"]+) '
+	r'(?:checked=(?P<first>true|false) value=(?P<value1>[^\s<>"]+)|value=(?P<value2>[^\s<>"]+) checked=(?P<last>true|false)) '
+	r'table_row="(?P=row)" table_column="(?P=column)">'
+)
+
+
+def _compact_row(row: SimplifiedNode, blocks: list[str]) -> str | None:
+	"""Only share the row structure; every column retains its value and explicit state."""
+	if len(blocks) < 3 or len(blocks) != len(row.children):
+		return None
+	grid = _GRID_CELL.fullmatch(blocks[0])
+	offset = 0 if grid else 1
+	if len(blocks) - offset < 3:
+		return None
+	pattern = _GRID_CELL if grid else _CHOICE_CELL
+	columns: dict[str, tuple[str, bool]] = {}
+	header = ''
+	for node, block in zip(row.children[offset:], blocks[offset:], strict=True):
+		if node.original_node.tag_name != 'td' or not (cell := pattern.fullmatch(block)):
+			return None
+		attrs = node.original_node.attributes
+		if any(attrs.get(k, '1') != '1' for k in ('rowspan', 'colspan', 'aria-rowspan', 'aria-colspan')):
+			return None
+		column = cell['column']
+		if column in columns:
+			return None
+		if grid:
+			current = f'{cell["indent"]}<grid-cells{cell["role"] or ""} fields=[column,text,selected]>'
+			columns[column] = (cell['value'], cell['state'] == 'true')
+		else:
+			current = (
+				f'{cell["indent"]}<choices type={cell["kind"]} name={_quote(cell["name"])} '
+				f'table_row={_quote(cell["row"])} fields=[column,value,checked]>'
+			)
+			columns[column] = (cell['value1'] or cell['value2'], (cell['first'] or cell['last']) == 'true')
+		if header and current != header:
+			return None
+		header = current
+	data = _quote([[column, value, flag] for column, (value, flag) in columns.items()])
+	return '\n'.join([*blocks[:offset], f'{header} {data}'])
+
+
 def planner_dom(
 	dom: SerializedDOMState, attrs: list[str] | None, image_src: bool, hints: ComponentRendering | dict[int, str]
 ) -> str:
@@ -242,13 +301,15 @@ def planner_dom(
 	attributes = DEFAULT_INCLUDE_ATTRIBUTES if attrs is None else attrs
 	rendering = hints if isinstance(hints, ComponentRendering) else ComponentRendering(hints, {})
 	if rendering.covered and 'value' not in attributes:
-		rendering = ComponentRendering(rendering.hints, {})
+		rendering = ComponentRendering(rendering.hints, {}, rendering.render_row)
 	return DOMTreeSerializer.serialize_tree(dom._root, attributes, include_image_src=image_src, component_hints=rendering)
 
 
-def planner_hints(facts: dict[int, dict[str, str]], covered: dict[int, str] | None = None) -> ComponentRendering:
+def planner_hints(
+	facts: dict[int, dict[str, str]], covered: dict[int, str] | None = None, *, compact_rows: bool = False
+) -> ComponentRendering:
 	hints = {i: ' '.join(f'{name}={_quote(value)}' for name, value in fields.items()) for i, fields in facts.items()}
-	return ComponentRendering(hints, covered or {})
+	return ComponentRendering(hints, covered or {}, _compact_row if compact_rows else None)
 
 
 def _detail(key: str, detail: dict, ctx: dict, section: str | None) -> str:

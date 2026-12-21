@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
 
+from browser_use.agent.jev.planner_context import COLLECT_RULE
 from browser_use.agent.jev.rules import content_lines, document_key, observed_link_pairs
 from browser_use.agent.jev.views import Observation, SubgoalRun
 
@@ -97,10 +98,20 @@ class CaptureStore:
 			'collected_pages': pages,
 		}
 
-	def planner_state(self, mode: str, backend: str, run: SubgoalRun | None, page: tuple[str, str] | None) -> str:
+	def planner_state(
+		self,
+		mode: str,
+		backend: str,
+		run: SubgoalRun | None,
+		page: tuple[str, str] | None,
+		*,
+		omit_objective: bool = False,
+		collect_in_prompt: bool = False,
+	) -> str:
 		last = 'Last subgoal: none.'
 		if run and run.handback:
-			last = f'Last subgoal: {run.id} "{run.params.objective}" - handed back ({run.handback.reason}) after {len(run.executed_actions)} of {run.max_actions} actions.'
+			objective = '' if omit_objective else f' "{run.params.objective}"'
+			last = f'Last subgoal: {run.id}{objective} - handed back ({run.handback.reason}) after {len(run.executed_actions)} of {run.max_actions} actions.'
 		during = sum(r.run_id == run.id for r in self.records) if run else 0
 		saved = bool(page and self.is_saved(*page))
 		available = bool(page and urlsplit(page[0]).scheme in {'http', 'https'} and content_lines(page[1]) and not saved)
@@ -112,14 +123,8 @@ class CaptureStore:
 		]
 		if page is not None:
 			lines.append(f'Current page saved: {"yes" if saved else "no"}. COLLECT available: {"yes" if available else "no"}.')
-		if available:
-			lines.append(
-				'COLLECT saves the current viewport text, while browser_state can include other items offscreen. '
-				'For multi-item reading, if the viewport contains an unsaved requested body, make saving it the '
-				'next stage before scrolling to another item. One capture can cover items visible together. '
-				'Associate an expand control with its own item using its container or surrounding text. '
-				'For a truncated body, expand that item and save the newly revealed text.'
-			)
+		if available and not collect_in_prompt:
+			lines.append(COLLECT_RULE)
 		for record in self.records:
 			summary_text = record.summary
 			if summary_text is None:

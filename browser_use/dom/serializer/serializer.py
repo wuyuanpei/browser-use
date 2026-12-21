@@ -1,5 +1,6 @@
 # @file purpose: Serializes enhanced DOM trees to string format for LLM consumption
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,6 +51,7 @@ class ComponentRendering:
 
 	hints: dict[int, str]
 	covered: dict[int, str]
+	render_row: Callable[[SimplifiedNode, list[str]], str | None] | None = None
 
 
 class DOMTreeSerializer:
@@ -1318,12 +1320,17 @@ class DOMTreeSerializer:
 
 		# Process children (for non-shadow elements)
 		if node.original_node.node_type != NodeType.DOCUMENT_FRAGMENT_NODE:
+			children_start = len(formatted_text)
 			for child in node.children:
 				child_text = DOMTreeSerializer.serialize_tree(
 					child, include_attributes, next_depth, include_image_src=include_image_src, component_hints=component_hints
 				)
 				if child_text:
 					formatted_text.append(child_text)
+
+			if component_hints and component_hints.render_row and node.original_node.tag_name == 'tr':
+				if line := component_hints.render_row(node, formatted_text[children_start:]):
+					formatted_text[children_start:] = [line]
 
 			# Add hidden content hint for iframes
 			if (

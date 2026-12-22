@@ -86,7 +86,10 @@ def test_workbench_records_the_planner_selected_target_without_system1_confidenc
 		'observation_index': 1,
 	}
 	executor = SimpleNamespace(
-		step_source=lambda: 'system1', has_reviewed_click=lambda: True, planner_reviewed_click_key=lambda: '4'
+		planner_step_limit=None,
+		step_source=lambda: 'system1',
+		has_reviewed_click=lambda: True,
+		planner_reviewed_click_key=lambda: '4',
 	)
 	monkeypatch.setattr(
 		run,
@@ -276,6 +279,7 @@ def test_workbench_explains_prediction_deadline_before_dispatch(monkeypatch):
 		raise TimeoutError
 
 	run = object.__new__(BrowserUseRun)
+	run._native = None
 	monkeypatch.setattr(run, '_bridge', SimpleNamespace(run=expire), raising=False)
 	run._state = {'decision_rounds': 0, 'model_calls': []}
 	run._should_cancel = None

@@ -287,6 +287,103 @@ def test_observed_effect_reports_group_bulk_selection_and_clearing():
 	assert 'other_selected' not in eff3 and 'other_cleared' not in eff3 and 'appeared_selected' not in eff3
 
 
+def test_observed_effect_scroll_compresses_left_view_and_wrappers_while_wait_keeps_dynamic_changes():
+	doc = ('target-1', 1000.0, 'https://book.douban.com/tag/%E5%B0%8F%E8%AF%B4')
+
+	def _mk(items):
+		cands = []
+		nodes = {}
+		for idx, (role, name, placeholder) in items.items():
+			cands.append(
+				Candidate(
+					key=str(idx),
+					kind='element',
+					index=idx,
+					role=role,
+					tag='input' if role in ('radio', 'textbox') else role,
+					name=name,
+					placeholder=placeholder,
+					states={},
+					document_key=(doc[0], int(doc[1])),
+				)
+			)
+			node = _make_node('input' if role in ('radio', 'textbox') else role, node_id=idx, attrs={'aria-label': name})
+			node.target_id = doc[0]
+			node.frame_id = 'frame-1'
+			node.backend_node_id = 1000 + idx
+			nodes[idx] = node
+		obs = Observation(
+			step=1,
+			url=doc[2],
+			title='豆瓣小说',
+			visible_text='豆瓣小说',
+			fingerprint='fp',
+			scroll={'x': 0, 'y': 0, 'pixels_above': 0, 'pixels_below': 0},
+			links=[],
+			tabs=[],
+			can_go_back=False,
+			is_pdf=False,
+			state_error=None,
+			candidates={'CLICK': cands, 'TYPE_TEXT': []},
+		)
+		summary = cast(
+			Any,
+			type(
+				'S',
+				(),
+				{
+					'url': doc[2],
+					'state_error': None,
+					'jev_alignment_drift': None,
+					'jev_viewport': {'target_id': doc[0], 'document': doc[1], 'url': doc[2]},
+					'dom_state': SerializedDOMState(None, nodes),
+				},
+			)(),
+		)
+		return obs, summary
+
+	before_obs, before_sum = _mk({1: ('p', '旧段落', None), 2: ('button', '加载中', None)})
+	after_obs, after_sum = _mk(
+		{
+			10: ('span', '素食者', None),
+			11: ('div', '博士研究生', None),
+			12: ('link', '素食者', None),
+			13: ('radio', '1', None),
+			14: ('radio', '1', None),
+			15: ('textbox', '', '请输入'),
+			16: ('link', '明亮的夜晚', None),
+			17: ('link', '油炸绿番茄', None),
+		}
+	)
+	basis = EffectBasis.capture(before_obs, before_sum, None)
+	scroll_rec = ActionRecord(
+		n=1,
+		step=1,
+		run_id='sg1',
+		fingerprint_before='fp',
+		operation='SCROLL_DOWN',
+		bu_action={'scroll': {'down': True}},
+		status='executed_ok',
+		url_before=doc[2],
+		url_after=doc[2],
+	)
+	scroll_eff = observed_effect(scroll_rec, basis, after_obs, after_sum, None)
+	assert 'left_view' not in scroll_eff and 'left_view_count' not in scroll_eff
+	# Passive span/div wrappers dropped; duplicate radio "1" deduplicated; book links & unnamed textbox kept
+	assert scroll_eff['appeared'] == [
+		'[12] link "素食者"',
+		'[13] radio "1"',
+		'[15] textbox "" placeholder="请输入"',
+	]
+	assert scroll_eff['appeared_count'] == 5
+
+	# WAIT must retain both dynamic appeared controls and left_view (e.g. loading spinner gone)
+	wait_rec = scroll_rec.model_copy(update={'operation': 'WAIT', 'bu_action': {'wait': {'seconds': 2}}})
+	wait_eff = observed_effect(wait_rec, basis, after_obs, after_sum, None)
+	assert 'appeared' in wait_eff and 'left_view' in wait_eff
+	assert any('加载中' in item for item in wait_eff['left_view'])
+
+
 @pytest.mark.parametrize(
 	('use_thinking', 'flash_mode'),
 	[(True, False), (False, False), (True, True)],

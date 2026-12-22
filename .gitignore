@@ -88,3 +88,6 @@ product_extraction.py
 plot.py
 
 .claude/
+
+# Optional local build from a separate UltronBrowserAgent checkout
+/browser_use/benchmark/ultron_report.js

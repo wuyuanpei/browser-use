@@ -621,8 +621,6 @@ async def start_stage(
 		min_operation_probability=min_operation_probability,
 		min_read_operation_probability=min_read_operation_probability,
 		time_budget_seconds=time_budget_seconds,
-		wrap_up_seconds=0.5 if time_budget_seconds is not None else 60,
-		answer_reserve_seconds=0.2 if time_budget_seconds is not None else 25,
 		checks=checks or JevChecks(default='enforce'),
 	)
 	agent = Agent(
@@ -2333,22 +2331,30 @@ async def test_confidence_recheck_preserves_execution_guards(jev_browser, httpse
 		await close_driver(agent)
 
 
-async def test_time_budget_hands_back_active_subgoal(jev_browser, httpserver, tmp_path):
-	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, time_budget_seconds=1)
-	fake = FakeJev(httpserver, [])
+async def test_step_cap_limits_delegation(jev_browser, httpserver, tmp_path):
+	agent, executor, params = await start_stage(jev_browser, httpserver, tmp_path)
 	try:
-		summary = await agent._prepare_context(AgentStepInfo(0, 20))
-		executor._budget_started = service.monotonic()
-		messages = executor._planner().context_messages
-		assert any('remaining_seconds' in message.content for message in messages)
-		assert not executor.finish_only
-		await asyncio.sleep(0.6)
+		executor.on_new_task()
+		executor.runs[-1].status = 'handed_back'
+		await agent._inject_budget_warning(AgentStepInfo(98, 100))
+		assert (await executor.delegate(params, jev_browser)).error
+		await agent._inject_budget_warning(AgentStepInfo(96, 100))
+		assert not (await executor.delegate(params, jev_browser)).error
+		assert executor.active_run and executor.active_run.max_actions == 2
+	finally:
+		await close_driver(agent)
+
+
+async def test_time_budget_keeps_active_subgoal(jev_browser, httpserver, tmp_path):
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, time_budget_seconds=345)
+	fake = FakeJev(httpserver, [{'operation': 'CLICK', 'target': 'Enable'}])
+	try:
+		summary = await agent._prepare_context(AgentStepInfo(96, 100))
+		executor._budget_started = service.monotonic() - 330
 		out = await routed(agent, execute=False, summary=summary)
-		assert out.model_output is None and executor.finish_only
-		handback = executor.runs[-1].handback
-		assert handback and handback.reason == 'time_budget'
-		assert any('Only the finish action' in message.content for message in out.context_messages)
-		assert not fake.requests
+		assert out.model_output is not None and not executor.finish_only
+		assert executor.runs[-1].handback is None and len(fake.requests) == 1
+		assert not executor._budget_warned
 	finally:
 		await close_driver(agent)
 

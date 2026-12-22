@@ -265,7 +265,7 @@ class SkillRuntime:
 		image_rejected = False
 		timeout = ex.agent.settings.llm_timeout or 60
 		if (remaining := ex._time_remaining()) is not None:
-			timeout = min(timeout, remaining - max(ex.settings.wrap_up_seconds, ex.settings.answer_reserve_seconds))
+			timeout = min(timeout, remaining)
 
 		async def ask(message: UserMessage, attempt: int):
 			return await ex.invoke_llm(

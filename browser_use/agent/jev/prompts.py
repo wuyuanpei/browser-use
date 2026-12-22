@@ -264,6 +264,9 @@ def render_handback(
 		lines.append(f'Candidate limit omitted {candidate_limit_omitted} visible clickable control(s) on this page.')
 	if rich_text_format:
 		lines.append(f'Rich-text editor DOM format (untrusted data): {rich_text_format}')
+	if handback.reason in {'step_limit', 'verification_stalled'}:
+		lines.append('</system1_handback>')
+		return '\n'.join(lines)
 	tail = lines if reminders is None else reminders
 	if repeated_empty:
 		tail.append(

@@ -89,7 +89,7 @@ def response_state():
 		'text_model': state.get('text_model', debug['text']['model']),
 		'laya_base_url': os.environ.get('LAYA_BASE_URL', 'http://127.0.0.1:8791').rstrip('/'),
 		'text_model_base_url': state.get('text_model_base_url', debug['text']['base_url']),
-		'max_steps': MAX_STEPS,
+		'max_steps': state.get('max_steps', MAX_STEPS),
 		'baseline_active': bool(BASELINE and BASELINE.active),
 		'chrome_attachment': {
 			'configured': CHROME is not None,
@@ -277,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
 						'text_model_base_url': snapshot.get(
 							'text_model_base_url', os.getenv('TEXT_MODEL_BASE_URL', 'https://api.deepseek.com/v1')
 						),
-						'max_steps': MAX_STEPS,
+						'max_steps': snapshot.get('max_steps', MAX_STEPS),
 					}
 				elif path == '/api/baseline/frame':
 					return self.send(200, manager.frame(run_id, attempt_id, query.get('name', [None])[0]), 'image/jpeg')

@@ -124,8 +124,9 @@ class JevSettings(JevModel):
 	answer_prompt: str | None = None
 	answer_timeout: float = Field(default=120, gt=0)
 	time_budget_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-	wrap_up_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
-	answer_reserve_seconds: float = Field(default=25, ge=0, allow_inf_nan=False)
+	# Accept legacy settings when loading existing profiles. Neither reserves time anymore.
+	wrap_up_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False, exclude=True, deprecated=True)
+	answer_reserve_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False, exclude=True, deprecated=True)
 	# thresholds and limits
 	min_read_operation_probability: float = Field(default=0.6, ge=0, le=1)
 	min_operation_probability: float = Field(default=0.8, ge=0, le=1)

@@ -628,3 +628,60 @@ async def test_off_uses_native_done_without_jev_trace(httpserver: HTTPServer, tm
 	assert history.is_successful() and history.final_result() == 'Native hello'
 	assert all(h.metadata.decision_source == 'llm' for h in history.history if h.metadata)
 	assert not path.exists()
+
+
+@pytest.mark.parametrize(('mode', 'terminal'), [('isolated', 'finish'), ('collaborative', 'done')])
+@pytest.mark.parametrize(
+	('remaining', 'forced'),
+	[(None, False), (None, True), (200, True), (60.1, False), (60, False), (25, False), (1, False)],
+)
+def test_planner_budget_messages_and_actions(tmp_path, monkeypatch, mode, terminal, remaining, forced):
+	settings = JevSettings(
+		jev_api_key='local-test',
+		mode=mode,
+		time_budget_seconds=345 if remaining is not None else None,
+		wrap_up_seconds=60,
+		answer_reserve_seconds=25,
+		trace_path=tmp_path / 'trace.jsonl',
+	)
+	agent = make_agent('Inspect the page', [], settings)
+	executor = agent._jev
+	assert executor is not None
+	monkeypatch.setattr(executor, '_time_remaining', lambda: remaining)
+	executor.finish_only = forced
+	messages = executor._planner().context_messages
+	actions = action_names(agent._planner_output_format())
+	assert not any('<time_budget>' in str(m.content) for m in messages)
+	assert any(f'Only the {terminal} action is valid' in str(m.content) for m in messages) == forced
+	if forced:
+		assert actions == {terminal}
+	else:
+		assert {'delegate_subgoal', terminal} <= actions
+
+
+async def test_jev_warns_once_on_planner_turn(tmp_path):
+	agent = make_agent('Inspect', [], JevSettings(jev_api_key='test', trace_path=tmp_path / 'trace.jsonl'))
+	ex = agent._jev
+	assert ex is not None
+	for step in (75, 96, 97, 98, 99):
+		await agent._inject_budget_warning(AgentStepInfo(step - 1, 100))
+		if step == 97:
+			continue  # System1 is still running.
+		messages = ex._planner().context_messages
+		assert any('<step_budget>Only 2' in str(m.content) for m in messages) == (step == 98)
+		assert not agent._message_manager.state.history.context_messages
+	ex.on_new_task()
+	await agent._inject_budget_warning(AgentStepInfo(96, 100))
+	assert any('<step_budget>Only 3' in str(m.content) for m in ex._planner().context_messages)
+
+
+async def test_terminal_tool_guard_retries_without_dispatch(tmp_path):
+	agent = make_agent(
+		'Inspect', [subgoal('Inspect', 'Visible'), finish(False)], JevSettings(jev_api_key='test', trace_path=tmp_path / 't')
+	)
+	agent.llm.ainvoke = AsyncMock(wraps=agent.llm.ainvoke)
+	await agent._force_done_after_last_step(AgentStepInfo(99, 100))
+	out = await agent._get_model_output_with_retry(agent._message_manager.get_messages())
+	assert list(out.action[0].model_dump(exclude_none=True)) == ['finish']
+	assert agent._jev and agent._jev.usage_by_role()['planner']['calls'] == 2
+	assert all(call.kwargs['output_format'] is agent.PlannerAgentOutput for call in agent.llm.ainvoke.call_args_list)

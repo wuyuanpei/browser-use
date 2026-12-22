@@ -580,6 +580,22 @@ def _save_work_fixture(
 			for part in message['content']
 		)
 		if 'tool_choice' not in body:
+			if body['messages'][-1]['content'].startswith('# User instruction:'):
+				assert not body.get('tools')
+				return Response(
+					json.dumps(
+						{
+							'choices': [
+								{
+									'message': {'role': 'assistant', 'content': 'Evidence before interruption.'},
+									'finish_reason': 'stop',
+								}
+							],
+							'usage': {'prompt_tokens': 24, 'completion_tokens': 4, 'total_tokens': 28},
+						}
+					),
+					mimetype='application/json',
+				)
 			evidence = json.loads(body['messages'][-1]['content'])['independent_evidence']
 			final = evidence['samples'][-1]['evidence']['sampled_page']
 			text = evidence['texts'][final['text']['text_ref']]['text']
@@ -854,7 +870,7 @@ def test_workbench_reobserves_after_two_planner_timeouts(httpserver, tmp_path, m
 		run = BrowserUseRun(
 			httpserver.url_for('/task'),
 			'Report the visible page state.',
-			settings.model_copy(update={'time_limit_seconds': 120}),
+			settings.model_copy(update={'time_limit_seconds': 45}),
 			on_event=events.append,
 			jev_artifact_dir=tmp_path / 'attempt',
 		)
@@ -869,7 +885,23 @@ def test_workbench_reobserves_after_two_planner_timeouts(httpserver, tmp_path, m
 			run.close()
 
 
-def test_workbench_deadline_cancels_system1_prediction(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+@pytest.fixture
+def report_adapter(monkeypatch):
+	"""Exercise the local adapter when available and stub only its prompt formatting on CI."""
+	from browser_use.benchmark import limit_report
+	from browser_use.llm.messages import UserMessage
+
+	if Path(limit_report.__file__).with_name('ultron_report.js').is_file():
+		return
+
+	async def generate(packet, complete):
+		text = await complete([UserMessage(content='# User instruction: ' + packet['task'])])
+		return {'markdown': text}
+
+	monkeypatch.setattr('browser_use.benchmark.engine.generate_report', generate)
+
+
+def test_workbench_deadline_cancels_system1_prediction(report_adapter, httpserver, httpserver_ipv4, tmp_path, monkeypatch):
 	settings, _, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off', system1_delay=6)
 	run = BrowserUseRun(
 		httpserver.url_for('/task'),
@@ -881,8 +913,14 @@ def test_workbench_deadline_cancels_system1_prediction(httpserver, httpserver_ip
 		assert run.command('tick')['history'][-1]['operation'] == 'delegate_subgoal'
 		# Exclude browser startup and delegation so this deadline falls inside the System1 request.
 		run._deadline = time.monotonic() + 5
-		with pytest.raises(RunCancelled, match='^timeout$'):
-			run.command('predict')
+		state = run.command('predict')
+		assert state['status'] == 'blocked' and state['conclusion']['reason'] == 'time_budget'
+		assert state['conclusion']['late'] and state['conclusion']['route'] == 'summarize'
+		assert state['result']['markdown'] == 'Evidence before interruption.'
+		assert state['planner_steps'] == 1
+		assert [c['role'] for c in state['model_calls']] == ['planner', 'system1', 'answer']
+		assert state['model_calls'][-1]['response']['usage']['prompt_tokens'] == 24
+		assert run.command('tick')['model_calls'] == state['model_calls']
 		assert len(requests) == 1
 	finally:
 		run.close()
@@ -1130,7 +1168,7 @@ def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, 
 	assert row['within_time_limit'] is True and row['execution_elapsed_ms'] < 300_000
 	run_config = json.loads(Path(snapshot['jev_trace_path']).read_text(encoding='utf-8').splitlines()[0])
 	assert 0 < run_config['time_budget_seconds'] <= 300
-	assert run_config['wrap_up_seconds'] == 60 and run_config['answer_reserve_seconds'] == 25
+	assert 'wrap_up_seconds' not in run_config and 'answer_reserve_seconds' not in run_config
 	assert snapshot['jev_usage_by_role']['system1']['decisions'] == 2
 	calls = snapshot['model_calls']
 	rejected, fallback, done = (call for call in calls if call['kind'] == 'jev')
@@ -1336,6 +1374,10 @@ def test_workbench_recovers_planner_parse_error_with_l1(httpserver, httpserver_i
 	first, corrected, finish = (c for c in calls if c['kind'] == 'planner')
 	(failure,) = first['parse_failures']
 	assert first['status'] == 'error' and failure['raw_text'] == '{"action":[' and failure['planner_feedback_retry']
+	assert manifest['limits']['planner_decisions'] == 50 and 'decision_rounds' not in manifest['limits']
+	assert snapshot['planner_steps'] == row['planner_steps'] == 2
+	assert row['planner_calls'] == 3 and row['planner_step_limit'] == 50
+	assert snapshot['max_steps'] == 50
 	assert failure['role'] == 'planner' and not {'attempts', 'retried', 'same_as_previous'}.intersection(failure)
 	assert 'Return a valid JSON action' in str(corrected['request']['messages'][-1]['content'])
 	assert corrected['status'] == finish['status'] == 'success'
@@ -1348,6 +1390,8 @@ def test_workbench_recovers_planner_parse_error_with_l1(httpserver, httpserver_i
 	with (folder / 'summary.csv').open(encoding='utf-8-sig', newline='') as stream:
 		archived = next(csv.DictReader(stream))
 	assert legacy_fields.isdisjoint(archived)
+	assert (archived['planner_steps'], archived['planner_step_limit'], archived['planner_calls']) == ('2', '50', '3')
+	assert '| 2/50 |' in (folder / 'report.zh.md').read_text(encoding='utf-8')
 	assert '运行时升级' not in (folder / 'report.zh.md').read_text(encoding='utf-8')
 	with _open_inspector(manager, settings, tmp_path, monkeypatch) as evaluate:
 		assert evaluate("document.querySelector('#vision-escalation') === null")
@@ -1428,3 +1472,184 @@ def test_cancelled_planner_retry_keeps_earlier_raw_reply_and_usage(httpserver, h
 	finally:
 		release_retry.set()
 		run.close()
+
+
+@pytest.mark.parametrize('start', [47, 48])
+def test_planner_decision_budget_on_handback(httpserver, httpserver_ipv4, tmp_path, monkeypatch, start):
+	settings, saved, requests = _save_work_fixture(
+		httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off', planner_parse_failures=1
+	)
+	run = BrowserUseRun(httpserver.url_for('/task'), 'Save work.', settings, jev_artifact_dir=tmp_path / 'attempt')
+	try:
+		assert run._native and run._native._jev
+		ex = run._native._jev
+		ex.usage.roles['planner'].decisions = start
+		ex._budget_warned = start >= 48  # Seed the previous decisions, including the reminder at 48.
+		run._state['decision_rounds'] = 100
+		state = run.command('tick')
+		assert state['planner_steps'] == start + 1
+		assert state['history'][-1]['operation'] == 'delegate_subgoal'
+		assert ex.active_run and ex.active_run.max_actions == ex.settings.default_max_actions
+		planner = [c for c in state['model_calls'] if c['role'] == 'planner']
+		assert len(planner) == 2 and planner[0]['status'] == 'error'
+		assert all(f'Step{start + 1} maximum:50' in str(c['request']['messages']) for c in planner)
+		assert ('Only 3 Planner decisions remain' in str(planner[0]['request'])) == (start == 47)
+		state = run.command('tick')
+		assert len(requests) == 1 and saved
+		assert state['decision_rounds'] == 102 and state['planner_steps'] == start + 1
+		state = run.command('tick')
+		assert state['status'] == 'done' and state['planner_steps'] == start + 2
+		assert ex.usage.roles['planner'].decisions == start + 2
+		assert state['jev_usage_by_role']['planner']['calls'] == 3
+		assert state['jev_usage_by_role']['system1']['calls'] == 2
+		last = [c for c in state['model_calls'] if c['role'] == 'planner'][-1]
+		assert ('Only the finish action is valid' in str(last['request'])) == (start == 48)
+		events = [json.loads(line) for line in Path(state['jev_trace_path']).read_text(encoding='utf8').splitlines()]
+		assert [x['decision'] for x in events if x['event'] == 'planner_decision'] == [start + 1, start + 2]
+		assert [x['decision'] for x in events if x['event'] == 'planner_budget_warning'] == ([48] if start == 47 else [])
+		if start == 47:
+			ex._planner()
+			assert ex.finish_only and ex.planner_steps == 50
+	finally:
+		run.close()
+
+
+def test_planner_decision_budget_blocks_51st_decision(report_adapter, httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	settings, saved, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	run = BrowserUseRun(httpserver.url_for('/task'), 'Save work.', settings, jev_artifact_dir=tmp_path / 'attempt')
+	try:
+		assert run._native and run._native._jev
+		run._native._jev.usage.roles['planner'].decisions = 50
+		state = run.command('tick')
+		assert state['status'] == 'blocked' and state['stop_reason'] == 'planner_step_limit'
+		assert not saved and not requests and not state['history']
+		assert [c['role'] for c in state['model_calls']] == ['answer']
+		assert state['conclusion']['reason'] == 'planner_step_limit'
+	finally:
+		run.close()
+
+
+def test_planner_decision_budget_repairs_last_decision(report_adapter, httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	settings, saved, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	run = BrowserUseRun(httpserver.url_for('/task'), 'Save work.', settings, jev_artifact_dir=tmp_path / 'attempt')
+	try:
+		assert run._native and run._native._jev
+		run._native._jev.usage.roles['planner'].decisions = 49
+		state = run.command('tick')
+		assert state['status'] == 'blocked' and state['planner_steps'] == 50
+		assert [c['role'] for c in state['model_calls']] == ['planner', 'planner', 'answer']
+		assert state['result']['markdown'] == 'Evidence before interruption.'
+		assert not saved and not requests and not state['history']
+	finally:
+		run.close()
+
+
+def test_limit_report_persisted_and_timeout_not_scored(report_adapter, httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+	settings, saved, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+
+	def expire(run):
+		run._deadline = time.monotonic() - 1
+		run._check_cancelled()
+
+	monkeypatch.setattr(BrowserUseRun, '_choose', expire)
+	manager, batch, _ = _run_save_batch(httpserver, tmp_path, monkeypatch, settings)
+	row = batch['attempts'][0]
+	assert row['execution_status'] == row['status'] == 'timeout'
+	assert not row['within_time_limit'] and not row['within_scoring_limit']
+	assert not requests and not saved
+	folder = manager.attempt_folder(batch['id'], row['id'])
+	assert (folder / 'result.md').read_text(encoding='utf8') == 'Evidence before interruption.'
+	assert (folder / 'partial-result.md').is_file()
+	assert row['conclusion']['route'] == 'summarize' and row['conclusion']['late']
+	assert row['token_usage']['other_input_tokens'] == 24
+	assert row['token_usage']['other_output_tokens'] == 4
+	assert row['planner_steps'] == 0
+	assert row['execution_elapsed_ms'] >= row['report_elapsed_ms'] > 0
+	assert row['delivery_elapsed_ms'] >= row['action_elapsed_ms']
+
+
+@pytest.mark.parametrize('case', ['direct', 'predicted', 'cancelled', 'missing_node', 'inflight_stop', 'failed_answer'])
+def test_limit_report_stop_paths(httpserver, httpserver_ipv4, tmp_path, monkeypatch, case, request):
+	if case in ('inflight_stop', 'failed_answer'):
+		request.getfixturevalue('report_adapter')
+	settings, saved, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'off')
+	run = BrowserUseRun(httpserver.url_for('/task'), 'Save work.', settings, jev_artifact_dir=tmp_path / 'attempt')
+	try:
+		assert run._native and run._native._jev
+		run._deadline = time.monotonic() - 1
+		if case == 'direct':
+			run._state['result'] = {'markdown': 'Already written.'}
+			state = run.command('tick')
+			assert state['result']['markdown'] == 'Already written.' and state['conclusion']['route'] == 'direct'
+		elif case == 'predicted':
+			run._state['decision'] = {'operation': 'finish', 'native_action': {'finish': {'answer': 'Verified response.'}}}
+			state = run.command('tick')
+			assert state['result']['markdown'] == 'Verified response.' and state['conclusion']['route'] == 'direct'
+			assert state['decision'] is None
+		elif case == 'failed_answer':
+			stub = AsyncMock(side_effect=RuntimeError('private transport detail'))
+			monkeypatch.setattr(run._native._jev, 'invoke_llm', stub)
+			state = run.command('tick')
+			assert state['conclusion']['route'] == 'fallback'
+			assert 'private transport detail' not in state['result']['markdown']
+			assert 'Ready' in state['result']['markdown']
+			assert stub.await_count == 1
+		elif case == 'missing_node':
+			monkeypatch.setattr('browser_use.benchmark.limit_report.shutil.which', lambda *args: None)
+			state = run.command('tick')
+			assert state['conclusion']['route'] == 'fallback' and state['result']['markdown']
+		else:
+			stopped = threading.Event()
+			if case == 'inflight_stop':
+
+				async def interrupt(*args, **kwargs):
+					stopped.set()
+					await asyncio.sleep(10)
+
+				monkeypatch.setattr(run._native._jev, 'invoke_llm', interrupt)
+			else:
+				stopped.set()
+			run._should_cancel = lambda: 'cancelled' if stopped.is_set() else 'timeout'
+			with pytest.raises(RunCancelled, match='cancelled'):
+				run.command('tick')
+			assert not run.snapshot().get('result')
+		assert not saved and not requests and not run.snapshot()['model_calls']
+	finally:
+		run.close()
+
+
+async def test_limit_report_original_sources_and_evidence():
+	from browser_use.benchmark import limit_report
+	from browser_use.benchmark.limit_report import evidence_packet, generate_report
+
+	if not Path(limit_report.__file__).with_name('ultron_report.js').is_file():
+		pytest.skip('Requires the optional local Ultron report build')
+
+	notes = [dict(url='https://example.org/a', title='A', text=f'Original {i}', summary='partial') for i in range(11)]
+	notes.append(dict(url='', title='Summary', text='summary only'))
+	packet = evidence_packet('Collect', notes, [], {}, [], reason='time_budget', date='2026-12-22', interrupted='click')
+
+	async def complete(msg):
+		body = msg[-1].content
+		assert 'Original 0' in body and 'Original 10' in body
+		assert 'outcome of the interrupted click action is unknown' in body
+		return 'Material [^1^] [^2^]'
+
+	output = await generate_report(packet, complete)
+	assert output['reference'].strip() == '[1] [A](https://example.org/a)'
+	assert '[^2^]' not in output['answer'] and '[^1^]' in output['answer']
+
+
+def test_limit_report_keeps_progress_when_last_page_fails():
+	from browser_use.benchmark.limit_report import evidence_packet
+
+	history = [dict(step=i, model_call_id=i, operation='delegate_subgoal') for i in (1, 2, 3, 4)]
+	calls = [
+		dict(id=i, role='planner', status='success', response={'completion': {'memory': msg}})
+		for i, msg in enumerate(['open', 'candidate dates', 'retrying', '404'], 1)
+	]
+	notes = [dict(step=2, url='https://example.org', title='A', text='original')]
+	packet = evidence_packet('Collect', notes, history, {}, calls, reason='time_budget', date='2026-12-22')
+	assert packet['summary'].splitlines() == ['candidate dates', '404']
+	assert len(packet['note']) == 1 and packet['note'][0]['information'] == 'original'
+	assert packet['note'][0]['webpageUrl'] == 'https://example.org'

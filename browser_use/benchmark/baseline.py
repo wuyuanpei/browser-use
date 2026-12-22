@@ -23,7 +23,16 @@ from typing import Any
 from urllib.parse import urlencode
 
 from .archive import AttemptPublisher, atomic_json
-from .engine import MAX_STEPS, VIEWPORT, BrowserMode, BrowserUnavailable, BrowserUseRun, RunCancelled, RunEvent
+from .engine import (
+	MAX_PLANNER_DECISIONS,
+	MAX_STEPS,
+	VIEWPORT,
+	BrowserMode,
+	BrowserUnavailable,
+	BrowserUseRun,
+	RunCancelled,
+	RunEvent,
+)
 from .evaluation import attempt_status, build_context, evaluate_frozen, freeze_context, outcome_statistics
 from .metrics import MODEL_ROLES, count_jev_choices, summarize_model_timing
 from .models import (
@@ -480,9 +489,11 @@ class BaselineManager:
 				'repeats': repeats,
 				'sources_sha256': sources,
 				'limits': {
-					'actions': MAX_STEPS,
-					'decision_rounds': MAX_STEPS,
-					'decision_calls': MAX_STEPS,
+					**(
+						{'planner_decisions': MAX_PLANNER_DECISIONS}
+						if settings.jev is not None and settings.execution_mode == 'isolated'
+						else {'actions': MAX_STEPS, 'decision_rounds': MAX_STEPS, 'decision_calls': MAX_STEPS}
+					),
 					'seconds': self.timeout,
 					'llm_timeout_seconds': settings.effective_llm_timeout_seconds,
 				},
@@ -564,6 +575,9 @@ class BaselineManager:
 			'verdict',
 			'evaluation_reason',
 			'execution_elapsed_ms',
+			'action_elapsed_ms',
+			'report_elapsed_ms',
+			'delivery_elapsed_ms',
 			'within_time_limit',
 			'scoring_seconds',
 			'within_scoring_limit',
@@ -589,6 +603,8 @@ class BaselineManager:
 			'screenshot_mode',
 			'actions',
 			'decision_rounds',
+			'planner_steps',
+			'planner_step_limit',
 			'stale_retries',
 			'forced_after_stale',
 			'decision_calls',
@@ -679,11 +695,11 @@ class BaselineManager:
 			),
 			'',
 			'| 任务 | 轮次 | 执行状态 / 评估状态 / 模型判决 | 动作 | '
-			'决策轮 / System1 / 文本 / Planner / 收集 / 总结 / 复核 '
+			'Planner 决策 | 决策轮 / System1 / 文本 / Planner 请求 / 收集 / 总结 / 复核 '
 			'| 带图请求 | 拒图禁用（HTTP） | Planner 请求截图 | 复盘委托 | 复盘漏填 | '
 			+ ('运行时升级 | 升级后执行 | 升级原因 | ' if legacy_escalation_fields else '')
 			+ '交回后再委派 | 耗时(ms) |',
-			'|---|---:|---|---:|---:|---:|---|---:|---:|---:|'
+			'|---|---:|---|---:|---:|---:|---:|---|---:|---:|---:|'
 			+ ('---:|---:|---|' if legacy_escalation_fields else '')
 			+ '---:|---:|',
 		]
@@ -694,8 +710,9 @@ class BaselineManager:
 				if 'execution_status' in row
 				else f'旧方法：{row["status"]}'
 			)
+			steps = f'{row["planner_steps"]}/{row["planner_step_limit"]}' if row.get('planner_steps') is not None else '—'
 			report.append(
-				f'| {row["name"]} | {row["repeat"]} | {result} | {row["actions"]} | '
+				f'| {row["name"]} | {row["repeat"]} | {result} | {row["actions"]} | {steps} | '
 				f'{row.get("decision_rounds", row.get("decision_calls", row["laya_calls"]))} / '
 				f'{row.get("decision_calls", row["laya_calls"])} / {row["text_calls"]} / '
 				f'{row.get("planner_calls", 0)} / {row.get("collect_calls", 0)} / '
@@ -973,6 +990,8 @@ class BaselineManager:
 					actions=len(snapshot['history']),
 					decision_calls=sum(call['kind'] == PROVIDER for call in calls),
 					decision_rounds=snapshot['decision_rounds'],
+					planner_steps=snapshot.get('planner_steps'),
+					planner_step_limit=snapshot.get('max_steps') if 'planner_steps' in snapshot else None,
 					stale_retries=snapshot['stale_retries'],
 					forced_after_stale=snapshot['forced_after_stale'],
 					verify_calls=len(verify_calls),
@@ -1071,7 +1090,17 @@ class BaselineManager:
 			state = agent.snapshot()
 			while state['status'] not in {'done', 'blocked'}:
 				state = agent.command('tick')
-			row.update(execution_status=state['status'], execution_reason='')
+			if end := state.get('conclusion'):
+				row.update(
+					conclusion=end,
+					action_elapsed_ms=end['action_elapsed_ms'],
+					report_elapsed_ms=end.get('report_elapsed_ms', 0),
+					delivery_elapsed_ms=end['delivery_elapsed_ms'],
+					execution_status='timeout' if end['late'] or end['reason'] == 'time_budget' else state['status'],
+					execution_reason=end['reason'],
+				)
+			else:
+				row.update(execution_status=state['status'], execution_reason=state.get('stop_reason', ''))
 
 		except RunCancelled as error:
 			with self.lock:
@@ -1107,7 +1136,8 @@ class BaselineManager:
 						if settings.jev is not None:
 							agent.finish_execution()
 						# Final sampling is read-only, including on timeout/error/cancellation.
-						agent.observe('final')
+						if not row.get('conclusion', {}).get('sampled'):
+							agent.observe('final')
 					except Exception as error:
 						append('final_observation_error', {'error': str(error)})
 						evaluations.append(

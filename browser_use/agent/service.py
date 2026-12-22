@@ -1329,12 +1329,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			self._pending_state_message_kwargs = None
 			self._message_manager.create_state_messages(**state_message_kwargs)
 
-		await self._inject_budget_warning(step_info)
+		# The isolated workbench accounts for Planner turns only, inside JevExecutor._planner.
+		count_browser_steps = self._jev is None or self._jev.planner_step_limit is None
+		if count_browser_steps:
+			await self._inject_budget_warning(step_info)
 		self._inject_replan_nudge()
 		self._inject_exploration_nudge()
 		self._update_loop_detector_page_state(browser_state_summary)
 		self._inject_loop_detection_nudge()
-		await self._force_done_after_last_step(step_info)
+		if count_browser_steps:
+			await self._force_done_after_last_step(step_info)
 		await self._force_done_after_failure()
 		return browser_state_summary
 
@@ -1762,27 +1766,17 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		self.state.loop_detector.record_page_state(url, dom_text, element_count)
 
 	async def _inject_budget_warning(self, step_info: AgentStepInfo | None = None) -> None:
-		"""Inject a prominent budget warning when the agent has used >= 75% of its step budget.
-
-		This gives the LLM advance notice to wrap up, save partial results, and call done
-		rather than exhausting all steps with nothing saved.
-		"""
+		"""Jev counts actionable steps through the penultimate step. Its planner warns on handback."""
+		if self._jev is not None:
+			self._jev.actions_left = (
+				max(0, step_info.max_steps - step_info.step_number - 1) if step_info and step_info.max_steps > 0 else None
+			)
+			return
 		if step_info is None or step_info.max_steps <= 0:
 			return
 
-		steps_used = step_info.step_number + 1  # Convert 0-indexed to 1-indexed
+		steps_used = step_info.step_number + 1
 		steps_remaining = step_info.max_steps - steps_used
-		if self._jev is not None and 0 < steps_remaining <= 3:
-			terminal = 'finish' if self._isolated_jev() else 'done'
-			self._message_manager._add_context_message(
-				UserMessage(
-					content=(
-						f'<step_budget>{steps_remaining} steps remain. Consolidate the evidence and use {terminal}. '
-						'State any unmet requirements.</step_budget>'
-					)
-				)
-			)
-			return
 		budget_ratio = steps_used / step_info.max_steps
 
 		if budget_ratio >= 0.75 and not step_info.is_last_step():
@@ -1795,13 +1789,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				f'(2) call done with what you have. '
 				f'Partial results are far more valuable than exhausting all steps with nothing saved.'
 			)
-			if self._isolated_jev():
-				msg = (
-					f'BUDGET WARNING: You have used {steps_used}/{step_info.max_steps} steps '
-					f'({pct}%). {steps_remaining} steps remaining. System1 actions count as steps. '
-					'If the task cannot be completed in the remaining steps, delegate only what is essential, '
-					'then call finish with what has been verified. Saved pages will be used for the final answer.'
-				)
 			self.logger.info(f'Step budget warning: {steps_used}/{step_info.max_steps} ({pct}%)')
 			self._message_manager._add_context_message(UserMessage(content=msg))
 
@@ -1833,11 +1820,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		else:
 			self._jev.finish_only = True
 			if self._isolated_jev():
-				message = (
-					f'{reason} Your only tool available is the "finish" tool. No other tool is available.\n'
-					'If the task is not yet fully finished as requested by the user, set success in "finish" to false. Else set it to true.\n'
-					'Put everything you verified into the reason of "finish".'
-				)
+				message = f'{reason} Finish now without further browser actions. Report any unmet requirements.'
 		self._message_manager._add_context_message(UserMessage(content=message))
 
 	@observe(ignore_input=True, ignore_output=False)
@@ -1995,7 +1978,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				reason = 'No next action returned by LLM!'
 			self.logger.warning(reason)
 			feedback = f'{reason} Return a valid JSON action matching the action schema.'
-			if self._isolated_jev() and 'action: missing' in reason:
+			if self._jev is not None and self._isolated_jev() and self._jev.finish_only:
+				feedback += ' Only return one finish action: {"action":[{"finish":{...}}]}.'
+			elif self._isolated_jev() and 'action: missing' in reason:
 				feedback += (
 					' Keep your decision and parameters. Nest the parameters under the matching tool in the action array: '
 					'{"action":[{"delegate_subgoal":{...}}]} or {"action":[{"finish":{...}}]}.'
@@ -2261,7 +2246,10 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		# Build kwargs for ainvoke
 		# Note: ChatBrowserUse will automatically generate action descriptions from output_format schema
-		kwargs: dict = {'output_format': self._planner_output_format(), 'session_id': self.session_id}
+		# Keep the isolated Planner's tools cacheable. Enforce the narrower terminal contract locally.
+		allowed = self._planner_output_format()
+		wire = self.PlannerAgentOutput if self._isolated_jev() else allowed
+		kwargs: dict = {'output_format': wire, 'session_id': self.session_id}
 
 		try:
 			if self._jev is None:
@@ -2269,6 +2257,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			else:
 				response = await self._jev.invoke_llm('planner', self.llm, input_messages, **kwargs)
 			parsed: AgentOutput = response.completion  # type: ignore[assignment]
+			if allowed is not wire:
+				parsed = allowed.model_validate(parsed.model_dump(exclude_unset=True))
 
 			# Replace any shortened URLs in the LLM response back to original URLs
 			if urls_replaced:

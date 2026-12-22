@@ -478,6 +478,10 @@ class JevExecutor:
 		self.current_vision_trigger: str | None = None
 		self._closed = False
 		self.finish_only = False
+		self.planner_step_limit: int | None = None
+		self._first_planner_decision = 0
+		self.actions_left: int | None = None
+		self._budget_warned = False
 		self.defer_final_answer = False
 		self.finalized_step: int | None = None
 		self._finalize_lock = asyncio.Lock()
@@ -540,8 +544,6 @@ class JevExecutor:
 					'pruning_budget_ms',
 					'answer_timeout',
 					'time_budget_seconds',
-					'wrap_up_seconds',
-					'answer_reserve_seconds',
 					'jev_timeout',
 					'screenshot_policy',
 					'vision_max_side',
@@ -575,6 +577,10 @@ class JevExecutor:
 	def on_new_task(self):
 		"""Start a new delegation history, reopening the backend after a completed run."""
 		self._budget_started = monotonic()
+		self._first_planner_decision = self.usage.roles['planner'].decisions
+		self.finish_only = False
+		self.actions_left = None
+		self._budget_warned = False
 		if self.skills:
 			self.skills.reset()
 		if self._finish_answer:
@@ -628,6 +634,11 @@ class JevExecutor:
 		return self._planner_page_action
 
 	@property
+	def planner_steps(self) -> int:
+		"""Task-local decisions. Retries within one decision only increment role.calls."""
+		return self.usage.roles['planner'].decisions - self._first_planner_decision
+
+	@property
 	def redelegations(self) -> int:
 		"""Count handbacks followed by an accepted delegation in the current task."""
 		return sum(run.handback is not None for run in self.runs[self._first_run : -1])
@@ -650,7 +661,7 @@ class JevExecutor:
 		):
 			system = messages[0].model_copy(update={'content': finish_answer_prompt(messages[0].content)})
 			messages = [system, *messages[1:]]
-		if role == 'planner' and self.skills and not self.finish_only and messages and isinstance(messages[0].content, str):
+		if role == 'planner' and self.skills and messages and isinstance(messages[0].content, str):
 			system = messages[0].model_copy(update={'content': skill_runtime.planner_prompt(messages[0].content)})
 			messages = [system, *messages[1:]]
 		current = self.step if step is None else step
@@ -1028,6 +1039,11 @@ class JevExecutor:
 		data['max_actions'] = (
 			self.settings.default_max_actions if params.max_actions is None else min(30, max(1, params.max_actions))
 		)
+		if self.actions_left is not None:
+			# The current step delegates. The last step is reserved for the final response.
+			if self.actions_left <= 1:
+				return self._refuse('step_limit', 'No steps remain for delegated actions. Finish now.', params.objective)
+			data['max_actions'] = min(data['max_actions'], self.actions_left - 1)
 		params = type(params).model_validate(data)
 		identity = '\n'.join(' '.join(s.split()) for s in (params.objective, params.completion))
 		if isinstance(params, RichSourceDelegateParams) and params.source_body:
@@ -1517,23 +1533,6 @@ class JevExecutor:
 		budget = self.settings.time_budget_seconds
 		return None if budget is None else max(0, budget - (monotonic() - self._budget_started))
 
-	def _time_budget_message(self) -> UserMessage | None:
-		remaining = self._time_remaining()
-		if remaining is None:
-			return None
-		wrap_up = max(self.settings.wrap_up_seconds, self.settings.answer_reserve_seconds)
-		self.finish_only |= remaining <= wrap_up
-		terminal_action = 'finish' if self.settings.mode == 'isolated' else 'done'
-		return UserMessage(
-			content=(
-				f'<time_budget>remaining_seconds: {remaining:.1f}. '
-				f'At {wrap_up:g} seconds or less, only {terminal_action} is allowed. '
-				f'If the evidence is already sufficient, use {terminal_action} now. '
-				'Include the supported findings and any missing evidence in the result. '
-				'If the task allows a data-insufficiency response, report it when supported.</time_budget>'
-			)
-		)
-
 	def render_planner_state(self, request: str, agent_state: str, browser_state: str) -> str:
 		context = self.planner_context
 		summary = self._routed_observation
@@ -1583,6 +1582,10 @@ class JevExecutor:
 		self._source = 'llm'
 		self._planner_attempt = 0
 		self.usage.roles['planner'].decisions += 1
+		if self.planner_step_limit is not None:
+			# Apply the terminal contract on handback, never while System1 is still executing.
+			self.finish_only |= self.planner_steps >= self.planner_step_limit
+			self.trace.write('planner_decision', self.step, decision=self.planner_steps, limit=self.planner_step_limit)
 		context = self.captures.planner_state(
 			self.settings.mode,
 			self.settings.system1,
@@ -1642,7 +1645,7 @@ class JevExecutor:
 			messages.append(UserMessage(content=self._handback_message))
 		elif self._handback_message and self.planner_context and self.planner_context.reminders:
 			messages.append(UserMessage(content='\n'.join(self.planner_context.reminders)))
-		if self._no_progress_runs >= 3:
+		if not self.finish_only and self._no_progress_runs >= 3:
 			messages.append(
 				UserMessage(
 					content=(
@@ -1654,13 +1657,42 @@ class JevExecutor:
 			)
 		if page and (visit := self._stalled_pages.get(rules.document_key(page[0]))) and visit[0] >= 3:
 			messages.append(UserMessage(content=f'Previous handback on this page: {visit[1]}'))
-		if (budget_message := self._time_budget_message()) is not None:
-			messages.append(budget_message)
+		terminal = 'finish' if self.settings.mode == 'isolated' else 'done'
 		if self.finish_only:
-			terminal_action = 'finish' if self.settings.mode == 'isolated' else 'done'
+			instruction = f'Only the {terminal} action is valid for this response. End with the supported result.'
+			if self._finish_answer and terminal == 'finish':
+				instruction += (
+					' Use the action array [{"finish":{...}}]. Put evidence in reason and the user-facing response '
+					'in answer. Set success=false and list unverified_requirements if anything is missing.'
+				)
+			messages.append(UserMessage(content=instruction))
+		elif self.planner_step_limit is not None:
+			remaining = self.planner_step_limit - self.planner_steps + 1
+			if not self._budget_warned and 0 < remaining <= 3:
+				self._budget_warned = True
+				self.trace.write('planner_budget_warning', self.step, decision=self.planner_steps, remaining=remaining)
+				messages.append(
+					UserMessage(
+						content=(
+							f'<step_budget>Only {remaining} Planner decisions remain, including this one. '
+							'Verify the one remaining gap or finish with the evidence you have. '
+							'Do not start a new search, re-read pages or repeat a failed action. '
+							'The last decision is for finish only. State any unmet requirements.</step_budget>'
+						)
+					)
+				)
+		elif not self._budget_warned and self.actions_left is not None and 0 < self.actions_left <= 3:
+			# Ultron warnOnStepBudget: only consume the warning when Planner actually gets control.
+			self._budget_warned = True
 			messages.append(
 				UserMessage(
-					content=f'Only the {terminal_action} action is valid for this response. End with the supported result.'
+					content=(
+						f'<step_budget>Only {self.actions_left} actions remain for this task. Spend them on finishing, '
+						'not on exploring: do the one step that is still required, or verify the single thing you are '
+						f'unsure about, then call {terminal} with everything you already have. Do not start a new search, '
+						'do not re-read pages you have already read, and do not retry an action that failed. '
+						'Delegation itself uses one action. State any unmet requirements.</step_budget>'
+					)
 				)
 			)
 		return RouteResult(context_messages=messages)
@@ -1810,9 +1842,6 @@ class JevExecutor:
 		logger.info('System1 %s handed control to the planner (%s): %s', run.id, result.reason, result.detail)
 
 	def _precheck(self, run: SubgoalRun, obs: Observation) -> Stop | None:
-		remaining = self._time_remaining()
-		if remaining is not None and remaining <= max(self.settings.wrap_up_seconds, self.settings.answer_reserve_seconds):
-			return 'time_budget', 'The time budget is almost used up. Return the supported result now.'
 		if self.finish_only:
 			return 'step_limit', 'The run reached its step limit or its failure limit. Call finish now.'
 		executed = run.executed_actions
@@ -2689,9 +2718,7 @@ class JevExecutor:
 		if not run:
 			await self._drain_summary_tasks()
 			if self.skills:
-				remaining = self._time_remaining()
-				reserve = max(self.settings.wrap_up_seconds, self.settings.answer_reserve_seconds)
-				if self.skills.opening is None and not self.finish_only and (remaining is None or remaining > reserve):
+				if self.skills.opening is None and not self.finish_only:
 					await self.skills.start(browser_state_summary)
 				if landing := self.skills.landing(browser_state_summary):
 					self._handback_message = landing

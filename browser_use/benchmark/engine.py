@@ -25,6 +25,7 @@ from openai import APIStatusError, APITimeoutError
 from browser_use.llm.exceptions import ModelProviderError
 
 from .decision_guard import decision_validity, read_document, same_document, stale_disposition, target_guard
+from .limit_report import evidence_packet, fallback, generate_report
 from .models import PROVIDER, RunSettings, redact_secrets
 from .observation import READ_STATE, document_key, fingerprint, indexed_elements
 from .request_audit import attach_request_audit
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 	from .tasks import CaseProbe
 
 MAX_STEPS = 100
+MAX_PLANNER_DECISIONS = 50
 STEP_TIMEOUT_WITHOUT_DEADLINE = 600.0
 DOCUMENT_READY_TIMEOUT = 5.0
 DOCUMENT_READY_POLL = 0.05
@@ -384,6 +386,7 @@ class BrowserUseRun:
 		chrome: ChromeAttachment | None = None,
 	):
 		self._started = time.monotonic()
+		self._run_date = datetime.now().astimezone().date().isoformat()
 		self._deadline = settings.deadline_monotonic
 		if self._deadline is None and settings.time_limit_seconds is not None:
 			self._deadline = self._started + settings.time_limit_seconds
@@ -502,6 +505,8 @@ class BrowserUseRun:
 		executor = getattr(self._native, '_jev', None)
 		final_observation = executor.final_browser_observation if executor is not None else None
 		roles = executor.usage_by_role() if executor is not None else {}
+		if executor is not None and executor.planner_step_limit is not None:
+			self._state.update(planner_steps=executor.planner_steps, max_steps=executor.planner_step_limit)
 		system1_usage = roles.get('system1', {})
 		disabled = system1_usage.get('vision_disabled')
 		runs = executor.runs if executor is not None else []
@@ -721,6 +726,8 @@ class BrowserUseRun:
 			**jev_config,
 		)
 		if executor := getattr(self._native, '_jev', None):
+			if settings.execution_mode == 'isolated':
+				executor.planner_step_limit = MAX_PLANNER_DECISIONS
 			self._trace_jev_calls(executor)
 		self._check_cancelled()
 		self._browser_start_dispatched = True
@@ -883,14 +890,16 @@ class BrowserUseRun:
 		if agent is None:
 			raise RuntimeError('Browser Use agent is unavailable')
 		executor = agent._jev
-		wrap_up = max(executor.settings.wrap_up_seconds, executor.settings.answer_reserve_seconds) if executor else 0
 		retried_without_deadline = False
 		while True:
 			agent.step_start_time = time.time()
 			browser = self._browser.native
 			assert browser is not None
 			before = await read_document(browser)
-			summary = await agent._prepare_context(AgentStepInfo(agent.state.n_steps - 1, MAX_STEPS))
+			info = AgentStepInfo(agent.state.n_steps - 1, MAX_STEPS)
+			if executor is not None and executor.planner_step_limit is not None:
+				info = AgentStepInfo(executor.planner_steps, executor.planner_step_limit)
+			summary = await agent._prepare_context(info)
 			document = await read_document(browser)
 			# BrowserStateSummary has a URL but no document identity. A navigation
 			# during native capture makes that observation ambiguous even at the same URL.
@@ -905,9 +914,10 @@ class BrowserUseRun:
 				if isinstance(error, ModelProviderError) and not isinstance(error.__cause__, APITimeoutError):
 					raise
 				self._emit('prediction_timeout', role='planner')
+				if executor and executor.planner_step_limit is not None and executor.planner_steps >= executor.planner_step_limit:
+					raise RunCancelled('planner_step_limit') from error
 				remaining = self._remaining_budget()
-				if remaining is not None and remaining <= wrap_up:
-					raise RunCancelled('timeout') from error
+				self._check_cancelled()
 				if remaining is None:
 					if executor is None or retried_without_deadline:
 						raise
@@ -922,6 +932,11 @@ class BrowserUseRun:
 			raise ValueError('Expected one Browser Use action per inspector step')
 		raw = actions[0].model_dump(exclude_none=True)
 		operation, args = next(iter(raw.items()))
+		if executor and executor.planner_step_limit is not None and executor.planner_steps >= executor.planner_step_limit:
+			# Legacy finish tools have no answer field and already use their own answer helper.
+			no_answer = not (args.get('answer') or '').strip() and (executor._finish_answer or not args.get('success'))
+			if operation != 'finish' or no_answer or executor._truncated_finish_step == executor.step:
+				raise RunCancelled('planner_step_limit')
 		# Native indices and the inspector's indices enumerate different trees.
 		# Match DOM identity before drawing a target on the inspector screenshot.
 		target = ''
@@ -962,9 +977,9 @@ class BrowserUseRun:
 		if name not in {'predict', 'act', 'tick'}:
 			raise ValueError(f'Unknown Browser Use command: {name}')
 		try:
-			self._check_cancelled()
 			if self._state['status'] in {'done', 'blocked'}:
 				return self.snapshot()
+			self._check_cancelled()
 			if self._pending_observation is not None:
 				try:
 					self.observe(*self._pending_observation)
@@ -976,11 +991,16 @@ class BrowserUseRun:
 				return self.snapshot()
 			if name in {'predict', 'tick'} and self._state['decision'] is None:
 				self._choose()
+				if self._state['status'] == 'blocked':
+					return self.snapshot()
 			if name in {'act', 'tick'}:
 				self._execute((body or {}).get('fingerprint'))
-		except RunCancelled:
-			self._state.update(decision=None, status='ready')
-			raise
+		except RunCancelled as error:
+			executor = getattr(self._native, '_jev', None)
+			if executor is None or executor.planner_step_limit is None or str(error) not in ('timeout', 'planner_step_limit'):
+				self._state.update(decision=None, status='ready')
+				raise
+			self._conclude_limit('time_budget' if str(error) == 'timeout' else 'planner_step_limit')
 		finally:
 			self._state['elapsed_ms'] = round((time.monotonic() - self._started) * 1000)
 		return self.snapshot()
@@ -1003,7 +1023,12 @@ class BrowserUseRun:
 				self._pending_observation = (phase, reason)
 
 	def _choose(self):
-		if self._state['decision_rounds'] >= MAX_STEPS:
+		executor = getattr(self._native, '_jev', None)
+		if executor is not None and executor.planner_step_limit is not None:
+			if executor.planner_steps >= executor.planner_step_limit:
+				# A terminal decision was rejected or discarded. Never open a 51st decision.
+				raise RunCancelled('planner_step_limit')
+		elif self._state['decision_rounds'] >= MAX_STEPS:
 			raise RunCancelled('timeout')
 		calls_before = len(self._state['model_calls'])
 		try:
@@ -1012,7 +1037,6 @@ class BrowserUseRun:
 			if str(error):
 				raise
 			raise TimeoutError('Browser Use prediction timed out before dispatch') from error
-		executor = getattr(self._native, '_jev', None)
 		source = executor.step_source() if executor is not None else 'llm'
 		role = 'system1' if source == 'system1' else 'planner'
 		calls = self._state['model_calls'][calls_before:]
@@ -1140,6 +1164,8 @@ class BrowserUseRun:
 		try:
 			results = self._run_budgeted(self._act())
 		except BaseException as error:
+			if isinstance(error, RunCancelled) and str(error) == 'timeout' and operation not in {'done', 'finish'}:
+				self._state['interrupted_action'] = operation
 			self._emit('action_result', action=action, error=str(error) or type(error).__name__)
 			raise
 		result = results[-1] if results else {}
@@ -1171,12 +1197,99 @@ class BrowserUseRun:
 				self._bridge.close()
 			self._temp.cleanup()
 
+	def _conclude_limit(self, reason: str) -> None:
+		"""Freeze action dispatch, sample once, then write at most one tool-free report."""
+		if 'conclusion' in self._state:
+			return
+		agent = self._native
+		assert agent and agent._jev
+		ex = agent._jev
+
+		def cancelled() -> str | None:
+			# The action deadline may have passed. Explicit user cancellation always wins.
+			stop = self._should_cancel() if self._should_cancel else None
+			return None if stop == 'timeout' else stop
+
+		if stop := cancelled():
+			raise RunCancelled(stop)
+		start = time.monotonic()
+		meta: dict[str, Any] = dict(reason=reason, action_elapsed_ms=round((start - self._started) * 1000), route='direct')
+		pending = self._state.get('decision') or {}
+		self._state.update(status='blocked', decision=None, stop_reason=reason, conclusion=meta)
+		self._pending_observation = None
+		answer = (self._state.get('result') or {}).get('markdown', '')
+		last = (agent.state.last_result or [None])[-1]
+		if not answer and last and last.is_done and ex.finalized_step is not None:
+			answer = last.extracted_content or ''
+		captures = ex.captures.records[ex._first_capture :]
+		# A valid FINISH can arrive between predict and act. Never dispatch a pending browser action.
+		if not answer and pending.get('operation') == 'finish' and ex._truncated_finish_step != ex.step:
+			from browser_use.agent.jev.helpers import checked_finish_answer
+
+			finish = pending['native_action']['finish']
+			answer, _ = checked_finish_answer(
+				finish,
+				{p.id: p.url for p in captures},
+				{key: link for p in captures for key, link in p.answer_links().items()},
+				None,
+			)
+		try:
+			self.observe('final')
+			meta['sampled'] = True
+		except Exception as error:
+			meta['sample_error'] = type(error).__name__
+		if stop := cancelled():
+			raise RunCancelled(stop)
+		if not answer:
+			meta['route'] = 'summarize'
+			meta['captures'] = len(captures)
+			packet = evidence_packet(
+				agent.task,
+				[r.model_dump(include={'text', 'title', 'url', 'summary', 'step'}) for r in captures],
+				self._state['history'],
+				self._state['page'],
+				self._state['model_calls'],
+				reason=reason,
+				date=self._run_date,
+				interrupted=self._state.get('interrupted_action', ''),
+			)
+			packet = redact_secrets(packet, *self._secrets)
+
+			async def complete(messages):
+				reply = await ex.invoke_llm('answer', ex.helpers.models['answer'], messages, output_format=None)
+				if getattr(reply, 'stop_reason', None) in ('length', 'max_tokens'):
+					raise ValueError('Incomplete report')
+				return reply.completion
+
+			async def report():
+				await ex._drain_summary_tasks(timeout=0, cancel_remaining=True)
+				return await generate_report(packet, complete)
+
+			before = time.monotonic()
+			try:
+				output = self._bridge.run(report(), cancel=cancelled, timeout=ex.settings.answer_timeout)
+				answer = output['markdown']
+			except RunCancelled:
+				raise
+			except Exception as error:
+				meta.update(route='fallback', error=type(error).__name__)
+				answer = fallback(packet)
+			meta['report_elapsed_ms'] = round((time.monotonic() - before) * 1000)
+		if stop := cancelled():
+			raise RunCancelled(stop)
+		meta['delivery_elapsed_ms'] = round((time.monotonic() - self._started) * 1000)
+		meta['late'] = self._deadline is not None and time.monotonic() >= self._deadline
+		self._state['result'] = {'markdown': answer}
+		ex.trace.write('final_answer', ex.step, trigger=reason, ok=meta['route'] != 'fallback', chars=len(answer), **meta)
+		self._emit('conclusion', **meta)
+		self.finish_execution()
+
 	def record_timeout_evidence(self):
 		"""Expose captured material without assigning a successful result to an unfinished run."""
 		executor = getattr(self._native, '_jev', None)
 		captures = executor.captures.records if executor is not None else []
 		lines = ['# 任务超时后的部分证据', '', '下列内容是在中断前保存的页面材料。剩余条件和最终结果尚未确认。']
-		for page in captures[-8:]:
+		for page in captures if self._state.get('conclusion') else captures[-8:]:
 			lines.extend(['', f'## {page.title or "已保存页面"}', '', page.url, '', page.summary or page.text[:1500]])
 		if page := self._state.get('page'):
 			if page.get('text'):

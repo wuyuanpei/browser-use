@@ -162,10 +162,10 @@ class SystemPrompt:
 			# Choose the appropriate template based on model type and mode
 			# Browser-use models use simplified prompts optimized for fine-tuned models
 			if self.jev_mode == 'isolated':
-				slim_mode = os.getenv('BROWSER_USE_JEV_PLANNER_PROMPT', 'slim').strip().lower()
+				slim_mode = os.getenv('BROWSER_USE_JEV_PLANNER_PROMPT', 'base').strip().lower()
 				if slim_mode not in ('', 'slim', 'base'):
 					raise ValueError('Invalid BROWSER_USE_JEV_PLANNER_PROMPT')
-				use_slim = self.jev_component_view and slim_mode != 'base'
+				use_slim = self.jev_component_view and slim_mode == 'slim'
 				prefix = 'system_prompt_planner_slim' if use_slim else 'system_prompt_planner'
 				if self.flash_mode:
 					template_filename = f'{prefix}_flash.md'

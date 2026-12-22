@@ -314,6 +314,9 @@ def test_fold_system1_env_flag(monkeypatch):
 	from browser_use.agent.jev.planner_context import fold_system1_enabled
 
 	monkeypatch.delenv('BROWSER_USE_JEV_HISTORY_FOLD', raising=False)
+	assert fold_system1_enabled(True) is False
+	assert fold_system1_enabled(False) is False
+	monkeypatch.setenv('BROWSER_USE_JEV_HISTORY_FOLD', 'on')
 	assert fold_system1_enabled(True) is True
 	assert fold_system1_enabled(False) is False
 	monkeypatch.setenv('BROWSER_USE_JEV_HISTORY_FOLD', 'off')
@@ -327,8 +330,28 @@ def test_fold_system1_env_flag(monkeypatch):
 	('use_thinking', 'flash_mode'),
 	[(True, False), (False, False), (True, True)],
 )
-def test_slimmed_planner_templates_preserve_all_replacement_anchors_and_guardrails(use_thinking, flash_mode):
+def test_slimmed_planner_templates_preserve_all_replacement_anchors_and_guardrails(monkeypatch, use_thinking, flash_mode):
 	from browser_use.agent.prompts import SystemPrompt
+
+	# Default loads the proven base template even when jev_component_view=True
+	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_PROMPT', raising=False)
+	default_prompt = str(
+		SystemPrompt(
+			use_thinking=use_thinking,
+			flash_mode=flash_mode,
+			jev_mode='isolated',
+			jev_component_view=True,
+			jev_compact_output=bool(use_thinking and not flash_mode),
+			jev_finish_answer=True,
+		).get_system_message().content
+	)
+	assert 'Never delegate a zero-action' not in default_prompt
+	assert 'an indented tree of page components' in default_prompt
+	if use_thinking and not flash_mode:
+		assert 'Keep "thinking" to 1-2 brief sentences' in default_prompt
+
+	# Opt-in slim template preserves all replacement anchors and 6 safety guardrails
+	monkeypatch.setenv('BROWSER_USE_JEV_PLANNER_PROMPT', 'slim')
 
 	base = str(
 		SystemPrompt(

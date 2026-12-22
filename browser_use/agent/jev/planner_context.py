@@ -66,10 +66,10 @@ _SCROLL_WAIT_OPS = frozenset({'SCROLL_DOWN', 'SCROLL_UP', 'WAIT'})
 def fold_system1_enabled(enabled: bool) -> bool:
 	if not enabled:
 		return False
-	mode = os.getenv('BROWSER_USE_JEV_HISTORY_FOLD', 'on').strip().lower()
-	if mode in ('', 'on', '1', 'true'):
+	mode = os.getenv('BROWSER_USE_JEV_HISTORY_FOLD', 'off').strip().lower()
+	if mode in ('on', '1', 'true'):
 		return True
-	if mode in ('off', '0', 'false'):
+	if mode in ('', 'off', '0', 'false'):
 		return False
 	raise ValueError('Invalid BROWSER_USE_JEV_HISTORY_FOLD')
 

@@ -426,3 +426,70 @@ def test_slimmed_planner_templates_preserve_all_replacement_anchors_and_guardrai
 	assert 'Choose one available action.' in skilled
 	assert 'an indented tree of page components with indices' in skilled
 	assert 'Enable the required rich-text formatting before entering' not in skilled
+
+
+async def test_optional_delegate_reason_switch_and_schema_isolation(monkeypatch, tmp_path):
+	from browser_use.agent.jev.planner_context import optional_delegate_reason_enabled
+	from browser_use.agent.jev.views import optional_reason_delegate_model
+
+	monkeypatch.delenv('BROWSER_USE_JEV_OPTIONAL_DELEGATE_REASON', raising=False)
+	assert not optional_delegate_reason_enabled(True)
+	monkeypatch.setenv('BROWSER_USE_JEV_OPTIONAL_DELEGATE_REASON', 'on')
+	assert optional_delegate_reason_enabled(True)
+	assert not optional_delegate_reason_enabled(False)
+	monkeypatch.setenv('BROWSER_USE_JEV_OPTIONAL_DELEGATE_REASON', 'invalid')
+	with pytest.raises(ValueError, match='BROWSER_USE_JEV_OPTIONAL_DELEGATE_REASON'):
+		optional_delegate_reason_enabled(True)
+
+	# Base schema keeps reason strictly required and hides private tracking attribute.
+	base_schema = DelegateSubgoalParams.model_json_schema()
+	assert 'reason' in base_schema['required']
+	assert '_reason_source' not in base_schema['properties']
+	assert 'reason_source' not in base_schema['properties']
+
+	# Compact subclass removes reason from required, recovers from objective, and tags reason_source.
+	compact_cls = optional_reason_delegate_model(DelegateSubgoalParams)
+	compact_schema = compact_cls.model_json_schema()
+	assert 'reason' not in compact_schema['required']
+	assert '_reason_source' not in compact_schema['properties']
+
+	omitted = compact_cls.model_validate({'objective': 'Open docs', 'completion': 'Docs visible'})
+	assert omitted.reason == 'Open docs'
+	assert omitted.reason_source == 'fallback'
+	assert 'reason_source' not in omitted.model_dump()
+
+	explicit = compact_cls.model_validate({'objective': 'Open docs', 'completion': 'Docs visible', 'reason': 'Verified'})
+	assert explicit.reason == 'Verified'
+	assert explicit.reason_source == 'planner'
+
+	# Legacy non-compact or component-view-off agent never uses the optional-reason subclass.
+	monkeypatch.setenv('BROWSER_USE_JEV_OPTIONAL_DELEGATE_REASON', 'on')
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'both')
+	agent_compact = Agent(
+		task='Task',
+		llm=create_mock_llm(),
+		jev=JevSettings(
+			jev_api_key='local-test', mode='isolated', compact_planner_output=True, trace_path=tmp_path / 't1.jsonl'
+		),
+	)
+	agent_legacy = Agent(
+		task='Task',
+		llm=create_mock_llm(),
+		jev=JevSettings(
+			jev_api_key='local-test', mode='isolated', compact_planner_output=False, trace_path=tmp_path / 't2.jsonl'
+		),
+	)
+	try:
+		assert agent_compact._jev is not None and agent_compact._jev.optional_delegate_reason
+		compact_action_schema = agent_compact._planner_output_format().model_json_schema()
+		assert 'reason' not in compact_action_schema['$defs']['CompactDelegateSubgoalParams']['required']
+		assert 'you may omit "reason" on delegate_subgoal' in str(agent_compact._message_manager.system_prompt.content)
+
+		assert agent_legacy._jev is not None and not agent_legacy._jev.optional_delegate_reason
+		legacy_action_schema = agent_legacy._planner_output_format().model_json_schema()
+		assert 'reason' in legacy_action_schema['$defs']['DelegateSubgoalParams']['required']
+	finally:
+		for ag in (agent_compact, agent_legacy):
+			await ag.eventbus.stop(clear=True, timeout=3)
+			if ag._jev is not None:
+				await ag._jev.aclose()

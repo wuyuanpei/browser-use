@@ -42,7 +42,11 @@ from browser_use.agent.jev.context import EffectBasis, PlannerContext, observed_
 from browser_use.agent.jev.finish_evidence import FinishEvidence, answer_url_counts, required_answer_gap
 from browser_use.agent.jev.helpers import ModelHelpers, checked_finish_answer, has_finish_refs, scrub_finish_refs
 from browser_use.agent.jev.planner_context import PlannerContext as PlannerViewOptions
-from browser_use.agent.jev.planner_context import delegation, fold_system1_enabled
+from browser_use.agent.jev.planner_context import (
+	delegation,
+	fold_system1_enabled,
+	optional_delegate_reason_enabled,
+)
 from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, handback_header, render_handback
 from browser_use.agent.jev.research import Capture, CaptureStore, valid_evidence_ids
 from browser_use.agent.jev.snapshot import PageFrame, planner_outline
@@ -93,6 +97,7 @@ from browser_use.agent.jev.views import (
 	SourceProgressDelegateParams,
 	SubgoalRun,
 	System1Reply,
+	optional_reason_delegate_model,
 )
 from browser_use.agent.jev.vision import PreparedImage, prepare_screenshot
 from browser_use.agent.views import ActionResult, AgentOutput
@@ -429,6 +434,13 @@ class JevExecutor:
 			and not agent.state.message_manager_state.history.get_messages()
 		)
 		self.fold_system1_history = fold_system1_enabled(self.planner_views.history)
+		self.optional_delegate_reason = optional_delegate_reason_enabled(
+			isolated
+			and settings.compact_planner_output
+			and self.input_views.planner
+			and not agent.settings.flash_mode
+			and agent.settings.use_thinking
+		)
 		self.component_facts: dict[int, dict[str, str]] = {}
 		self.covered_fields: dict[int, str] = {}
 		self.formatted_input = bool(
@@ -714,6 +726,8 @@ class JevExecutor:
 			delegate_model = SourceProgressDelegateParams if self.execution_feedback else SourceDelegateParams
 		if self.formatted_input and not self.skills:
 			delegate_model = RichSourceDelegateParams if self.rich_source else FormattedDelegateParams
+		if self.optional_delegate_reason:
+			delegate_model = optional_reason_delegate_model(delegate_model)
 		if self.skills:
 			self._delegate_base = delegate_model
 			delegate_model = skill_runtime.with_refs(delegate_model)
@@ -1259,6 +1273,7 @@ class JevExecutor:
 			self.step,
 			run_id=run.id,
 			**params.model_dump(exclude={'start_url', 'screenshot_required', 'screenshot_reason', 'select_text'}),
+			reason_source=params.reason_source,
 			select_text_length=len(params.select_text) if params.select_text else 0,
 			truncated_fields=truncated,
 			start_url=url,

@@ -51,6 +51,7 @@ class SystemPrompt:
 		jev_keep_indices: bool = False,
 		jev_skills: bool = False,
 		jev_finish_answer: bool = False,
+		jev_optional_delegate_reason: bool = False,
 	):
 		self.max_actions_per_step = max_actions_per_step
 		self.use_thinking = use_thinking
@@ -136,9 +137,13 @@ class SystemPrompt:
 
 			prompt += f'\n{SYSTEM1_VISION_EXTENSION}'
 		if override_system_message is None and jev_mode is not None and jev_compact_output:
-			from browser_use.agent.jev.prompts import COMPACT_OUTPUT_EXTENSION
+			from browser_use.agent.jev.prompts import (
+				COMPACT_OUTPUT_EXTENSION,
+				COMPACT_OUTPUT_OPTIONAL_REASON_EXTENSION,
+			)
 
-			prompt += f'\n{COMPACT_OUTPUT_EXTENSION}'
+			ext = COMPACT_OUTPUT_OPTIONAL_REASON_EXTENSION if jev_optional_delegate_reason else COMPACT_OUTPUT_EXTENSION
+			prompt += f'\n{ext}'
 		if override_system_message is None and jev_mode == 'isolated' and jev_finish_answer:
 			from browser_use.agent.jev.prompts import finish_answer_prompt
 

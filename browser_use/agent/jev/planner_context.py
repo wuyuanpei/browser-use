@@ -23,6 +23,10 @@ REVIEW_RULE = (
 	'STEP_DONE is only a request. Verify completion against browser_state '
 	'and put a concise one-sentence verification in the next action reason.'
 )
+REVIEW_RULE_OPTIONAL_REASON = (
+	'STEP_DONE is only a request. Verify completion against browser_state '
+	'and put a concise one-sentence verification in thinking (or action reason).'
+)
 
 
 @dataclass(frozen=True)
@@ -44,10 +48,11 @@ class PlannerContext:
 			raise ValueError('Invalid BROWSER_USE_JEV_PLANNER_CONTEXT')
 		return cls(**dict.fromkeys(parts, True))
 
-	def extend_prompt(self, extension: str | None) -> str | None:
+	def extend_prompt(self, extension: str | None, *, optional_reason: bool = False) -> str | None:
 		rules = []
 		if self.layout:
-			rules.extend([f'If COLLECT is available: {COLLECT_RULE}', f'On handback: {REVIEW_RULE}'])
+			review_rule = REVIEW_RULE_OPTIONAL_REASON if optional_reason else REVIEW_RULE
+			rules.extend([f'If COLLECT is available: {COLLECT_RULE}', f'On handback: {review_rule}'])
 		if self.finish:
 			rules.append(
 				'For finish only, set memory to "". Keep concrete observations and any unverified requirements '
@@ -72,6 +77,17 @@ def fold_system1_enabled(enabled: bool) -> bool:
 	if mode in ('', 'off', '0', 'false'):
 		return False
 	raise ValueError('Invalid BROWSER_USE_JEV_HISTORY_FOLD')
+
+
+def optional_delegate_reason_enabled(enabled: bool) -> bool:
+	if not enabled:
+		return False
+	mode = os.getenv('BROWSER_USE_JEV_OPTIONAL_DELEGATE_REASON', 'off').strip().lower()
+	if mode in ('on', '1', 'true'):
+		return True
+	if mode in ('', 'off', '0', 'false'):
+		return False
+	raise ValueError('Invalid BROWSER_USE_JEV_OPTIONAL_DELEGATE_REASON')
 
 
 def delegation(item: HistoryItem) -> tuple[str, str] | None:

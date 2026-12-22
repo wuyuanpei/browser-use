@@ -3,11 +3,22 @@
 import json
 import logging
 from collections.abc import Mapping
+from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, cast
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SkipValidation, field_validator, model_validator
+from pydantic import (
+	BaseModel,
+	BeforeValidator,
+	ConfigDict,
+	Field,
+	ModelWrapValidatorHandler,
+	PrivateAttr,
+	SkipValidation,
+	field_validator,
+	model_validator,
+)
 from pydantic_core import PydanticCustomError
 
 from browser_use.dom.views import EnhancedDOMTreeNode
@@ -267,6 +278,11 @@ class DelegateSubgoalParams(JevModel):
 		default=None,
 		description='Optional 1-based occurrence of select_text (or -1 for last) when the substring appears more than once.',
 	)
+	_reason_source: Literal['planner', 'fallback'] = PrivateAttr(default='planner')
+
+	@property
+	def reason_source(self) -> Literal['planner', 'fallback']:
+		return self._reason_source
 
 	@field_validator('select_occurrence')
 	@classmethod
@@ -275,17 +291,40 @@ class DelegateSubgoalParams(JevModel):
 			raise ValueError('select_occurrence must be >= 1 or -1 (0 is invalid).')
 		return value
 
-	@model_validator(mode='before')
+	@model_validator(mode='wrap')
 	@classmethod
-	def _recover_missing_reason(cls, data: Any) -> Any:
-		# The Planner contract still asks for a reason. A missing reason need not invalidate the objective.
+	def _recover_missing_reason(cls, data: Any, handler: ModelWrapValidatorHandler[Self]) -> Self:
+		# The Planner contract may omit or blank out reason; recover from objective without invalidating the call.
+		fallback_used = False
 		if isinstance(data, dict) and (
 			data.get('reason') is None or isinstance(data['reason'], str) and not data['reason'].strip()
 		):
 			fallback = data.get('screenshot_reason') or data.get('objective')
 			if isinstance(fallback, str):
-				return {**data, 'reason': fallback[:200]}
-		return data
+				data = {**data, 'reason': fallback[:200]}
+				fallback_used = True
+		instance = handler(data)
+		if fallback_used:
+			instance._reason_source = 'fallback'
+		return instance
+
+
+@lru_cache(maxsize=16)
+def optional_reason_delegate_model(base: type[DelegateSubgoalParams]) -> type[DelegateSubgoalParams]:
+	"""Return a compact-only subclass where delegate_subgoal.reason is optional in the JSON schema."""
+	model = type(
+		f'Compact{base.__name__}',
+		(base,),
+		{
+			'__module__': base.__module__,
+			'__annotations__': {'reason': str},
+			'reason': Field(
+				default='',
+				description='Optional brief note. Omit when thinking already states your verification and why this subgoal now.',
+			),
+		},
+	)
+	return cast(type[DelegateSubgoalParams], model)
 
 
 class DelegateSubgoalParamsSmart(DelegateSubgoalParams):

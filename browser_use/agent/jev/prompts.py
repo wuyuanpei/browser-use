@@ -24,6 +24,10 @@ COMPACT_OUTPUT_EXTENSION = """<compact_output>
 Return ONLY the three keys: "thinking", "memory", and "action". Do NOT emit "evaluation_previous_goal" or "next_goal". Keep "thinking" to 1-2 brief sentences and "reason" to 1 brief sentence without duplicating each other.
 </compact_output>"""
 
+COMPACT_OUTPUT_OPTIONAL_REASON_EXTENSION = """<compact_output>
+Return ONLY the three keys: "thinking", "memory", and "action". Do NOT emit "evaluation_previous_goal" or "next_goal". Keep "thinking" to 1-2 brief sentences (including concise handback verification when applicable); you may omit "reason" on delegate_subgoal when "thinking" already covers it. Keep finish.reason to 1 brief verification sentence.
+</compact_output>"""
+
 SYSTEM1_VISION_EXTENSION = """<system1_vision>
 System1 can receive the current viewport image. You never see it yourself.
 - Screenshot decision on review: whenever you delegate after a handback other than an accepted STEP_DONE

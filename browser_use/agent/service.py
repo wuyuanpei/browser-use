@@ -623,7 +623,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			planner_include_image_src = False
 
 		if self._jev is not None:
-			extend_system_message = self._jev.planner_views.extend_prompt(extend_system_message)
+			extend_system_message = self._jev.planner_views.extend_prompt(
+				extend_system_message, optional_reason=self._jev.optional_delegate_reason
+			)
 		self._message_manager = MessageManager(
 			task=self.task,
 			system_message=SystemPrompt(
@@ -651,6 +653,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 					and active_jev is not None
 					and active_jev.compact_planner_output
 				),
+				jev_optional_delegate_reason=self._jev is not None and self._jev.optional_delegate_reason,
 			).get_system_message(),
 			file_system=self.file_system,
 			state=self.state.message_manager_state,

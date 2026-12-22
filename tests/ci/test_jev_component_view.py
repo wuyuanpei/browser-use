@@ -517,3 +517,98 @@ async def test_wire_and_structured_click_review(jev_browser, httpserver, tmp_pat
 		assert len(executor.task_actions) == (0 if abstain else 1)
 	finally:
 		await close_driver(agent)
+
+
+def test_planner_dom_purify_switch_defaults_off(monkeypatch):
+	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', raising=False)
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'both')
+	assert not components.InputViews.configured(True).purify_planner_dom
+	monkeypatch.setenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', 'on')
+	assert components.InputViews.configured(True).purify_planner_dom
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'jev')
+	assert not components.InputViews.configured(True).purify_planner_dom
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'both')
+	monkeypatch.setenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', 'invalid')
+	with pytest.raises(ValueError, match='BROWSER_USE_JEV_PLANNER_DOM_PURIFY'):
+		components.InputViews.configured(True)
+
+
+def test_planner_dom_purify_drops_only_conservative_noise_and_keeps_semantics():
+	# Decorative non-interactive <svg> vs interactive <svg> vs labeled <svg>
+	deco_svg = SimplifiedNode(original_node=_make_node(node_id=10, tag_name='svg'), children=[])
+	icon_btn_svg = SimplifiedNode(
+		original_node=_make_node(node_id=11, tag_name='svg'), children=[], is_interactive=True, selector_index=11
+	)
+	labeled_svg = SimplifiedNode(
+		original_node=_make_node(node_id=12, tag_name='svg', attributes={'aria-label': 'Close'}), children=[]
+	)
+	# Input with noise attrs (autocomplete=off, aria-autocomplete=none) + protected semantic attrs
+	noise_input = SimplifiedNode(
+		original_node=_make_node(
+			node_id=20,
+			tag_name='input',
+			attributes={
+				'type': 'text',
+				'autocomplete': 'off',
+				'aria-autocomplete': 'none',
+				'maxlength': '6',
+				'placeholder': 'Code',
+			},
+		),
+		children=[],
+		is_interactive=True,
+		selector_index=20,
+		is_shadow_host=True,
+	)
+	# Input with semantic autocomplete=one-time-code and aria-autocomplete=list (must be kept!)
+	semantic_input = SimplifiedNode(
+		original_node=_make_node(
+			node_id=21,
+			tag_name='input',
+			attributes={
+				'type': 'text',
+				'autocomplete': 'one-time-code',
+				'aria-autocomplete': 'list',
+				'title': 'Verification code',
+			},
+		),
+		children=[],
+		is_interactive=True,
+		selector_index=21,
+	)
+	root = SimplifiedNode(
+		original_node=_make_node(node_id=1, tag_name='div'),
+		children=[deco_svg, icon_btn_svg, labeled_svg, noise_input, semantic_input],
+	)
+	dom = SerializedDOMState(_root=root, selector_map={})
+	facts = {
+		20: {'field_hint': 'el-id-3142-18', 'group': 'Dates'},
+		21: {'field_hint': 'search-query'},
+	}
+
+	unpurified = components.planner_dom(dom, None, False, components.planner_hints(facts, purify=False))
+	purified = components.planner_dom(dom, None, False, components.planner_hints(facts, purify=True))
+	indexed = components.planner_dom(dom, None, False, components.planner_hints(facts, keep_indices=True, purify=True))
+
+	# Unpurified (used by compact_answer_dom and default off) keeps everything.
+	assert unpurified.count('<svg>') == 2
+	assert 'autocomplete=off' in unpurified and 'aria-autocomplete=none' in unpurified
+	assert 'field_hint="el-id-3142-18"' in unpurified
+
+	# Purified drops only decorative non-interactive <svg>, autocomplete=off, aria-autocomplete=none, el-id field_hint.
+	assert purified.count('<svg>') == 1  # interactive <svg> preserved, decorative non-interactive dropped
+	assert '<svg aria-label=Close>' in purified
+	assert 'autocomplete=off' not in purified
+	assert 'aria-autocomplete=none' not in purified
+	assert 'field_hint="el-id-3142-18"' not in purified
+	# Protected semantics all preserved:
+	assert 'group="Dates"' in purified
+	assert 'field_hint="search-query"' in purified
+	assert 'maxlength=6' in purified
+	assert '|SHADOW(open)|' in purified
+	assert 'autocomplete=one-time-code' in purified
+	assert 'aria-autocomplete=list' in purified
+	assert 'title=Verification code' in purified
+
+	# keep_indices=True (JEV_SKILLS=1) disables purification completely.
+	assert '[11]<svg>' in indexed and 'autocomplete=off' in indexed and 'field_hint="el-id-3142-18"' in indexed

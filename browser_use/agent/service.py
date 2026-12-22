@@ -1406,6 +1406,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 					self._jev.covered_fields,
 					compact_rows=self._jev.input_views.compact_rows,
 					keep_indices=bool(self._jev.skills),
+					purify=self._jev.input_views.purify_planner_dom,
 				)
 			if self._jev is not None:
 				pending_state_kwargs['compact_jev_history'] = self._jev.planner_views.history

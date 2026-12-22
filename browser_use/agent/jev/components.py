@@ -13,12 +13,15 @@ from browser_use.agent.jev.views import Candidate, Observation, SubgoalRun
 from browser_use.dom.serializer.serializer import ComponentRendering, DOMTreeSerializer
 from browser_use.dom.views import DEFAULT_INCLUDE_ATTRIBUTES, EnhancedDOMTreeNode, SerializedDOMState, SimplifiedNode
 
+_AUTO_ELEMENT_ID_RE = re.compile(r'^el-id-\d+(?:-\d+)*$')
+
 
 @dataclass(frozen=True)
 class InputViews:
 	planner: bool = False
 	jev: bool = False
 	compact_rows: bool = False
+	purify_planner_dom: bool = False
 
 	@classmethod
 	def configured(cls, isolated: bool) -> 'InputViews':
@@ -31,7 +34,15 @@ class InputViews:
 		rows = os.getenv('BROWSER_USE_JEV_PLANNER_ROWS', 'on')
 		if rows not in ('off', 'on'):
 			raise ValueError('Invalid BROWSER_USE_JEV_PLANNER_ROWS')
-		return cls(planner=planner, jev=mode in ('jev', 'both'), compact_rows=planner and rows == 'on')
+		purify = os.getenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', 'off').strip().lower()
+		if purify not in ('off', 'on'):
+			raise ValueError('Invalid BROWSER_USE_JEV_PLANNER_DOM_PURIFY')
+		return cls(
+			planner=planner,
+			jev=mode in ('jev', 'both'),
+			compact_rows=planner and rows == 'on',
+			purify_planner_dom=planner and purify == 'on',
+		)
 
 
 def _role(node: EnhancedDOMTreeNode) -> str:
@@ -348,7 +359,7 @@ def planner_dom(
 	rendering = hints if isinstance(hints, ComponentRendering) else ComponentRendering(hints, {})
 	if rendering.covered and 'value' not in attributes:
 		rendering = ComponentRendering(
-			rendering.hints, {}, rendering.render_row, rendering.keep_indices, rendering.preserve_href
+			rendering.hints, {}, rendering.render_row, rendering.keep_indices, rendering.preserve_href, rendering.purify
 		)
 	return DOMTreeSerializer.serialize_tree(dom._root, attributes, include_image_src=image_src, component_hints=rendering)
 
@@ -360,14 +371,25 @@ def planner_hints(
 	compact_rows: bool = False,
 	keep_indices: bool = False,
 	preserve_href: bool = False,
+	purify: bool = False,
 ) -> ComponentRendering:
-	hints = {i: ' '.join(f'{name}={_quote(value)}' for name, value in fields.items()) for i, fields in facts.items()}
+	effective_purify = purify and not keep_indices
+	hints: dict[int, str] = {}
+	for i, fields in facts.items():
+		parts = [
+			f'{name}={_quote(value)}'
+			for name, value in fields.items()
+			if not (effective_purify and name == 'field_hint' and _AUTO_ELEMENT_ID_RE.fullmatch(value))
+		]
+		if parts:
+			hints[i] = ' '.join(parts)
 	return ComponentRendering(
 		hints,
 		covered or {},
 		_compact_row if compact_rows and not keep_indices else None,
 		keep_indices,
 		preserve_href,
+		effective_purify,
 	)
 
 

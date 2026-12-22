@@ -54,6 +54,7 @@ class ComponentRendering:
 	render_row: Callable[[SimplifiedNode, list[str]], str | None] | None = None
 	keep_indices: bool = False
 	preserve_href: bool = False
+	purify: bool = False
 
 
 class DOMTreeSerializer:
@@ -1170,7 +1171,17 @@ class DOMTreeSerializer:
 					include_attributes,
 					'',
 					preserve_href=bool(component_hints and component_hints.preserve_href),
+					purify=bool(component_hints and component_hints.purify and not component_hints.keep_indices),
 				)
+				if (
+					component_hints is not None
+					and component_hints.purify
+					and not component_hints.keep_indices
+					and not node.is_interactive
+					and not shadow_prefix
+					and not attributes_html_str
+				):
+					return ''
 				if attributes_html_str:
 					line += f' {attributes_html_str}'
 				line += '>' if component_hints is not None else ' /> <!-- SVG content collapsed -->'
@@ -1196,6 +1207,7 @@ class DOMTreeSerializer:
 					include_attributes,
 					text_content,
 					preserve_href=bool(component_hints and component_hints.preserve_href),
+					purify=bool(component_hints and component_hints.purify and not component_hints.keep_indices),
 				)
 				if node.is_interactive:
 					image_context = DOMTreeSerializer._get_child_image_context(node, include_image_src=include_image_src)
@@ -1401,6 +1413,7 @@ class DOMTreeSerializer:
 		text: str,
 		*,
 		preserve_href: bool = False,
+		purify: bool = False,
 	) -> str:
 		"""Build the attributes string for an element."""
 		attributes_to_include = {}
@@ -1589,6 +1602,12 @@ class DOMTreeSerializer:
 		# Remove aria-expanded if we have expanded (prefer AX tree over HTML attribute)
 		if 'expanded' in attributes_to_include and 'aria-expanded' in attributes_to_include:
 			del attributes_to_include['aria-expanded']
+
+		if purify:
+			if attributes_to_include.get('autocomplete', '').lower() == 'off':
+				del attributes_to_include['autocomplete']
+			if attributes_to_include.get('aria-autocomplete', '').lower() == 'none':
+				del attributes_to_include['aria-autocomplete']
 
 		attrs_to_remove_if_text_matches = ['aria-label', 'placeholder', 'title']
 		for attr in attrs_to_remove_if_text_matches:

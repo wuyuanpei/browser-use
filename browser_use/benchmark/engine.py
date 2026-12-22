@@ -688,6 +688,8 @@ class BrowserUseRun:
 				if settings.jev_latency_bundle == 'phase1'
 				else JevSettings.latency_off_updates()
 			)
+			if os.getenv('BROWSER_USE_BENCHMARK_JEV_DEDUP_VIEWPORT', '').strip().lower() in ('1', 'on', 'true'):
+				bundle_updates = {**bundle_updates, 'dedup_planner_viewport': True}
 			jev_config['jev'] = JevSettings.model_validate(
 				{
 					**bundle_updates,

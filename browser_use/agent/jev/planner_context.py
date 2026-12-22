@@ -20,8 +20,8 @@ COLLECT_RULE = (
 	'For a truncated body, expand that item and save the newly revealed text.'
 )
 REVIEW_RULE = (
-	'STEP_DONE is only a request. Verify the completion condition against the current browser_state, '
-	'then write your verification first in the reason of your next action.'
+	'STEP_DONE is only a request. Verify completion against browser_state '
+	'and put a concise one-sentence verification in the next action reason.'
 )
 
 

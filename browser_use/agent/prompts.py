@@ -1,5 +1,6 @@
 import importlib.resources
 import logging
+import os
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Optional
@@ -58,6 +59,7 @@ class SystemPrompt:
 		self.is_browser_use_model = is_browser_use_model
 		self.model_name = model_name
 		self.jev_mode = jev_mode
+		self.jev_component_view = jev_component_view
 		# Check if this is an Anthropic 4.5 model that needs longer prompts for caching
 		self.is_anthropic_4_5 = _is_anthropic_4_5_model(model_name)
 		prompt = ''
@@ -160,12 +162,17 @@ class SystemPrompt:
 			# Choose the appropriate template based on model type and mode
 			# Browser-use models use simplified prompts optimized for fine-tuned models
 			if self.jev_mode == 'isolated':
+				slim_mode = os.getenv('BROWSER_USE_JEV_PLANNER_PROMPT', 'slim').strip().lower()
+				if slim_mode not in ('', 'slim', 'base'):
+					raise ValueError('Invalid BROWSER_USE_JEV_PLANNER_PROMPT')
+				use_slim = self.jev_component_view and slim_mode != 'base'
+				prefix = 'system_prompt_planner_slim' if use_slim else 'system_prompt_planner'
 				if self.flash_mode:
-					template_filename = 'system_prompt_planner_flash.md'
+					template_filename = f'{prefix}_flash.md'
 				elif self.use_thinking:
-					template_filename = 'system_prompt_planner.md'
+					template_filename = f'{prefix}.md'
 				else:
-					template_filename = 'system_prompt_planner_no_thinking.md'
+					template_filename = f'{prefix}_no_thinking.md'
 			elif self.is_browser_use_model:
 				if self.flash_mode:
 					template_filename = 'system_prompt_browser_use_flash.md'

@@ -321,3 +321,85 @@ def test_fold_system1_env_flag(monkeypatch):
 	monkeypatch.setenv('BROWSER_USE_JEV_HISTORY_FOLD', 'invalid')
 	with pytest.raises(ValueError, match='BROWSER_USE_JEV_HISTORY_FOLD'):
 		fold_system1_enabled(True)
+
+
+@pytest.mark.parametrize(
+	('use_thinking', 'flash_mode'),
+	[(True, False), (False, False), (True, True)],
+)
+def test_slimmed_planner_templates_preserve_all_replacement_anchors_and_guardrails(use_thinking, flash_mode):
+	from browser_use.agent.prompts import SystemPrompt
+
+	base = str(
+		SystemPrompt(
+			use_thinking=use_thinking,
+			flash_mode=flash_mode,
+			jev_mode='isolated',
+			jev_component_view=True,
+			jev_compact_output=bool(use_thinking and not flash_mode),
+			jev_finish_answer=True,
+		).get_system_message().content
+	)
+	assert len(base) < 9000
+	assert 'an indented tree of page components' in base
+	assert 'interactive elements with indices' not in base
+	assert 'Never delegate a zero-action' in base
+	assert 'virtual-scroll or lazy-loaded' in base
+	assert '"answer":"..."' in base
+	assert 'answer helper writes it from the saved pages' not in base
+
+	# Verify save_current + source_prompt anchors on slim template
+	src = str(
+		SystemPrompt(
+			use_thinking=use_thinking,
+			flash_mode=flash_mode,
+			jev_mode='isolated',
+			jev_component_view=True,
+			jev_save_current=True,
+			jev_finish_answer=True,
+		).get_system_message().content
+	)
+	assert 'read_across_scroll=true' in src
+	assert '"save_current":true' in src
+	assert 'never the saved text' not in src
+
+	# Verify rich_source and formatted_input anchors on slim template
+	rich = str(
+		SystemPrompt(
+			use_thinking=use_thinking,
+			flash_mode=flash_mode,
+			jev_mode='isolated',
+			jev_component_view=True,
+			jev_rich_source=True,
+		).get_system_message().content
+	)
+	assert 'source_body' in rich
+	assert 'Group plain fields of one form or dialog into one subgoal.' in rich
+	fmt = str(
+		SystemPrompt(
+			use_thinking=use_thinking,
+			flash_mode=flash_mode,
+			jev_mode='isolated',
+			jev_component_view=True,
+			jev_formatted_input=True,
+		).get_system_message().content
+	)
+	assert 'formatted_body' in fmt
+
+	# Verify JEV_SKILLS anchors
+	skilled = str(
+		SystemPrompt(
+			use_thinking=use_thinking,
+			flash_mode=flash_mode,
+			jev_mode='isolated',
+			jev_component_view=True,
+			jev_keep_indices=True,
+			jev_skills=True,
+			jev_finish_answer=True,
+		).get_system_message().content
+	)
+	assert '<skill_protocol>' in skilled
+	assert 'System1 handles delegated actions.' in skilled
+	assert 'Choose one available action.' in skilled
+	assert 'an indented tree of page components with indices' in skilled
+	assert 'Enable the required rich-text formatting before entering' not in skilled

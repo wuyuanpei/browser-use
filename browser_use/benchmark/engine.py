@@ -708,6 +708,10 @@ class BrowserUseRun:
 					**settings.jev_probability_options(),
 				}
 			)
+			if os.getenv('BROWSER_USE_BENCHMARK_JEV_PLANNER_FLASH', '').strip() == '1':
+				jev_config['flash_mode'] = True
+			elif os.getenv('BROWSER_USE_BENCHMARK_JEV_PLANNER_THINKING', '').strip() == '0':
+				jev_config['use_thinking'] = False
 		self._native = Agent(
 			task=self._state['goal'],
 			llm=llm,

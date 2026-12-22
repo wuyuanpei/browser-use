@@ -166,7 +166,13 @@ class MessageManager:
 		# Always keep initialization, followed by the most recent steps.
 		return [items[0], *items[-(self.max_history_items - 1) :]]
 
-	def _render_agent_history(self, *, compact_jev_history: bool = False) -> str:
+	def _render_agent_history(
+		self,
+		*,
+		compact_jev_history: bool = False,
+		fold_jev_system1: bool = False,
+		active_handback_run_id: str | None = None,
+	) -> str:
 		compacted_prefix = ''
 		if self.state.compacted_memory:
 			compacted_prefix = (
@@ -178,7 +184,11 @@ class MessageManager:
 			)
 
 		items = self._visible_history_items()
-		if compact_jev_history:
+		if fold_jev_system1:
+			from browser_use.agent.jev.planner_context import fold_system1_history
+
+			lines = [item.to_string() for item in fold_system1_history(items, active_handback_run_id=active_handback_run_id)]
+		elif compact_jev_history:
 			from browser_use.agent.jev.planner_context import compact_history
 
 			lines = [item.to_string() for item in compact_history(items)]
@@ -438,6 +448,8 @@ class MessageManager:
 		skip_state_update: bool = False,
 		component_hints: ComponentRendering | None = None,
 		compact_jev_history: bool = False,
+		fold_jev_system1: bool = False,
+		active_handback_run_id: str | None = None,
 		calendar_first: bool = False,
 		render_state: Callable[[str, str, str], str] | None = None,
 		task_skills: str | None = None,
@@ -490,7 +502,13 @@ class MessageManager:
 			browser_state_summary=browser_state_summary,
 			file_system=self.file_system,
 			agent_history_description=(
-				self._render_agent_history(compact_jev_history=compact_jev_history) if render_state is None else ''
+				self._render_agent_history(
+					compact_jev_history=compact_jev_history,
+					fold_jev_system1=fold_jev_system1,
+					active_handback_run_id=active_handback_run_id,
+				)
+				if render_state is None
+				else ''
 			),
 			calendar_first=calendar_first,
 			read_state_description=self.state.read_state_description,

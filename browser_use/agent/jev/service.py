@@ -42,7 +42,7 @@ from browser_use.agent.jev.context import EffectBasis, PlannerContext, observed_
 from browser_use.agent.jev.finish_evidence import FinishEvidence, answer_url_counts, required_answer_gap
 from browser_use.agent.jev.helpers import ModelHelpers, checked_finish_answer, has_finish_refs, scrub_finish_refs
 from browser_use.agent.jev.planner_context import PlannerContext as PlannerViewOptions
-from browser_use.agent.jev.planner_context import delegation
+from browser_use.agent.jev.planner_context import delegation, fold_system1_enabled
 from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, handback_header, render_handback
 from browser_use.agent.jev.research import Capture, CaptureStore, valid_evidence_ids
 from browser_use.agent.jev.snapshot import PageFrame, planner_outline
@@ -427,6 +427,7 @@ class JevExecutor:
 			and agent.settings.override_system_message is None
 			and not agent.state.message_manager_state.history.get_messages()
 		)
+		self.fold_system1_history = fold_system1_enabled(self.planner_views.history)
 		self.component_facts: dict[int, dict[str, str]] = {}
 		self.covered_fields: dict[int, str] = {}
 		self.formatted_input = bool(
@@ -1631,6 +1632,14 @@ class JevExecutor:
 			trace=self.trace,
 			step=self.step,
 		)
+
+	def active_handback_run_id(self) -> str | None:
+		if self.planner_context is not None or not self._handback_message:
+			return None
+		run = self.runs[-1] if len(self.runs) > self._first_run else None
+		if run is None or run.handback is None:
+			return None
+		return run.id
 
 	def prepare_legacy_finish_evidence(self, rendered_state: str | None = None) -> None:
 		if self._finish_evidence is None or self.planner_context is not None:

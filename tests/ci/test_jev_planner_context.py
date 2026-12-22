@@ -210,3 +210,114 @@ def test_calendar_is_refreshed_when_date_changes(monkeypatch, tmp_path):
 	assert 'Today:2026-12-31' in first and 'Today:2027-01-01' in second
 	assert first.count('Calendar:') == second.count('Calendar:') == 1
 	assert first.partition('<agent_history>')[2] == second.partition('<agent_history>')[2]
+
+
+def test_fold_system1_history_is_view_only_monotonic_and_preserves_errors_and_delegations(planner):
+	mm = planner._message_manager
+	items = mm.state.agent_history_items
+	goal1 = 'Open form and fill Q1.'
+	goal2 = 'Fill Q2 and Q3.'
+	goal3 = 'Fill Q4.'
+
+	# Turn 1: initial
+	t1 = mm._render_agent_history(compact_jev_history=True, fold_jev_system1=True, active_handback_run_id=None)
+
+	# Turn 2: Planner delegated sg1, System1 ran 3 scrolls + 1 click + 1 failed click, handed back sg1
+	items.append(HistoryItem(step_number=1, memory='Need Q1', action_results=f'Result\nDelegated sg1 to System1: {goal1}'))
+	items.append(
+		HistoryItem(
+			step_number=2,
+			memory='System1 sg1: SCROLL_DOWN [page] the whole page (operation p=0.98, target p=1.00)',
+			next_goal=goal1,
+			action_results='Result\nScrolled down 0.8 pages',
+		)
+	)
+	items.append(
+		HistoryItem(
+			step_number=3,
+			memory='System1 sg1: SCROLL_DOWN [page] the whole page (operation p=0.95, target p=1.00)',
+			next_goal=goal1,
+			action_results='Result\nScrolled down 0.8 pages',
+		)
+	)
+	items.append(
+		HistoryItem(
+			step_number=4,
+			memory='System1 sg1: CLICK [10] radio "本科" (operation p=0.92, target p=0.81)',
+			next_goal=goal1,
+			action_results='Result\nClicked radio 本科',
+		)
+	)
+	items.append(
+		HistoryItem(
+			step_number=5,
+			memory='System1 sg1: TYPE_TEXT [12] textbox "月薪" text="5000" (operation p=0.88, target p=0.77)',
+			next_goal=goal1,
+			action_results='Error: element detached',
+		)
+	)
+	t2 = mm._render_agent_history(compact_jev_history=True, fold_jev_system1=True, active_handback_run_id='sg1')
+	t2_retry = mm._render_agent_history(compact_jev_history=True, fold_jev_system1=True, active_handback_run_id='sg1')
+	# Active handback sg1 micro-steps omitted from <agent_history> (shown once in <system1_handback>), delegation kept verbatim
+	assert t2 == t2_retry
+	assert t2.startswith(t1)
+	assert f'Delegated sg1 to System1: {goal1}' in t2
+	assert 'SCROLL_DOWN' not in t2 and 'operation p=' not in t2
+
+	# Turn 3: Planner delegated sg2, System1 ran 1 wait + 1 click, handed back sg2
+	items.append(HistoryItem(step_number=6, memory='Q1 done', action_results=f'Result\nDelegated sg2 to System1: {goal2}'))
+	items.append(
+		HistoryItem(
+			step_number=7,
+			memory='System1 sg2: WAIT (operation p=0.99)',
+			next_goal=goal2,
+			action_results='Result\nWaited for 2 seconds',
+		)
+	)
+	items.append(
+		HistoryItem(
+			step_number=8,
+			memory='System1 sg2: CLICK [20] span "工学" (operation p=0.96, target p=0.84)',
+			next_goal=goal2,
+			action_results='Result\nClicked span 工学',
+		)
+	)
+	t3 = mm._render_agent_history(compact_jev_history=True, fold_jev_system1=True, active_handback_run_id='sg2')
+	# Strict monotonic prefix cache invariant: entire t2 is an exact byte prefix of t3!
+	assert t3.startswith(t2)
+	assert 'System1 sg1 summary (4 actions):' in t3
+	assert 'CLICK [10] radio "本科"' in t3
+	assert 'TYPE_TEXT [12] textbox "月薪" text="5000" [Error: element detached]' in t3
+	assert 'scrolled x2' in t3
+	assert 'operation p=' not in t3
+	assert f'Delegated sg2 to System1: {goal2}' in t3
+
+	# Turn 4: Planner delegated sg3, handed back sg3 -> t3 is exact byte prefix of t4!
+	items.append(HistoryItem(step_number=9, memory='Q2 done', action_results=f'Result\nDelegated sg3 to System1: {goal3}'))
+	t4 = mm._render_agent_history(compact_jev_history=True, fold_jev_system1=True, active_handback_run_id='sg3')
+	assert t4.startswith(t3)
+	assert 'System1 sg2 summary (2 actions): CLICK [20] span "工学"; waited x1' in t4
+
+	# Underlying full history for Answer / evaluation must remain 100% untouched!
+	raw_full = mm.agent_history_description
+	assert raw_full.count('SCROLL_DOWN [page]') == 2
+	assert 'operation p=0.98' in raw_full
+
+	# Truncation edge case: when max_history_items drops Delegated sg2, sg2's goal is still preserved on the folded summary
+	mm.max_history_items = 4
+	trimmed = mm._render_agent_history(compact_jev_history=True, fold_jev_system1=True, active_handback_run_id='sg3')
+	assert 'previous steps omitted' in trimmed
+	assert goal2 in trimmed
+
+
+def test_fold_system1_env_flag(monkeypatch):
+	from browser_use.agent.jev.planner_context import fold_system1_enabled
+
+	monkeypatch.delenv('BROWSER_USE_JEV_HISTORY_FOLD', raising=False)
+	assert fold_system1_enabled(True) is True
+	assert fold_system1_enabled(False) is False
+	monkeypatch.setenv('BROWSER_USE_JEV_HISTORY_FOLD', 'off')
+	assert fold_system1_enabled(True) is False
+	monkeypatch.setenv('BROWSER_USE_JEV_HISTORY_FOLD', 'invalid')
+	with pytest.raises(ValueError, match='BROWSER_USE_JEV_HISTORY_FOLD'):
+		fold_system1_enabled(True)

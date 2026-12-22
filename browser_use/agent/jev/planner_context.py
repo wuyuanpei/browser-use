@@ -58,6 +58,22 @@ class PlannerContext:
 		return '\n'.join([*([extension] if extension else []), *rules])
 
 
+_SYSTEM1_MEMORY_RE = re.compile(r'^System1 (sg\d+): ([A-Z_]+)(.*)$', re.DOTALL)
+_PROB_SUFFIX_RE = re.compile(r'\s*\(operation p=[^)]*\)\s*$')
+_SCROLL_WAIT_OPS = frozenset({'SCROLL_DOWN', 'SCROLL_UP', 'WAIT'})
+
+
+def fold_system1_enabled(enabled: bool) -> bool:
+	if not enabled:
+		return False
+	mode = os.getenv('BROWSER_USE_JEV_HISTORY_FOLD', 'on').strip().lower()
+	if mode in ('', 'on', '1', 'true'):
+		return True
+	if mode in ('off', '0', 'false'):
+		return False
+	raise ValueError('Invalid BROWSER_USE_JEV_HISTORY_FOLD')
+
+
 def delegation(item: HistoryItem) -> tuple[str, str] | None:
 	# Errors and system messages replace the regular fields in HistoryItem.to_string().
 	if item.error or item.system_message or not item.action_results:
@@ -75,3 +91,110 @@ def compact_history(items: Iterable[HistoryItem]) -> Iterator[HistoryItem]:
 		if entry := delegation(item):
 			visible[entry[0]] = entry[1]
 		yield item
+
+
+def _extract_error_note(action_results: str | None) -> str | None:
+	if not action_results:
+		return None
+	for line in action_results.splitlines():
+		stripped = line.strip()
+		lower = stripped.lower()
+		if lower.startswith(('error', 'failed', 'exception')) or 'error:' in lower:
+			return stripped[:120]
+	return None
+
+
+def _summarize_system1_block(sg_id: str, block: list[HistoryItem], *, keep_goal: str | None) -> HistoryItem:
+	from browser_use.agent.message_manager.views import HistoryItem
+
+	scrolls = 0
+	waits = 0
+	key_actions: list[str] = []
+	errors: list[str] = []
+	for item in block:
+		mem = item.memory or ''
+		m = _SYSTEM1_MEMORY_RE.match(mem)
+		if not m:
+			continue
+		op = m[2]
+		rest = _PROB_SUFFIX_RE.sub('', m[3]).strip()
+		err = _extract_error_note(item.action_results)
+		if op in _SCROLL_WAIT_OPS and not err:
+			if op == 'WAIT':
+				waits += 1
+			else:
+				scrolls += 1
+			continue
+		entry = f'{op} {rest[:140]}'.strip() if rest else op
+		if err:
+			entry = f'{entry} [{err}]'
+			errors.append(entry)
+		key_actions.append(entry)
+
+	if len(key_actions) > 14:
+		head = key_actions[:4]
+		tail = key_actions[-8:]
+		mid_errors = [e for e in key_actions[4:-8] if e in errors]
+		omitted = len(key_actions) - len(head) - len(tail) - len(mid_errors)
+		key_actions = [*head, *mid_errors, *(f'(+{omitted} more)' if omitted > 0 else '' for _ in (0,) if omitted > 0), *tail]
+
+	parts = list(key_actions)
+	if scrolls:
+		parts.append(f'scrolled x{scrolls}')
+	if waits:
+		parts.append(f'waited x{waits}')
+	summary = '; '.join(parts) if parts else 'no actions'
+	return HistoryItem(
+		step_number=block[0].step_number,
+		memory=f'System1 {sg_id} summary ({len(block)} actions): {summary}',
+		next_goal=keep_goal,
+	)
+
+
+def fold_system1_history(
+	items: Iterable[HistoryItem],
+	*,
+	active_handback_run_id: str | None = None,
+) -> Iterator[HistoryItem]:
+	"""Read-only Planner history view that folds System1 micro-steps into immutable subgoal summaries.
+
+	- Preserves every Planner item and `Delegated sgX to System1: ...` verbatim.
+	- Omits the trailing active handback subgoal's micro-steps ONLY when its delegation is visible
+	  (so `<system1_handback>` is not duplicated in `<agent_history>` and prefix stays monotonic).
+	- Collapses completed subgoals deterministically from their own block alone, preserving prefix cache.
+	"""
+	item_list = list(compact_history(items))
+	visible_delegations: set[str] = set()
+	n = len(item_list)
+	i = 0
+	while i < n:
+		item = item_list[i]
+		if entry := delegation(item):
+			visible_delegations.add(entry[0])
+			yield item
+			i += 1
+			continue
+		if not item.error and not item.system_message and (m := _SYSTEM1_MEMORY_RE.match(item.memory or '')):
+			sg_id = m[1]
+			j = i + 1
+			while j < n:
+				nxt = item_list[j]
+				if nxt.error or nxt.system_message:
+					break
+				nm = _SYSTEM1_MEMORY_RE.match(nxt.memory or '')
+				if not nm or nm[1] != sg_id:
+					break
+				j += 1
+			block = item_list[i:j]
+			is_trailing = j == n
+			has_visible_delegation = sg_id in visible_delegations
+			if is_trailing and active_handback_run_id == sg_id and has_visible_delegation:
+				# Full step-by-step action list is already attached in `<system1_handback>` on this turn.
+				i = j
+				continue
+			keep_goal = None if has_visible_delegation else next((b.next_goal for b in block if b.next_goal), None)
+			yield _summarize_system1_block(sg_id, block, keep_goal=keep_goal)
+			i = j
+			continue
+		yield item
+		i += 1

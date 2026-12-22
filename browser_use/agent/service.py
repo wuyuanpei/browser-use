@@ -1412,8 +1412,12 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				pending_state_kwargs['calendar_first'] = self._jev.planner_views.layout
 				if self._jev.planner_context is not None:
 					pending_state_kwargs['render_state'] = self._jev.render_planner_state
-				elif self._jev.skills and self._jev.skills.opening:
-					pending_state_kwargs['task_skills'] = self._jev.skills.opening
+				else:
+					if self._jev.fold_system1_history:
+						pending_state_kwargs['fold_jev_system1'] = True
+						pending_state_kwargs['active_handback_run_id'] = self._jev.active_handback_run_id()
+					if self._jev.skills and self._jev.skills.opening:
+						pending_state_kwargs['task_skills'] = self._jev.skills.opening
 			self._message_manager.create_state_messages(**pending_state_kwargs)
 			if (
 				self._jev is not None

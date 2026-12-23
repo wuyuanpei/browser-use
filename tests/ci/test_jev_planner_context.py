@@ -350,7 +350,8 @@ def test_slimmed_planner_templates_preserve_all_replacement_anchors_and_guardrai
 	if use_thinking and not flash_mode:
 		assert 'Keep "thinking" to 1-2 brief sentences' in default_prompt
 		assert 'do not delegate a read-only pre-scan or scroll-back re-check' in default_prompt
-		assert 'collection completeness, lazy/virtual-scroll lists, or rich-text formatting/structure' in default_prompt
+		assert 'unconfirmed offscreen fields, collection completeness, lazy/virtual-scroll lists, or rich-text formatting/structure' in default_prompt
+		assert 'On multi-screen forms (<page_info> >1 page above/below)' in default_prompt
 		assert 'never delegate a zero-action "read/summarize/report" stage' in default_prompt
 		assert 'COLLECT, save_current, edit_rich_text, read_structure, rich-text toolbar stages' in default_prompt
 		assert 'keep reason to one brief verification clause (<=30 words)' in default_prompt
@@ -368,7 +369,7 @@ def test_slimmed_planner_templates_preserve_all_replacement_anchors_and_guardrai
 			jev_finish_answer=True,
 		).get_system_message().content
 	)
-	assert len(base) < 10000
+	assert len(base) < 10500
 	assert 'an indented tree of page components' in base
 	assert 'interactive elements with indices' not in base
 	assert 'Never delegate a zero-action' in base

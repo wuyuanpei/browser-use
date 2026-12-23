@@ -1758,11 +1758,9 @@ class JevExecutor:
 				progress_reason = 'url_new'
 			elif len(new_lines) >= 2:
 				progress_reason = 'new_text'
-			elif (
-				run.start_editor_format is not None
-				and state.normalize_editor_format(obs.editor_format or '')
-				!= state.normalize_editor_format(run.start_editor_format)
-			):
+			elif run.start_editor_format is not None and state.normalize_editor_format(
+				obs.editor_format or ''
+			) != state.normalize_editor_format(run.start_editor_format):
 				progress_reason = 'editor_format'
 			elif any(a.status == 'executed_ok' and a.operation == 'COLLECT' and a.capture_saved for a in run.executed_actions):
 				progress_reason = 'collect_saved'

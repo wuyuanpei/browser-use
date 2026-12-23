@@ -2212,7 +2212,11 @@ class JevExecutor:
 			include_operation_href=include_operation_href,
 		)
 		model = self.settings.jev_model if self.backend.name == 'jev' else None
-		wire = components.compact_questions(system_state, questions, self.component_facts) if self.input_views.jev else None
+		wire = (
+			components.compact_questions(system_state, questions, self.component_facts, obs=obs, run=run)
+			if self.input_views.jev
+			else None
+		)
 		if wire:
 			limit = min(MAX_REQUEST_CHARS, _VISION_REQUEST_CHAR_BUDGET) if image else MAX_REQUEST_CHARS
 			if self.covered_fields:
@@ -2404,14 +2408,22 @@ class JevExecutor:
 		if document is None:
 			return {}, {}
 		original = questions['click_target']['criteria']
-		candidates = {c.key: c for c in obs.candidates['CLICK']}
+		candidates = {c.key: c for c in (*obs.offscreen_clicks, *obs.candidates['CLICK'])}
 		criteria: dict[str, Any] = {}
 		proofs: dict[str, _ReviewedClick] = {}
 		aliases: dict[str, str] = {}
 		for key in decision.review_click_keys(reply):
+			if key not in original or key not in candidates:
+				continue
 			criteria[key] = original[key]
 			candidate = candidates[key]
-			if candidate.index is None or candidate.risky_effect or candidate.is_submit or candidate.editable:
+			if (
+				candidate.index is None
+				or candidate.risky_effect
+				or candidate.is_submit
+				or candidate.editable
+				or candidate.context.get('offscreen')
+			):
 				continue
 			node = summary.dom_state.selector_map.get(candidate.index)
 			if node is None:
@@ -2452,7 +2464,7 @@ class JevExecutor:
 	async def _review_persisting_click_split(
 		self, run: SubgoalRun, obs: Observation, proofs: dict[str, _ReviewedClick], criteria: dict[str, Any]
 	) -> Candidate | None:
-		candidates = {c.key: c for c in obs.candidates['CLICK'] if c.key in proofs}
+		candidates = {c.key: c for c in (*obs.offscreen_clicks, *obs.candidates['CLICK']) if c.key in proofs}
 		pairs = [
 			(outer.key, inner.key)
 			for outer in candidates.values()

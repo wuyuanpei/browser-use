@@ -498,3 +498,84 @@ async def test_optional_delegate_reason_switch_and_schema_isolation(monkeypatch,
 			await ag.eventbus.stop(clear=True, timeout=3)
 			if ag._jev is not None:
 				await ag._jev.aclose()
+
+
+def test_compact_history_strips_only_strict_single_line_system1_noise():
+	from browser_use.agent.jev.planner_context import compact_history
+
+	items = [
+		HistoryItem(step_number=1, action_results='Result\nDelegated sg1 to System1: Fill form'),
+		HistoryItem(
+			step_number=2,
+			memory='System1 sg1: CLICK [10] button "Save" (operation p=0.91, target p=0.88)',
+			action_results='Result\nClicked button "Save" id=el-id-12-3',
+		),
+		HistoryItem(
+			step_number=3,
+			memory='System1 sg1: CLICK [11] link "Docs" (operation p=0.95, target p=0.99)',
+			action_results='Result\nClicked a "Docs". Automatically switched to new tab (tab_id: 2EA2).',
+		),
+		HistoryItem(
+			step_number=4,
+			memory='System1 sg1: TYPE_TEXT [12] textbox "Date" text="2026-01-01" (operation p=0.84, target p=1.00)',
+			action_results="Result\nTyped '2026-01-01'",
+		),
+		HistoryItem(
+			step_number=5,
+			memory='System1 sg1: TYPE_TEXT [13] textbox "City" text="Sha" (operation p=0.84, target p=1.00)',
+			action_results="Result\nTyped 'Sha'\n💡 This is an autocomplete field. Wait for suggestions to appear.",
+		),
+		HistoryItem(
+			step_number=6,
+			memory='System1 sg1: TYPE_TEXT [14] textbox "Date" text="2026-1-1" (operation p=0.84, target p=1.00)',
+			action_results="Result\nTyped '2026-1-1'\n⚠️ Note: the field's actual value '2026-01-01' differs from typed text '2026-1-1'.",
+		),
+		HistoryItem(
+			step_number=7,
+			memory='System1 sg1: SCROLL_DOWN [page] the whole page (operation p=0.90, target p=1.00)',
+			action_results='Result\nScrolled down the page 0.8 pages',
+		),
+		HistoryItem(
+			step_number=8,
+			memory='System1 sg1: SCROLL_DOWN [region:99] region "List" (operation p=0.90, target p=1.00)',
+			action_results='Result\nScrolled region:99 down 420px',
+		),
+		HistoryItem(
+			step_number=9,
+			memory='System1 sg1: WAIT (operation p=0.97)',
+			action_results='Result\nWaited for 2 seconds',
+		),
+		HistoryItem(
+			step_number=10,
+			memory='System1 sg1: COLLECT (operation p=0.93)',
+			action_results='Result\nSaved page p1 (https://example.com/a): summary text',
+		),
+		HistoryItem(
+			step_number=11,
+			memory='Planner rich-text edit',
+			action_results='Result\nedit_rich_text(replace): text_verified=True style_verified=True',
+		),
+	]
+	out = list(compact_history(items))
+	# Routine single-line echoes and probability tails are stripped while preserving every action line.
+	assert out[1].memory == 'System1 sg1: CLICK [10] button "Save"'
+	assert out[1].action_results is None
+	assert out[3].memory == 'System1 sg1: TYPE_TEXT [12] textbox "Date" text="2026-01-01"'
+	assert out[3].action_results is None
+	assert out[6].memory == 'System1 sg1: SCROLL_DOWN [page] the whole page'
+	assert out[6].action_results is None
+	assert out[8].memory == 'System1 sg1: WAIT'
+	assert out[8].action_results is None
+
+	# Protected results (new tab, autocomplete hint, mismatch note, region scroll, COLLECT, rich-text) stay intact.
+	assert out[2].memory == 'System1 sg1: CLICK [11] link "Docs"'
+	assert out[2].action_results == items[2].action_results
+	assert out[4].action_results == items[4].action_results
+	assert out[5].action_results == items[5].action_results
+	assert out[7].action_results == items[7].action_results
+	assert out[9].action_results == items[9].action_results
+	assert out[10] == items[10]
+
+	# Original HistoryItems remain untouched.
+	assert '(operation p=0.91' in (items[1].memory or '')
+	assert items[1].action_results is not None

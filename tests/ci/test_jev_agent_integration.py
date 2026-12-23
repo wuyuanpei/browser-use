@@ -164,7 +164,7 @@ def assert_pr5_prompt(golden, key, prompt):
 		for addition in (
 			'After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.',
 			'Before finishing, check that every required action was delegated or executed and verify its outcome.',
-			'For rich-text editors (email bodies, articles, posts, notes), ALWAYS use edit_rich_text (not delegate_subgoal) to compose, clear/replace, append, or format the body (font family, font size, bold/italic/color, lists, links, tables) in one verified step; System1 cannot press Ctrl+A, Delete, Backspace, or drag-select. Use delegate_subgoal(select_text=...) with the editor toolbar ONLY as fallback if edit_rich_text fails on a plain textarea or its readback reports stripped/remapped styles.',
+			'For rich-text editors (email bodies, articles, posts, notes), ALWAYS use edit_rich_text (not delegate_subgoal) to compose, clear/replace, append, or format the body (font family, font size, bold/italic/color, lists, links, tables—even when the task mentions inserting a link) in one verified step; System1 cannot press Ctrl+A, Delete, Backspace, or drag-select. Use delegate_subgoal(select_text=...) with the editor toolbar ONLY as fallback if edit_rich_text fails on a plain textarea or its readback reports stripped/remapped styles.',
 			'State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.',
 		):
 			line = f'- {addition}\n'

@@ -230,6 +230,71 @@ async def test_fix5_discarded_click_drift_does_not_trigger_step_error_until_cap(
 		await close_driver(agent)
 
 
-def test_fix5_collect_rule_allows_multi_item_single_stage():
+def test_fix5_collect_rule_and_converged_p0_p1_guards(tmp_path):
+	from browser_use.agent.jev import research, rules
+	from browser_use.agent.jev.views import DelegateSubgoalParams, Handback, SubgoalRun
+	from browser_use.llm.deepseek.chat import ChatDeepSeek
+
+	# 1. COLLECT_RULE skips bare search lists / tag-only stubs while allowing sequential qualifying items.
 	assert 'make saving it the next stage' not in planner_context.COLLECT_RULE
-	assert 'scroll and COLLECT multiple items sequentially' in planner_context.COLLECT_RULE
+	assert 'skip bare search-result lists' in planner_context.COLLECT_RULE
+	assert 'expand and COLLECT multiple qualifying items sequentially' in planner_context.COLLECT_RULE
+
+	# 2. Full 7-key DeepSeek prompt gets in-place <output> brevity (NOT a tail block after </output>).
+	ds_agent = Agent(
+		task='Read posts',
+		llm=ChatDeepSeek(model='deepseek-flash', api_key='test-key', thinking=False),
+		jev=JevSettings(jev_api_key='local-test', trace_path=tmp_path / 'trace.jsonl'),
+	)
+	sys_txt = str(ds_agent._message_manager.system_prompt.content)
+	assert '1-2 brief sentences (<=50 words)' in sys_txt
+	assert 'Leave "current_plan_item" and "plan_update" null' in sys_txt
+	assert sys_txt.index('Leave "current_plan_item" and "plan_update" null') < sys_txt.index('</output>')
+
+	# 3. _display_capture_links drops regulatory beian hosts and caps display at 6 while keeping raw record.links.
+	raw_links = [
+		{'text': '沪ICP备13030189号', 'url': 'https://beian.miit.gov.cn/'},
+		{'text': '沪公网安备', 'url': 'https://www.beian.gov.cn/portal/registerSystemInfo'},
+		*[{'text': f'笔记{i}', 'url': f'https://www.xiaohongshu.com/explore/{i}'} for i in range(8)],
+	]
+	cap = research.Capture(
+		id='p1',
+		agent_id='a1',
+		run_id='sg1',
+		step=1,
+		observed_at='2026-12-23T00:00:00Z',
+		url='https://www.xiaohongshu.com/search_result',
+		title='Search',
+		text='content',
+		links=raw_links,
+	)
+	shown = research._display_capture_links(cap)
+	assert len(shown) == 6
+	assert all('beian' not in item['url'] for item in shown)
+	assert len(cap.links) == 10  # Raw capture links untouched
+
+	# 4. Negative save/submit constraints from original user goal block Save/Submit buttons deterministically.
+	assert rules.forbids_save('编辑个人资料但不要保存或提交') is True
+	assert rules.forbids_submit('只填1-10题，填写就好，不要提交') is True
+	assert rules.forbids_save('新建一篇笔记并保存') is False
+	assert rules.is_save_control('button', '保存') is True
+	assert rules.is_save_control('link', '保存') is False
+	assert rules.is_submit_control('button', '提交') is True
+
+	# 5. Broken scheme-only link in rich_text_format triggers explicit handback warning.
+	run = SubgoalRun(
+		id='sg1',
+		identity='sg1-id',
+		started_step=1,
+		start_url='https://mail.163.com/',
+		start_site='163.com',
+		max_actions=15,
+		params=DelegateSubgoalParams(objective='insert link', completion='link inserted', reason='r'),
+		handback=Handback(reason='step_done', detail='done', step=2),
+	)
+	hb_text = prompts.render_handback(
+		run,
+		False,
+		rich_text_format='caret=[size=48px]; underline+link=https://="https://www.deepseek.com/"',
+	)
+	assert 'empty destination (https:// or http://)' in hb_text

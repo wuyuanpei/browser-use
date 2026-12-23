@@ -1754,7 +1754,9 @@ class JevExecutor:
 		if self.planner_context is not None:
 			self.planner_context.page = page
 		elif records := self.captures.records[self._capture_start() :]:
-			limit = min(PAGE_TEXT_LIMIT, VISIBLE_TEXT_LIMIT // len(records))
+			# Keep a stable per-capture display cap (only shrinking beyond 20 captures) so earlier
+			# captures do not mutate length as new captures arrive; full text stays in capture files.
+			limit = min(PAGE_TEXT_LIMIT, 2_500, VISIBLE_TEXT_LIMIT // len(records))
 			sensitive = collect_sensitive_data_values(self.agent.sensitive_data or {})
 			evidence = [
 				{
@@ -2290,8 +2292,19 @@ class JevExecutor:
 		if self.gate.is_off('risky_action'):
 			return None
 		target = choice.target
-		effect = target.risky_effect if target and choice.operation == 'CLICK' else None
 		label = target.element() if target else ''
+		if choice.operation == 'CLICK' and target is not None:
+			forbidden_kind = None
+			if rules.forbids_save(self.agent.task) and rules.is_save_control(target.role, target.name):
+				forbidden_kind = 'saving'
+			elif rules.forbids_submit(self.agent.task) and rules.is_submit_control(target.role, target.name):
+				forbidden_kind = 'submitting'
+			if forbidden_kind is not None:
+				detail = f'forbidden_{forbidden_kind}: {label}'
+				self.gate.evaluate('risky_action', True, detail, self.step)
+				if self.settings.checks.mode('risky_action') != 'record':
+					return 'risk_denied', f'The original task explicitly forbids {forbidden_kind}; do not click {label}.'
+		effect = target.risky_effect if target and choice.operation == 'CLICK' else None
 		via = None
 		if choice.operation == 'PRESS_ENTER' and target is not None:
 			inherited = rules.enter_effect(target, obs.candidates.get('CLICK', []))

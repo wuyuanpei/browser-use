@@ -117,7 +117,7 @@ class SystemPrompt:
 					)
 					.replace(
 						'- For rich-text editors (email bodies, articles, posts), prefer edit_rich_text to compose, append, or locally edit formatted HTML in one verified step; if its readback reports stripped or remapped styles (such as links or named fonts), follow up with delegate_subgoal(select_text=...) using the editor toolbar.',
-						'- For rich-text editors (email bodies, articles, posts, notes), ALWAYS use edit_rich_text (not delegate_subgoal) to compose, clear/replace, append, or format the body (font family, font size, bold/italic/color, lists, links, tables) in one verified step; System1 cannot press Ctrl+A, Delete, Backspace, or drag-select. Use delegate_subgoal(select_text=...) with the editor toolbar ONLY as fallback if edit_rich_text fails on a plain textarea or its readback reports stripped/remapped styles.',
+						'- For rich-text editors (email bodies, articles, posts, notes), ALWAYS use edit_rich_text (not delegate_subgoal) to compose, clear/replace, append, or format the body (font family, font size, bold/italic/color, lists, links, tables—even when the task mentions inserting a link) in one verified step; System1 cannot press Ctrl+A, Delete, Backspace, or drag-select. Use delegate_subgoal(select_text=...) with the editor toolbar ONLY as fallback if edit_rich_text fails on a plain textarea or its readback reports stripped/remapped styles.',
 					)
 					.replace(
 						'- For rich-text formatting or a list, activate the appropriate editor control and verify the resulting format. '
@@ -131,6 +131,43 @@ class SystemPrompt:
 						'Rich-text body item inside "action": {"edit_rich_text":{"mode":"replace","html":"<p style=\'font-size:16pt\'>...</p>","reason":"..."}}.',
 					)
 				)
+				if use_thinking and not flash_mode and (jev_component_view or jev_finish_answer) and not jev_compact_output:
+					# Full 7-key AgentOutput (e.g. non-thinking DeepSeek): apply in-place brevity inside
+					# <output> and anti-waste rules inside <subgoal_rules> without appending a tail block.
+					prompt = (
+						prompt.replace(
+							'</subgoal_rules>',
+							'- When <browser_state> is untruncated with no error, alignment drift, loading, or conflict, do not delegate a read-only pre-scan or scroll-back re-check solely to verify control states already readable in <browser_state> or tracked in memory.\n'
+							'- System1 cannot write or report prose: never delegate a zero-action "read/summarize/report" stage when the needed text is already visible in <browser_state>, viewport, or saved captures—read directly or call finish.\n'
+							'</subgoal_rules>',
+							1,
+						)
+						.replace(
+							'"thinking": "Your reasoning: what the handback and the page show, which requirements are supported, contradicted or unknown, and what the next stage is."',
+							'"thinking": "1-2 brief sentences (<=50 words): handback verification and next stage only. Never copy lists or page text."',
+							1,
+						)
+						.replace(
+							'"evaluation_previous_goal": "One sentence: did the previous stage succeed, fail, or is it uncertain."',
+							'"evaluation_previous_goal": "<=12 words: succeeded, failed, or uncertain."',
+							1,
+						)
+						.replace(
+							'"memory": "1-3 sentences of progress to remember: stages done, facts found, pages saved."',
+							'"memory": "1-2 concise sentences of verified progress, constraints, and saved pages only."',
+							1,
+						)
+						.replace(
+							'"next_goal": "The next stage in one sentence."',
+							'"next_goal": "<=12 words: the next stage."',
+							1,
+						)
+						.replace(
+							'</output>',
+							'Leave "current_plan_item" and "plan_update" null; keep action "reason" to 1 brief sentence (<=25 words) without duplicating "thinking".\n</output>',
+							1,
+						)
+					)
 			if jev_mode == 'isolated' and jev_save_current:
 				from browser_use.agent.jev.prompts import source_prompt
 

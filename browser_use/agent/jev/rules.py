@@ -121,6 +121,40 @@ def select_match_text(options: list[tuple[str, str | None]], k: int) -> str | No
 	return None
 
 
+_FORBIDS_SAVE_RE = re.compile(
+	r'(?:不要|不用|切勿|请勿|无需|别|勿)\s*(?:点|点击)?(?:保存|提交(?:或|和|/)?保存)|'
+	r"(?:do\s+not|don't|never)\s+save\b",
+	re.IGNORECASE,
+)
+_FORBIDS_SUBMIT_RE = re.compile(
+	r'(?:不要|不用|切勿|请勿|无需|别|勿)\s*(?:点|点击)?(?:保存(?:或|和|/)?)?提交|'
+	r"(?:do\s+not|don't|never)\s+submit\b",
+	re.IGNORECASE,
+)
+_SAVE_CONTROL_LABELS = frozenset({'保存', '保存修改', '保存更改', '确认保存', 'save', 'save changes'})
+_SUBMIT_CONTROL_LABELS = frozenset({'提交', '确认提交', '立即提交', 'submit', 'submit form'})
+
+
+def forbids_save(goal: str) -> bool:
+	return bool(goal and _FORBIDS_SAVE_RE.search(goal))
+
+
+def forbids_submit(goal: str) -> bool:
+	return bool(goal and _FORBIDS_SUBMIT_RE.search(goal))
+
+
+def _norm_control_label(name: str) -> str:
+	return re.sub(r'^[\s+＋]+', '', strip_icon_glyphs(name)).strip().casefold()
+
+
+def is_save_control(role: str, name: str) -> bool:
+	return role in {'button', 'menuitem', 'switch'} and _norm_control_label(name) in _SAVE_CONTROL_LABELS
+
+
+def is_submit_control(role: str, name: str) -> bool:
+	return role in {'button', 'menuitem', 'switch'} and _norm_control_label(name) in _SUBMIT_CONTROL_LABELS
+
+
 def strip_icon_glyphs(name: str) -> str:
 	return ''.join(ch for ch in name if unicodedata.category(ch) != 'Co')
 

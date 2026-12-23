@@ -312,7 +312,9 @@ def _compact_row(row: SimplifiedNode, blocks: list[str]) -> str | None:
 			return None
 		header = current
 	if grid and grid_row_label is not None:
-		header = header.replace(' fields=[column,text,selected]>', f' table_row={_quote(grid_row_label)} fields=[column,text,selected]>', 1)
+		header = header.replace(
+			' fields=[column,text,selected]>', f' table_row={_quote(grid_row_label)} fields=[column,text,selected]>', 1
+		)
 	data = _quote([[column, value, flag] for column, (value, flag) in columns.items()])
 	return '\n'.join([*blocks[:offset], f'{header} {data}'])
 

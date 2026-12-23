@@ -376,7 +376,10 @@ async def test_planner_rows_preserve_explicit_states_and_fall_back(jev_browser, 
 	# Preserve row hints without discarding them when compacting both date grids and choice matrices.
 	assert 'table_row="29"' in original and 'table_row="Writing"' in original
 	assert '<grid-cells' not in original and '<choices' not in original
-	assert '<grid-cells table_row="29" fields=[column,text,selected]> [["日","29",false],["一","30",false],["二","",true]]' in compact
+	assert (
+		'<grid-cells table_row="29" fields=[column,text,selected]> [["日","29",false],["一","30",false],["二","",true]]'
+		in compact
+	)
 	assert f'<choices type={kind} name="grade" table_row="Writing"' in compact
 	assert '["Low","0",false]' in compact and '["Medium","1",true]' in compact and '["High","2",false]' in compact
 	assert len(compact) < len(original)

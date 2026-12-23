@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 from dataclasses import dataclass
-from typing import Any, TypeVar, overload
+from typing import Any, TypeVar, get_args, get_origin, overload
 
 import httpx
 from openai import (
@@ -24,6 +26,11 @@ from browser_use.llm.exceptions import ModelOutputFormatError, ModelProviderErro
 from browser_use.llm.messages import BaseMessage
 from browser_use.llm.schema import SchemaOptimizer
 from browser_use.llm.views import ChatInvokeCompletion, ChatInvokeUsage
+
+logger = logging.getLogger(__name__)
+
+_NEXT_JSON_KEY_RE = re.compile(r',\s*"[A-Za-z_][A-Za-z0-9_]*"\s*:')
+_TRAILING_CLOSERS_RE = re.compile(r'^[\s\]\}]+$')
 
 T = TypeVar('T', bound=BaseModel)
 
@@ -113,7 +120,168 @@ class ChatDeepSeek(BaseChatModel):
 		return common
 
 	@staticmethod
-	def _salvage_json_output(content: str, output_format: type[T]) -> T | None:
+	def _unwrap_model_class(annotation: Any) -> type[BaseModel] | None:
+		if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+			return annotation
+		for arg in get_args(annotation):
+			if isinstance(arg, type) and issubclass(arg, BaseModel):
+				return arg
+		return None
+
+	@classmethod
+	def _collect_model_classes(cls, annotation: Any) -> list[type[BaseModel]]:
+		if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+			if 'root' in annotation.model_fields and len(annotation.model_fields) == 1:
+				return cls._collect_model_classes(annotation.model_fields['root'].annotation)
+			return [annotation]
+		models: list[type[BaseModel]] = []
+		for arg in get_args(annotation):
+			models.extend(cls._collect_model_classes(arg))
+		return models
+
+	@classmethod
+	def _extract_action_param_models(cls, output_format: type[BaseModel]) -> dict[str, type[BaseModel]]:
+		action_field = output_format.model_fields.get('action')
+		if action_field is None:
+			return {}
+		ann = action_field.annotation
+		elem = get_args(ann)[0] if get_origin(ann) in (list, tuple) and get_args(ann) else ann
+		action_models = cls._collect_model_classes(elem)
+		out: dict[str, type[BaseModel]] = {}
+		for model_cls in action_models:
+			for name, field_info in model_cls.model_fields.items():
+				param_cls = cls._unwrap_model_class(field_info.annotation)
+				if param_cls is not None:
+					out[name] = param_cls
+		return out
+
+	@staticmethod
+	def _repair_json_dict(raw_args: str) -> dict[str, Any] | None:
+		"""Recover dict payloads with stray trailing brackets, empty `: ,` nulls, or unquoted string values."""
+		text = raw_args.strip()
+		if not text.startswith('{'):
+			return None
+		decoder = json.JSONDecoder()
+		# Layer 1: valid JSON object followed only by stray closing brackets/whitespace (e.g. `...]}`).
+		try:
+			parsed, end = decoder.raw_decode(text, 0)
+			if isinstance(parsed, dict) and (end == len(text) or _TRAILING_CLOSERS_RE.match(text[end:])):
+				return parsed
+		except json.JSONDecodeError:
+			pass
+
+		# Layer 2: missing null (`"start_url": ,`) or unquoted string value (`"review_note": some text, "k": null`).
+		candidate = text
+		for _ in range(6):
+			try:
+				parsed, end = decoder.raw_decode(candidate, 0)
+				if isinstance(parsed, dict) and (end == len(candidate) or _TRAILING_CLOSERS_RE.match(candidate[end:])):
+					return parsed
+				return None
+			except json.JSONDecodeError as err:
+				pos = err.pos
+				if err.msg != 'Expecting value' or pos <= 0 or pos >= len(candidate):
+					return None
+				# Must immediately follow a JSON object key colon `":`
+				before = candidate[:pos].rstrip()
+				if not before.endswith(':'):
+					return None
+				head = candidate[pos:]
+				# Case 2a: omitted null before `,` or `}` (e.g. `"start_url": ,`)
+				if head[0] in ',}':
+					candidate = candidate[:pos] + 'null' + candidate[pos:]
+					continue
+				# Case 2b: unquoted string literal value
+				if head[0] in '{["-0123456789' or head.startswith(('true', 'false', 'null')):
+					return None
+				next_key = _NEXT_JSON_KEY_RE.search(candidate, pos)
+				if next_key is not None:
+					val_end = next_key.start()
+				else:
+					close_brace = candidate.rfind('}')
+					if close_brace <= pos:
+						return None
+					val_end = close_brace
+				raw_val = candidate[pos:val_end].strip()
+				if not raw_val:
+					return None
+				candidate = candidate[:pos] + json.dumps(raw_val, ensure_ascii=False) + candidate[val_end:]
+		return None
+
+	@classmethod
+	def _normalize_flat_action_dict(cls, parsed: dict[str, Any], output_format: type[T]) -> T | None:
+		"""Wrap a flattened single-action dict into `{"action": [{action_name: payload}]}` when unambiguous."""
+		if not parsed or 'action' in parsed or 'action' not in output_format.model_fields:
+			return None
+		action_map = cls._extract_action_param_models(output_format)
+		if not action_map:
+			return None
+		meta_fields = set(output_format.model_fields.keys()) - {'action'}
+
+		# Case 1: unwrapped single action key like `{"delegate_subgoal": {...}}`
+		non_meta = {k: v for k, v in parsed.items() if k not in meta_fields}
+		if len(non_meta) == 1:
+			only_key, only_val = next(iter(non_meta.items()))
+			if only_key in action_map and isinstance(only_val, dict):
+				top_meta = {k: v for k, v in parsed.items() if k in meta_fields}
+				try:
+					return output_format.model_validate({**top_meta, 'action': [{only_key: only_val}]})
+				except ValidationError:
+					pass
+
+		# Case 2: flattened inner action fields like `{"objective": ..., "completion": ...}`
+		matches: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+		for action_name, param_cls in action_map.items():
+			param_fields = set(param_cls.model_fields.keys())
+			required_fields = {k for k, f in param_cls.model_fields.items() if f.is_required()}
+			top_meta = {k: v for k, v in parsed.items() if k in meta_fields and k not in param_fields}
+			payload = {k: v for k, v in parsed.items() if k not in top_meta}
+			payload_keys = set(payload.keys())
+			if not payload_keys or not (payload_keys <= param_fields):
+				continue
+			missing_required = required_fields - payload_keys
+			if not missing_required:
+				matches.append((action_name, top_meta, payload))
+			elif (
+				action_name == 'delegate_subgoal'
+				and missing_required == {'reason'}
+				and isinstance(payload.get('objective'), str)
+				and payload['objective'].strip()
+				and isinstance(payload.get('completion'), str)
+				and payload['completion'].strip()
+			):
+				fallback_reason = str(payload.get('review_note') or payload['objective']).strip()[:120]
+				matches.append((action_name, top_meta, {**payload, 'reason': fallback_reason}))
+
+		if len(matches) != 1:
+			return None
+		action_name, top_meta, payload = matches[0]
+		try:
+			return output_format.model_validate({**top_meta, 'action': [{action_name: payload}]})
+		except ValidationError:
+			return None
+
+	@classmethod
+	def _salvage_tool_arguments(cls, raw_args: Any, output_format: type[T]) -> T | None:
+		parsed: dict[str, Any] | None = None
+		if isinstance(raw_args, dict):
+			parsed = raw_args
+		elif isinstance(raw_args, str):
+			try:
+				loaded = json.loads(raw_args)
+				if isinstance(loaded, dict):
+					parsed = loaded
+			except json.JSONDecodeError:
+				parsed = cls._repair_json_dict(raw_args)
+		if not isinstance(parsed, dict):
+			return None
+		try:
+			return output_format.model_validate(parsed)
+		except ValidationError:
+			return cls._normalize_flat_action_dict(parsed, output_format)
+
+	@classmethod
+	def _salvage_json_output(cls, content: str, output_format: type[T]) -> T | None:
 		decoder = json.JSONDecoder()
 		pos = 0
 		while (start := content.find('{', pos)) != -1:
@@ -126,7 +294,9 @@ class ChatDeepSeek(BaseChatModel):
 				try:
 					return output_format.model_validate(parsed)
 				except ValidationError:
-					pass
+					normalized = cls._normalize_flat_action_dict(parsed, output_format)
+					if normalized is not None:
+						return normalized
 			pos = max(start + 1, end)
 		return None
 
@@ -254,13 +424,22 @@ class ChatDeepSeek(BaseChatModel):
 				except (json.JSONDecodeError, ValidationError) as e:
 					if output_format is None:
 						raise
-					raise ModelOutputFormatError(
-						str(e),
-						model=self.name,
-						raw_text=raw_args,
-						finish_reason=getattr(resp.choices[0], 'finish_reason', None),
-						usage=self._get_usage(resp),
-					) from e
+					salvaged = self._salvage_tool_arguments(raw_args, output_format)
+					if salvaged is not None:
+						logger.warning(
+							'Salvaged malformed DeepSeek tool_calls arguments for %s (%s)',
+							output_format.__name__,
+							type(e).__name__,
+						)
+						completion = salvaged
+					else:
+						raise ModelOutputFormatError(
+							str(e),
+							model=self.name,
+							raw_text=raw_args,
+							finish_reason=getattr(resp.choices[0], 'finish_reason', None),
+							usage=self._get_usage(resp),
+						) from e
 				return ChatInvokeCompletion(
 					completion=completion,
 					usage=self._get_usage(resp),

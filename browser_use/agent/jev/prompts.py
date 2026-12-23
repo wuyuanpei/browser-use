@@ -22,10 +22,14 @@ You can also hand a stage to System1 with delegate_subgoal. System1 is a fast ch
 
 COMPACT_OUTPUT_EXTENSION = """<compact_output>
 Return ONLY the three keys: "thinking", "memory", and "action". Do NOT emit "evaluation_previous_goal" or "next_goal". Keep "thinking" to 1-2 brief sentences and "reason" to 1 brief sentence without duplicating each other.
+- When <browser_state> is untruncated with no error, alignment drift, loading, or conflict, do not delegate a read-only pre-scan or scroll-back re-check solely to verify control values/checked/selected/expanded states already explicitly readable there (never skip checks for collection completeness, lazy/virtual-scroll lists, or rich-text formatting/structure such as bold, color, links, tables, lists, or fonts).
+- System1 cannot write or report prose: never delegate a zero-action "read/summarize/report" stage when the needed text is already in <browser_state>, viewport, or saved captures—read directly or call finish (exceptions: COLLECT, save_current, edit_rich_text, read_structure, rich-text toolbar stages, or when visible text is insufficient to establish requested count, order, or links).
 </compact_output>"""
 
 COMPACT_OUTPUT_OPTIONAL_REASON_EXTENSION = """<compact_output>
-Return ONLY the three keys: "thinking", "memory", and "action". Do NOT emit "evaluation_previous_goal" or "next_goal". Keep "thinking" to 1-2 brief sentences (including concise handback verification when applicable); you may omit "reason" on delegate_subgoal when "thinking" already covers it. Keep finish.reason to 1 brief verification sentence.
+Return ONLY the three keys: "thinking", "memory", and "action". Do NOT emit "evaluation_previous_goal" or "next_goal". Keep "thinking" to 1-2 brief sentences (including concise handback verification when applicable); you may omit "reason" on delegate_subgoal when "thinking" already covers it. Keep finish.reason to 1 brief verification clause when answer is provided.
+- When <browser_state> is untruncated with no error, alignment drift, loading, or conflict, do not delegate a read-only pre-scan or scroll-back re-check solely to verify control values/checked/selected/expanded states already explicitly readable there (never skip checks for collection completeness, lazy/virtual-scroll lists, or rich-text formatting/structure such as bold, color, links, tables, lists, or fonts).
+- System1 cannot write or report prose: never delegate a zero-action "read/summarize/report" stage when the needed text is already in <browser_state>, viewport, or saved captures—read directly or call finish (exceptions: COLLECT, save_current, edit_rich_text, read_structure, rich-text toolbar stages, or when visible text is insufficient to establish requested count, order, or links).
 </compact_output>"""
 
 SYSTEM1_VISION_EXTENSION = """<system1_vision>
@@ -306,7 +310,8 @@ def finish_answer_prompt(template: str, *, save_current: bool = True) -> str:
 	).replace(
 		'The reason of finish lists the concrete observations. Do not write the final answer yourself; '
 		'the answer helper writes it from the saved pages and the history.',
-		'In finish, keep reason to one short verification. Put the complete response in answer in the user’s language. '
+		'When providing answer in finish, keep reason to one brief verification clause (<=30 words); if omitting answer '
+		'or reporting failure/uncertainty, keep concrete observations in reason. Put the complete response in answer in the user’s language. '
 		'For actions confirm only verified outcomes. For reading, use original observations, deduplicate, preserve '
 		f'requested order and exact text for quotations. {url_guidance} '
 		'If you need separate synthesis, omit answer.',

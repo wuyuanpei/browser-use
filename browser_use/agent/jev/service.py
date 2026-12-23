@@ -513,6 +513,7 @@ class JevExecutor:
 		self._legacy_finish_page: tuple[int, tuple[str, str]] | None = None
 		self._failed_finish_basis: _FinishSaveBasis | None = None
 		self._progress_urls: set[str] = set()
+		self._seen_progress_states: set[str] = set()
 		self._stalled_pages: dict[str, tuple[int, str]] = {}
 		self._no_progress_runs = 0
 		self._planner_page_action = False
@@ -662,6 +663,7 @@ class JevExecutor:
 		self._failed_finish_basis = None
 		self._planner_actions.clear()
 		self._progress_urls.clear()
+		self._seen_progress_states.clear()
 		self._stalled_pages.clear()
 		self._no_progress_runs = 0
 		self._last_delegate_navigated = False
@@ -1767,12 +1769,15 @@ class JevExecutor:
 		elif handback and self.planner_context and self.planner_context.reminders:
 			messages.append(UserMessage(content='\n'.join(self.planner_context.reminders)))
 		if self._no_progress_runs >= 3:
+			screenshot_hint = (
+				'set screenshot_required=true if layout is ambiguous, ' if self.settings.screenshot_policy == 'smart' else ''
+			)
 			messages.append(
 				UserMessage(
 					content=(
-						'<stagnation_decision_point>The last three delegated stages made no substantive progress. '
-						'Choose a different route or URL, set screenshot_required=true if layout is ambiguous, or finish '
-						'with the available evidence and any missing requirements.</stagnation_decision_point>'
+						f'<stagnation_decision_point>The last {self._no_progress_runs} delegated stages made no substantive progress. '
+						f'Choose a different route or URL, {screenshot_hint}or finish with the available evidence and any missing '
+						'requirements.</stagnation_decision_point>'
 					)
 				)
 			)
@@ -1817,26 +1822,47 @@ class JevExecutor:
 		)
 		run.status = 'handed_back'
 		run.handback = result
+		progress: bool | None = None
+		progress_reason: str | None = None
 		if obs is not None and obs.url and not obs.state_error:
 			url = rules.document_key(obs.url)
 			new_lines = set(state.progress_lines('\n'.join(run.new_text))) - set(
 				state.progress_lines('\n'.join(run.start_lines or []))
 			)
-			progress = (
-				url not in self._progress_urls
-				or len(new_lines) >= 2
-				or (
-					run.start_editor_format is not None
-					and state.normalize_editor_format(obs.editor_format or '')
-					!= state.normalize_editor_format(run.start_editor_format)
-				)
-				or any(
-					a.status == 'executed_ok'
-					and ((a.operation == 'COLLECT' and a.capture_saved) or a.field_value_changed is True)
-					for a in run.executed_actions
-				)
-			)
+			final_state = self._progress_state_key if obs is self.last_observation else state.progress_state_key(obs)
+			if url not in self._progress_urls:
+				progress_reason = 'url_new'
+			elif len(new_lines) >= 2:
+				progress_reason = 'new_text'
+			elif (
+				run.start_editor_format is not None
+				and state.normalize_editor_format(obs.editor_format or '')
+				!= state.normalize_editor_format(run.start_editor_format)
+			):
+				progress_reason = 'editor_format'
+			elif any(a.status == 'executed_ok' and a.operation == 'COLLECT' and a.capture_saved for a in run.executed_actions):
+				progress_reason = 'collect_saved'
+			elif any(a.status == 'executed_ok' and a.field_value_changed is True for a in run.executed_actions):
+				progress_reason = 'field_value_changed'
+			elif (
+				final_state is not None
+				and run.start_progress_state is not None
+				and final_state != run.start_progress_state
+				and final_state not in self._seen_progress_states
+				and any(a.status == 'executed_ok' for a in run.executed_actions)
+			):
+				progress_reason = 'state_progress'
+			progress = progress_reason is not None
 			self._progress_urls.add(url)
+			if run.start_progress_state is not None:
+				self._seen_progress_states.add(run.start_progress_state)
+			if final_state is not None:
+				self._seen_progress_states.add(final_state)
+			for action in run.executed_actions:
+				if action.progress_before is not None:
+					self._seen_progress_states.add(action.progress_before)
+				if action.progress_after is not None:
+					self._seen_progress_states.add(action.progress_after)
 			if progress:
 				self._no_progress_runs = 0
 				self._stalled_pages.pop(url, None)
@@ -1849,6 +1875,7 @@ class JevExecutor:
 			self.step,
 			run_id=run.id,
 			**result.model_dump(exclude={'step', 'reverted_inputs'}),
+			**({'progress': progress, 'progress_reason': progress_reason} if progress is not None else {}),
 			**({'reverted_inputs': reverted_inputs} if reverted_inputs else {}),
 			**({'observed_navigation': navigation} if navigation else {}),
 			actions_used=len(run.executed_actions),
@@ -2909,6 +2936,8 @@ class JevExecutor:
 				context.latest_new_text = (self.step, set(run.new_text) - before)
 			if run.start_editor_format is None and not run.executed_actions:
 				run.start_editor_format = obs.editor_format or ''
+			if run.start_progress_state is None and not run.executed_actions:
+				run.start_progress_state = self._progress_state_key
 		if not obs.state_error and key not in self._seen_evidence:
 			self._seen_evidence.add(key)
 			run.new_evidence = True

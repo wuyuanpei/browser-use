@@ -689,6 +689,7 @@ class SubgoalRun(JevModel):
 	actions: list[ActionRecord] = Field(default_factory=list)
 	start_lines: list[str] | None = Field(default=None, exclude=True)
 	start_editor_format: str | None = Field(default=None, exclude=True)
+	start_progress_state: str | None = Field(default=None, exclude=True)
 	new_text: list[str] = Field(default_factory=list)
 	applied: bool = False  # any applied action in this run
 	no_effect_streak: int = 0

@@ -1356,7 +1356,10 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				from browser_use.agent.jev.components import planner_hints
 
 				pending_state_kwargs['component_hints'] = planner_hints(
-					self._jev.component_facts, self._jev.covered_fields, compact_rows=self._jev.input_views.compact_rows
+					self._jev.component_facts,
+					self._jev.covered_fields,
+					compact_rows=self._jev.input_views.compact_rows,
+					purify=self._jev.input_views.purify_planner_dom,
 				)
 			if self._jev is not None:
 				pending_state_kwargs['compact_jev_history'] = self._jev.planner_context.history

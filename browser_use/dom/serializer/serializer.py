@@ -52,6 +52,9 @@ class ComponentRendering:
 	hints: dict[int, str]
 	covered: dict[int, str]
 	render_row: Callable[[SimplifiedNode, list[str]], str | None] | None = None
+	keep_indices: bool = False
+	preserve_href: bool = False
+	purify: bool = False
 
 
 class DOMTreeSerializer:
@@ -1157,9 +1160,28 @@ class DOMTreeSerializer:
 				if node.is_interactive:
 					assert node.selector_index is not None
 					new_prefix = '*' if node.is_new else ''
-					line += new_prefix if component_hints is not None else f'{new_prefix}[{node.selector_index}]'
+					line += (
+						new_prefix
+						if component_hints is not None and not component_hints.keep_indices
+						else f'{new_prefix}[{node.selector_index}]'
+					)
 				line += '<svg'
-				attributes_html_str = DOMTreeSerializer._build_attributes_string(node.original_node, include_attributes, '')
+				attributes_html_str = DOMTreeSerializer._build_attributes_string(
+					node.original_node,
+					include_attributes,
+					'',
+					preserve_href=bool(component_hints and component_hints.preserve_href),
+					purify=bool(component_hints and component_hints.purify and not component_hints.keep_indices),
+				)
+				if (
+					component_hints is not None
+					and component_hints.purify
+					and not component_hints.keep_indices
+					and not node.is_interactive
+					and not shadow_prefix
+					and not attributes_html_str
+				):
+					return ''
 				if attributes_html_str:
 					line += f' {attributes_html_str}'
 				line += '>' if component_hints is not None else ' /> <!-- SVG content collapsed -->'
@@ -1181,7 +1203,11 @@ class DOMTreeSerializer:
 				# Build attributes string with compound component info
 				text_content = ''
 				attributes_html_str = DOMTreeSerializer._build_attributes_string(
-					node.original_node, include_attributes, text_content
+					node.original_node,
+					include_attributes,
+					text_content,
+					preserve_href=bool(component_hints and component_hints.preserve_href),
+					purify=bool(component_hints and component_hints.purify and not component_hints.keep_indices),
 				)
 				if node.is_interactive:
 					image_context = DOMTreeSerializer._get_child_image_context(node, include_image_src=include_image_src)
@@ -1256,14 +1282,16 @@ class DOMTreeSerializer:
 					line = f'{depth_str}{shadow_prefix}<{node.original_node.tag_name}'
 
 				if component_hints is not None:
-					# The isolated planner cannot issue indexed actions. Keep structure and scroll/iframe markers.
+					# The isolated planner normally omits indices, except when indexed skill tools are active.
 					if node.is_interactive:
-						prefix = '|scroll element|' if should_show_scroll else ''
-						line = f'{depth_str}{shadow_prefix}{new_prefix}{prefix}<{node.original_node.tag_name}'
+						if not component_hints.keep_indices:
+							prefix = '|scroll element|' if should_show_scroll else ''
+							line = f'{depth_str}{shadow_prefix}{new_prefix}{prefix}<{node.original_node.tag_name}'
 						if node.selector_index is not None and (hint := component_hints.hints.get(node.selector_index)):
 							attributes_html_str = f'{attributes_html_str} {hint}'.strip()
 					if (
-						not attributes_html_str
+						not (component_hints.keep_indices and node.is_interactive)
+						and not attributes_html_str
 						and not should_show_scroll
 						and not is_any_scrollable
 						and not shadow_prefix
@@ -1379,7 +1407,14 @@ class DOMTreeSerializer:
 		return result
 
 	@staticmethod
-	def _build_attributes_string(node: EnhancedDOMTreeNode, include_attributes: list[str], text: str) -> str:
+	def _build_attributes_string(
+		node: EnhancedDOMTreeNode,
+		include_attributes: list[str],
+		text: str,
+		*,
+		preserve_href: bool = False,
+		purify: bool = False,
+	) -> str:
 		"""Build the attributes string for an element."""
 		attributes_to_include = {}
 
@@ -1568,6 +1603,12 @@ class DOMTreeSerializer:
 		if 'expanded' in attributes_to_include and 'aria-expanded' in attributes_to_include:
 			del attributes_to_include['aria-expanded']
 
+		if purify:
+			if attributes_to_include.get('autocomplete', '').lower() == 'off':
+				del attributes_to_include['autocomplete']
+			if attributes_to_include.get('aria-autocomplete', '').lower() == 'none':
+				del attributes_to_include['aria-autocomplete']
+
 		attrs_to_remove_if_text_matches = ['aria-label', 'placeholder', 'title']
 		for attr in attrs_to_remove_if_text_matches:
 			if attributes_to_include.get(attr) and attributes_to_include.get(attr, '').strip().lower() == text.strip().lower():
@@ -1579,7 +1620,7 @@ class DOMTreeSerializer:
 			# Format attributes, wrapping empty values in quotes for clarity
 			formatted_attrs = []
 			for key, value in attributes_to_include.items():
-				capped_value = cap_text_length(value, 100)
+				capped_value = value if (preserve_href and key == 'href') else cap_text_length(value, 100)
 				# Show empty values as key='' instead of key=
 				if not capped_value:
 					formatted_attrs.append(f"{key}=''")

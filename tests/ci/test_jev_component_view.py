@@ -33,6 +33,7 @@ async def test_agent_component_modes(monkeypatch, tmp_path, mode, backend, view,
 
 	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_CONTEXT', raising=False)
 	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_ROWS', raising=False)
+	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', raising=False)
 	if view is None:
 		monkeypatch.delenv('BROWSER_USE_JEV_COMPONENT_VIEW', raising=False)
 	else:
@@ -47,7 +48,9 @@ async def test_agent_component_modes(monkeypatch, tmp_path, mode, backend, view,
 	agent = Agent(task='Check the form', llm=create_mock_llm(), jev=settings)
 	assert agent._jev is not None
 	try:
-		assert agent._jev.input_views == components.InputViews(planner=planner, jev=jev, compact_rows=planner)
+		assert agent._jev.input_views == components.InputViews(
+			planner=planner, jev=jev, compact_rows=planner, purify_planner_dom=planner
+		)
 		assert agent._jev.planner_context.layout is planner
 		assert ('an indented tree of page components' in str(agent._message_manager.system_prompt.content)) is planner
 	finally:
@@ -294,6 +297,50 @@ def test_grid_with_explicit_columns_preserves_dates_and_rejects_ambiguity():
 	assert components._compact_row(row, blocks) is None
 
 
+def test_grid_row_preserves_table_row_and_empty_cells_and_rejects_extra_evidence():
+	nodes = [SimplifiedNode(original_node=_make_node(node_id=i, tag_name='td'), children=[]) for i in range(4)]
+	row = SimplifiedNode(original_node=_make_node(node_id=9, tag_name='tr'), children=nodes)
+	# ElementUI-style calendar row: first cell omits table_row, remaining cells share table_row="6", some cells empty.
+	calendar_blocks = [
+		'<td selected=false>\n\t<div table_column="日">\n\t\t<span table_column="日">',
+		'<td selected=false>\n\t<div table_row="6" table_column="一">\n\t\t<span table_row="6" table_column="一">',
+		'<td selected=false>\n\t<div table_row="6" table_column="二">\n\t\t<span table_row="6" table_column="二">\n\t\t\t8',
+		'<td selected=true>\n\t<div table_row="6" table_column="三">\n\t\t<span table_row="6" table_column="三">\n\t\t\t9',
+	]
+	expected = (
+		'<grid-cells table_row="6" fields=[column,text,selected]> '
+		'[["日","",false],["一","",false],["二","8",false],["三","9",true]]'
+	)
+	assert components._compact_row(row, calendar_blocks) == expected
+
+	# Mismatched table_row between div and span must fall back.
+	mismatched_inner = [
+		*calendar_blocks[:3],
+		'<td selected=true>\n\t<div table_row="6" table_column="三">\n\t\t<span table_row="7" table_column="三">\n\t\t\t9',
+	]
+	assert components._compact_row(row, mismatched_inner) is None
+
+	# Conflicting table_row across columns must fall back.
+	conflicting_rows = [
+		*calendar_blocks[:3],
+		'<td selected=true>\n\t<div table_row="7" table_column="三">\n\t\t<span table_row="7" table_column="三">\n\t\t\t9',
+	]
+	assert components._compact_row(row, conflicting_rows) is None
+
+	# Extra attribute on td or nested control inside span must fall back.
+	extra_attr = [
+		*calendar_blocks[:3],
+		'<td selected=true disabled=true>\n\t<div table_row="6" table_column="三">\n\t\t<span table_row="6" table_column="三">\n\t\t\t9',
+	]
+	assert components._compact_row(row, extra_attr) is None
+
+	nested_control = [
+		*calendar_blocks[:3],
+		'<td selected=true>\n\t<div table_row="6" table_column="三">\n\t\t<span table_row="6" table_column="三">\n\t\t\t<button>\n\t\t\t\t9',
+	]
+	assert components._compact_row(row, nested_control) is None
+
+
 @pytest.mark.parametrize('kind', ['radio', 'checkbox'])
 async def test_planner_rows_preserve_explicit_states_and_fall_back(jev_browser, httpserver, kind):
 	from browser_use.agent.jev import state
@@ -326,16 +373,15 @@ async def test_planner_rows_preserve_explicit_states_and_fall_back(jev_browser, 
 		return original, compact
 
 	original, compact = await views()
-	# The original perception pipeline produces row hints for the date grid. Do not discard them.
+	# Preserve row hints without discarding them when compacting both date grids and choice matrices.
 	assert 'table_row="29"' in original and 'table_row="Writing"' in original
 	assert '<grid-cells' not in original and '<choices' not in original
-	assert '<grid-cells' not in compact
-	assert compact.split('Writing')[0] == original.split('Writing')[0]
+	assert '<grid-cells table_row="29" fields=[column,text,selected]> [["日","29",false],["一","30",false],["二","",true]]' in compact
 	assert f'<choices type={kind} name="grade" table_row="Writing"' in compact
 	assert '["Low","0",false]' in compact and '["Medium","1",true]' in compact and '["High","2",false]' in compact
 	assert len(compact) < len(original)
 
-	# A partially hidden grid or a control with extra evidence cannot use the plain row encoding.
+	# A partially hidden grid (missing table_column) or a control with extra evidence must fall back to the ordinary tree.
 	await browser_eval(
 		jev_browser,
 		"""(() => {
@@ -474,3 +520,106 @@ async def test_wire_and_structured_click_review(jev_browser, httpserver, tmp_pat
 		assert len(executor.task_actions) == (0 if abstain else 1)
 	finally:
 		await close_driver(agent)
+
+
+def test_planner_dom_purify_switch_defaults_on(monkeypatch):
+	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', raising=False)
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'both')
+	assert components.InputViews.configured(True).purify_planner_dom
+	monkeypatch.setenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', 'off')
+	assert not components.InputViews.configured(True).purify_planner_dom
+	monkeypatch.setenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', 'on')
+	assert components.InputViews.configured(True).purify_planner_dom
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'jev')
+	assert not components.InputViews.configured(True).purify_planner_dom
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'both')
+	monkeypatch.setenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', 'invalid')
+	with pytest.raises(ValueError, match='BROWSER_USE_JEV_PLANNER_DOM_PURIFY'):
+		components.InputViews.configured(True)
+
+
+def test_planner_dom_purify_drops_only_conservative_noise_and_keeps_semantics():
+	long_href = 'https://example.org/articles/' + 'a' * 120 + '?token=keep_full_url'
+	deco_svg = SimplifiedNode(original_node=_make_node(node_id=10, tag_name='svg'), children=[])
+	icon_btn_svg = SimplifiedNode(
+		original_node=_make_node(node_id=11, tag_name='svg'), children=[], is_interactive=True, selector_index=11
+	)
+	labeled_svg = SimplifiedNode(
+		original_node=_make_node(node_id=12, tag_name='svg', attributes={'aria-label': 'Close'}), children=[]
+	)
+	link_node = SimplifiedNode(
+		original_node=_make_node(node_id=13, tag_name='a', attributes={'href': long_href}),
+		children=[],
+		is_interactive=True,
+		selector_index=13,
+	)
+	noise_input = SimplifiedNode(
+		original_node=_make_node(
+			node_id=20,
+			tag_name='input',
+			attributes={
+				'type': 'text',
+				'autocomplete': 'off',
+				'aria-autocomplete': 'none',
+				'maxlength': '6',
+				'placeholder': 'Code',
+			},
+		),
+		children=[],
+		is_interactive=True,
+		selector_index=20,
+		is_shadow_host=True,
+	)
+	semantic_input = SimplifiedNode(
+		original_node=_make_node(
+			node_id=21,
+			tag_name='input',
+			attributes={
+				'type': 'text',
+				'autocomplete': 'one-time-code',
+				'aria-autocomplete': 'list',
+				'title': 'Verification code',
+			},
+		),
+		children=[],
+		is_interactive=True,
+		selector_index=21,
+	)
+	root = SimplifiedNode(
+		original_node=_make_node(node_id=1, tag_name='div'),
+		children=[deco_svg, icon_btn_svg, labeled_svg, link_node, noise_input, semantic_input],
+	)
+	dom = SerializedDOMState(_root=root, selector_map={})
+	facts = {
+		20: {'field_hint': 'el-id-3142-18', 'group': 'Dates'},
+		21: {'field_hint': 'search-query'},
+	}
+
+	unpurified = components.planner_dom(dom, None, False, components.planner_hints(facts, purify=False))
+	purified = components.planner_dom(dom, None, False, components.planner_hints(facts, purify=True))
+	indexed = components.planner_dom(dom, None, False, components.planner_hints(facts, keep_indices=True, purify=True))
+	preserved_href = components.planner_dom(
+		dom, ['href'], False, components.planner_hints(facts, preserve_href=True, purify=False)
+	)
+
+	assert unpurified.count('<svg>') == 2
+	assert 'autocomplete=off' in unpurified and 'aria-autocomplete=none' in unpurified
+	assert 'field_hint="el-id-3142-18"' in unpurified
+
+	assert purified.count('<svg>') == 1
+	assert '<svg aria-label=Close>' in purified
+	assert 'autocomplete=off' not in purified
+	assert 'aria-autocomplete=none' not in purified
+	assert 'field_hint="el-id-3142-18"' not in purified
+	assert 'group="Dates"' in purified
+	assert 'field_hint="search-query"' in purified
+	assert 'maxlength=6' in purified
+	assert '|SHADOW(open)|' in purified
+	assert 'autocomplete=one-time-code' in purified
+	assert 'aria-autocomplete=list' in purified
+	assert 'title=Verification code' in purified
+
+	# keep_indices=True disables purification and preserves element indices.
+	assert '[11]<svg>' in indexed and 'autocomplete=off' in indexed and 'field_hint="el-id-3142-18"' in indexed
+	# preserve_href=True keeps untruncated href values.
+	assert long_href in preserved_href

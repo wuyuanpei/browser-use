@@ -20,8 +20,8 @@ COLLECT_RULE = (
 	'For a truncated body, expand that item and save the newly revealed text.'
 )
 REVIEW_RULE = (
-	'STEP_DONE is only a request. Verify the completion condition against the current browser_state, '
-	'then write your verification first in the reason of your next action.'
+	'STEP_DONE is only a request. Verify completion against browser_state '
+	'and put a concise one-sentence verification in the next action reason.'
 )
 
 
@@ -58,6 +58,37 @@ class PlannerContext:
 		return '\n'.join([*([extension] if extension else []), *rules])
 
 
+_PROB_SUFFIX_RE = re.compile(r'\s*\(operation p=[^)]*\)\s*$')
+_ROUTINE_SYSTEM1_CLICK_RE = re.compile(r'^Result\nClicked [^\n]+$')
+_CLICK_PROTECTED_TERMS = (
+	'switched to',
+	'new tab',
+	'download',
+	'error',
+	'failed',
+	'alert',
+	'dialog',
+	'warning',
+	'not available',
+	'⚠',
+	'💡',
+)
+_ROUTINE_SYSTEM1_OTHER_RE = re.compile(
+	r"^Result\n(?:Typed '[^\n']*'|Scrolled (?:down|up) (?:the page )?(?:\d+(?:\.\d+)? pages|\d+px)|Waited for \d+(?:\.\d+)? seconds)$"
+)
+
+
+def _is_routine_system1_result(action_results: str | None) -> bool:
+	if not action_results:
+		return False
+	if _ROUTINE_SYSTEM1_OTHER_RE.fullmatch(action_results):
+		return True
+	if _ROUTINE_SYSTEM1_CLICK_RE.fullmatch(action_results):
+		lower = action_results.lower()
+		return not any(term in lower for term in _CLICK_PROTECTED_TERMS)
+	return False
+
+
 def delegation(item: HistoryItem) -> tuple[str, str] | None:
 	# Errors and system messages replace the regular fields in HistoryItem.to_string().
 	if item.error or item.system_message or not item.action_results:
@@ -69,9 +100,18 @@ def delegation(item: HistoryItem) -> tuple[str, str] | None:
 def compact_history(items: Iterable[HistoryItem]) -> Iterator[HistoryItem]:
 	visible: dict[str, str] = {}
 	for item in items:
-		if item.next_goal and (match := re.match(r'System1 (sg\d+): ', item.memory or '')):
-			if visible.get(match[1]) == item.next_goal:
-				item = item.model_copy(update={'next_goal': None})
+		if not item.error and not item.system_message and (match := re.match(r'System1 (sg\d+): ', item.memory or '')):
+			updates: dict[str, str | None] = {}
+			if item.next_goal and visible.get(match[1]) == item.next_goal:
+				updates['next_goal'] = None
+			if item.memory:
+				cleaned_mem = _PROB_SUFFIX_RE.sub('', item.memory)
+				if cleaned_mem != item.memory:
+					updates['memory'] = cleaned_mem
+			if _is_routine_system1_result(item.action_results):
+				updates['action_results'] = None
+			if updates:
+				item = item.model_copy(update=updates)
 		if entry := delegation(item):
 			visible[entry[0]] = entry[1]
 		yield item

@@ -2084,7 +2084,7 @@ class JevExecutor:
 		):
 			return ('wait_limit', f'System1 chose WAIT {CONSECUTIVE_WAIT_LIMIT + 1} times in a row.'), None
 		repeated: Stop = ('repeated_action', 'System1 was about to repeat the same action on an unchanged page a third time.')
-		if op != 'TYPE_TEXT':
+		if op not in ('TYPE_TEXT', 'WAIT'):
 			if self._repeat(run, obs, choice, None):
 				return repeated, None
 			if stop := self._loop_repeat(run, choice, None):

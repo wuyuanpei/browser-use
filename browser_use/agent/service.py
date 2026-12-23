@@ -2005,10 +2005,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			self.logger.warning(reason)
 			feedback = f'{reason} Return a valid JSON action matching the action schema.'
 			if self._isolated_jev() and 'action: missing' in reason:
-				feedback += (
-					' Keep your decision and parameters. Nest the parameters under the matching tool in the action array: '
-					'{"action":[{"delegate_subgoal":{...}}]} or {"action":[{"finish":{...}}]}.'
-				)
+				if self._jev is not None and self._jev.finish_only:
+					feedback += (
+						' Keep your decision and parameters. Nest the parameters under finish in the action array: '
+						'{"action":[{"finish":{...}}]}.'
+					)
+				else:
+					feedback += (
+						' Keep your decision and parameters. Nest the parameters under the matching tool in the action array: '
+						'{"action":[{"delegate_subgoal":{...}}]} or {"action":[{"finish":{...}}]}.'
+					)
 			messages = input_messages + [UserMessage(content=feedback)]
 
 		failure_action = (

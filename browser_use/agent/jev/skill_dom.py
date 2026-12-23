@@ -803,8 +803,10 @@ _READ_STRUCTURE_JS = (
 			try { ecs = win.getComputedStyle(el); } catch {}
 			nonEmptyNodes += 1;
 			const efw = ecs ? parseInt(ecs.fontWeight, 10) : NaN;
-			const b = Boolean((!isNaN(efw) && efw >= 600) || (ecs && ecs.fontWeight === 'bold') || el.closest('b, strong'));
-			const it = Boolean((ecs && (ecs.fontStyle === 'italic' || ecs.fontStyle === 'oblique')) || el.closest('i, em'));
+			const b = !isNaN(efw)
+				? efw >= 600
+				: Boolean((ecs && ecs.fontWeight === 'bold') || ((!ecs || ecs.fontWeight !== 'normal') && el.closest('b, strong')));
+			const it = (ecs && ecs.fontStyle) ? /^(italic|oblique)/i.test(ecs.fontStyle) : Boolean(el.closest('i, em'));
 			const edeco = ecs ? (ecs.textDecorationLine || ecs.textDecoration || '').toLowerCase() : '';
 			const u = Boolean(edeco.includes('underline') || el.closest('u'));
 			const st = Boolean(edeco.includes('line-through') || el.closest('s, del, strike'));

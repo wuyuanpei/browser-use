@@ -100,13 +100,23 @@ class ModelHelpers:
 		}
 
 	async def _call(
-		self, role: str, prompt: str, payload: dict, schema: type[M], attempt: int = 1, *, step: int | None = None
+		self,
+		role: str,
+		prompt: str,
+		payload: dict,
+		schema: type[M],
+		attempt: int = 1,
+		*,
+		step: int | None = None,
+		reject_truncated: bool = False,
 	) -> M:
 		messages = [SystemMessage(content=prompt), UserMessage(content=json.dumps(payload, ensure_ascii=False, allow_nan=False))]
 		kwargs: dict[str, Any] = {'output_format': schema, 'attempt': attempt}
 		if step is not None:
 			kwargs['step'] = step
 		response = await self.invoke(role, self.models[role], messages, **kwargs)
+		if reject_truncated and getattr(response, 'stop_reason', None) in ('length', 'max_tokens'):
+			raise ValueError(f'{role} response truncated at max_tokens')
 		if isinstance(response.completion, str):
 			return schema.model_validate_json(response.completion)
 		return schema.model_validate(response.completion)
@@ -209,7 +219,7 @@ class ModelHelpers:
 				)
 			for attempt in (1,) if single_attempt else (1, 2):
 				try:
-					response = await self._call('answer', prompt, payload, AnswerReply, attempt)
+					response = await self._call('answer', prompt, payload, AnswerReply, attempt, reject_truncated=True)
 					if not response.text.strip():
 						raise ValueError('Empty final answer')
 					return response.with_links(links) if links and not single_attempt else response.text

@@ -234,6 +234,58 @@ class EffectBasis:
 		return cls(document, _controls(obs, summary), _control_key(target, summary))
 
 
+_SCROLL_INTERACTIVE_ROLES = frozenset(
+	{
+		'link',
+		'textbox',
+		'combobox',
+		'searchbox',
+		'spinbutton',
+		'button',
+		'checkbox',
+		'radio',
+		'option',
+		'menuitem',
+		'tab',
+		'switch',
+		'listbox',
+		'slider',
+	}
+)
+_INPUT_ROLES = frozenset({'textbox', 'combobox', 'searchbox', 'spinbutton'})
+
+
+def _describe_control_diff(controls: dict[_Key, Candidate], other: dict[_Key, Candidate], *, is_scroll: bool) -> list[str]:
+	if not is_scroll:
+		seen_non_scroll: set[str] = set()
+		out: list[str] = []
+		for k, c in controls.items():
+			if k in other:
+				continue
+			text = c.element()[:120]
+			if text not in seen_non_scroll:
+				seen_non_scroll.add(text)
+				out.append(text)
+		return out
+	seen_scroll: set[tuple[str, str, str]] = set()
+	out = []
+	for k, c in controls.items():
+		if k in other:
+			continue
+		if c.role not in _SCROLL_INTERACTIVE_ROLES:
+			continue
+		name = (c.name or '').strip()
+		placeholder = (c.placeholder or '').strip()
+		if not name and not placeholder and c.role not in _INPUT_ROLES:
+			continue
+		sig = (c.role, name.lower(), placeholder.lower())
+		if sig in seen_scroll:
+			continue
+		seen_scroll.add(sig)
+		out.append(c.element()[:80])
+	return out
+
+
 def observed_effect(
 	record: ActionRecord,
 	before: EffectBasis | None,
@@ -264,12 +316,42 @@ def observed_effect(
 			effect['states'] = [_facts(old[key]), _facts(new[key])]
 		if old[key].name != new[key].name:
 			effect['label'] = [old[key].name, new[key].name]
-	for label, controls, other in [('appeared', new, old), ('left_view', old, new)]:
-		changed = [c.element()[:120] for key, c in controls.items() if key not in other]
+	is_scroll = record.operation in ('SCROLL_DOWN', 'SCROLL_UP')
+	diff_specs = [('appeared', new, old)] if is_scroll else [('appeared', new, old), ('left_view', old, new)]
+	for label, controls, other in diff_specs:
+		changed = _describe_control_diff(controls, other, is_scroll=is_scroll)
 		if changed:
 			effect[label] = changed[:3]
 			if len(changed) > 3:
 				effect[label + '_count'] = len(changed)
+	selected_others: list[str] = []
+	cleared_others: list[str] = []
+	appeared_selected: list[str] = []
+	for other_key, after_ctrl in new.items():
+		if other_key == key:
+			continue
+		before_ctrl = old.get(other_key)
+		if before_ctrl is not None:
+			old_on = any(before_ctrl.states.get(flag) is True for flag in ('checked', 'selected', 'pressed'))
+			new_on = any(after_ctrl.states.get(flag) is True for flag in ('checked', 'selected', 'pressed'))
+			if not old_on and new_on:
+				selected_others.append(after_ctrl.element()[:80])
+			elif old_on and not new_on:
+				cleared_others.append(after_ctrl.element()[:80])
+		elif not is_scroll and after_ctrl.role in ('checkbox', 'radio') and after_ctrl.states.get('checked') is True:
+			appeared_selected.append(after_ctrl.element()[:80])
+	if selected_others:
+		effect['other_selected'] = selected_others[:3]
+		if len(selected_others) > 3:
+			effect['other_selected_count'] = len(selected_others)
+	if cleared_others:
+		effect['other_cleared'] = cleared_others[:3]
+		if len(cleared_others) > 3:
+			effect['other_cleared_count'] = len(cleared_others)
+	if appeared_selected:
+		effect['appeared_selected'] = appeared_selected[:3]
+		if len(appeared_selected) > 3:
+			effect['appeared_selected_count'] = len(appeared_selected)
 	focus = [next((c.element()[:120] for c in values.values() if c.states.get('focused')), None) for values in (old, new)]
 	if focus[0] != focus[1]:
 		effect['focus'] = focus

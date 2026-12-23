@@ -147,6 +147,7 @@ class JevSettings(JevModel):
 	compact_planner_output: bool = True
 	planner_max_tokens: int | None = Field(default=2048, gt=0, le=32768)
 	trim_answer_dom: bool = False
+	compact_answer_dom: bool = False
 	record_latency_metrics: bool = True
 
 	@classmethod
@@ -163,6 +164,7 @@ class JevSettings(JevModel):
 			# Keep final_browser_observation in answer LLM payload when answer runs so below-the-fold
 			# rendered DOM facts remain verifiable alongside viewport-only captures/last_page.
 			'trim_answer_dom': False,
+			'compact_answer_dom': False,
 			'record_latency_metrics': True,
 		}
 
@@ -176,6 +178,7 @@ class JevSettings(JevModel):
 			'compact_planner_output': False,
 			'planner_max_tokens': None,
 			'trim_answer_dom': False,
+			'compact_answer_dom': False,
 			'record_latency_metrics': False,
 		}
 
@@ -775,6 +778,8 @@ class FinalBrowserObservation(JevModel):
 	target_id: str
 	source_document: float
 	dom_text: str
+	alignment_drift: dict[str, Any] | None = None
+	captured_at: float | None = None
 
 
 class System1Reply(JevModel):

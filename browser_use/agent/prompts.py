@@ -45,6 +45,8 @@ class SystemPrompt:
 		jev_execution_feedback: bool = False,
 		jev_formatted_input: bool = False,
 		jev_rich_source: bool = False,
+		jev_skills: bool = False,
+		jev_finish_answer: bool = False,
 	):
 		self.max_actions_per_step = max_actions_per_step
 		self.use_thinking = use_thinking
@@ -127,6 +129,14 @@ class SystemPrompt:
 			from browser_use.agent.jev.prompts import COMPACT_OUTPUT_EXTENSION
 
 			prompt += f'\n{COMPACT_OUTPUT_EXTENSION}'
+		if override_system_message is None and jev_mode == 'isolated' and jev_finish_answer:
+			from browser_use.agent.jev.prompts import finish_answer_prompt
+
+			prompt = finish_answer_prompt(prompt, save_current=jev_save_current)
+		if override_system_message is None and jev_mode == 'isolated' and jev_skills:
+			from browser_use.agent.jev.skill_runtime import planner_prompt
+
+			prompt = planner_prompt(prompt)
 
 		self.system_message = SystemMessage(content=prompt, cache=True)
 
@@ -212,6 +222,7 @@ class AgentMessagePrompt:
 		unavailable_skills_info: str | None = None,
 		plan_description: str | None = None,
 		include_image_src: bool = True,
+		task_skills: str | None = None,
 	):
 		self.browser_state: BrowserStateSummary = browser_state_summary
 		self.file_system: FileSystem | None = file_system
@@ -220,6 +231,7 @@ class AgentMessagePrompt:
 		self.task: str | None = task
 		self.include_attributes = include_attributes
 		self.include_image_src = include_image_src
+		self.task_skills = task_skills
 		self.step_info = step_info
 		self.page_filtered_actions: str | None = page_filtered_actions
 		self.max_clickable_elements_length: int = max_clickable_elements_length
@@ -514,7 +526,15 @@ Available tabs:
 			state_description = render_state(request, agent_state, browser_state)
 		else:
 			history = self.agent_history_description.strip('\n') if self.agent_history_description else ''
-			state_description = request + '<agent_history>\n' + history + '\n</agent_history>\n\n' + agent_state + browser_state
+			state_description = (
+				request
+				+ (f'<task_skills>\n{self.task_skills}\n</task_skills>\n' if self.task_skills else '')
+				+ '<agent_history>\n'
+				+ history
+				+ '\n</agent_history>\n\n'
+				+ agent_state
+				+ browser_state
+			)
 		# Only add read_state if it has content
 		read_state_description = self.read_state_description.strip('\n').strip() if self.read_state_description else ''
 		if read_state_description:

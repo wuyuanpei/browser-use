@@ -31,8 +31,24 @@ def test_opt_in_only(monkeypatch, tmp_path):
 	assert 'skill_load' not in baseline.tools.registry.registry.actions
 	assert 'selector' not in baseline._jev.usage_by_role()
 	monkeypatch.setenv('JEV_SKILLS', '1')
-	with pytest.raises(ValueError, match='aligned isolated'):
-		make_agent('Draft', [], JevSettings(jev_api_key='test', trace_path=tmp_path / 'trace.jsonl'))
+	legacy_skills = make_agent('Draft', [], JevSettings(jev_api_key='test', trace_path=tmp_path / 'trace_legacy.jsonl'))
+	assert legacy_skills._jev is not None
+	assert legacy_skills._jev.skills is not None
+	assert legacy_skills._jev.planner_context is None
+	assert 'skill_load' in legacy_skills.tools.registry.registry.actions
+	with pytest.raises(ValueError, match='isolated mode'):
+		make_agent(
+			'Draft',
+			[],
+			JevSettings(mode='collaborative', jev_api_key='test', trace_path=tmp_path / 'trace_collab.jsonl'),
+		)
+	with pytest.raises(ValueError, match='isolated mode'):
+		make_agent(
+			'Draft',
+			[],
+			JevSettings(jev_api_key='test', trace_path=tmp_path / 'trace_override.jsonl'),
+			override_system_message='custom',
+		)
 
 
 async def test_live_delegation_and_supplement(jev_browser, httpserver, tmp_path, monkeypatch):

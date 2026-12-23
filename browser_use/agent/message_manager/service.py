@@ -439,6 +439,7 @@ class MessageManager:
 		plan_description: str | None = None,  # Rendered plan for injection into agent state
 		skip_state_update: bool = False,
 		render_state: Callable[[str, str, str], str] | None = None,
+		task_skills: str | None = None,
 	) -> None:
 		"""Create single state message with all content"""
 
@@ -505,6 +506,7 @@ class MessageManager:
 			unavailable_skills_info=unavailable_skills_info,
 			plan_description=plan_description,
 			include_image_src=self.include_image_src,
+			task_skills=task_skills,
 		).get_user_message(effective_use_vision, render_state=render_state)
 
 		# Store state message text for history

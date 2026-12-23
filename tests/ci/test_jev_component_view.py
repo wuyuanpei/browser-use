@@ -519,9 +519,11 @@ async def test_wire_and_structured_click_review(jev_browser, httpserver, tmp_pat
 		await close_driver(agent)
 
 
-def test_planner_dom_purify_switch_defaults_off(monkeypatch):
+def test_planner_dom_purify_switch_defaults_on(monkeypatch):
 	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', raising=False)
 	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'both')
+	assert components.InputViews.configured(True).purify_planner_dom
+	monkeypatch.setenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', 'off')
 	assert not components.InputViews.configured(True).purify_planner_dom
 	monkeypatch.setenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', 'on')
 	assert components.InputViews.configured(True).purify_planner_dom

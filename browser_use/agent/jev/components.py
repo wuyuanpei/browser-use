@@ -34,7 +34,7 @@ class InputViews:
 		rows = os.getenv('BROWSER_USE_JEV_PLANNER_ROWS', 'on')
 		if rows not in ('off', 'on'):
 			raise ValueError('Invalid BROWSER_USE_JEV_PLANNER_ROWS')
-		purify = os.getenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', 'off').strip().lower()
+		purify = os.getenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', 'on').strip().lower()
 		if purify not in ('off', 'on'):
 			raise ValueError('Invalid BROWSER_USE_JEV_PLANNER_DOM_PURIFY')
 		return cls(

@@ -677,10 +677,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				isinstance(saved_system.content, str)
 				and (
 					saved_system.content.startswith('You are the planner of a browser agent.')
-					or (
-						self._jev.settings.mode == 'collaborative'
-						and saved_system.content.startswith('You are an AI agent')
-					)
+					or (self._jev.settings.mode == 'collaborative' and saved_system.content.startswith('You are an AI agent'))
 				)
 			)
 			if is_framework_prompt and (saved_system is None or saved_system.content != current_system.content):
@@ -1423,11 +1420,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 					if self._jev.skills and self._jev.skills.opening:
 						pending_state_kwargs['task_skills'] = self._jev.skills.opening
 			self._message_manager.create_state_messages(**pending_state_kwargs)
-			if (
-				self._jev is not None
-				and self._jev.planner_context is None
-				and self._jev._finish_evidence is not None
-			):
+			if self._jev is not None and self._jev.planner_context is None and self._jev._finish_evidence is not None:
 				self._jev.prepare_legacy_finish_evidence(self._message_manager.last_state_message_text)
 		input_messages = self._message_manager.get_messages()
 		self.logger.debug(
@@ -1451,6 +1444,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				f'LLM call timed out after {self.settings.llm_timeout} seconds. Keep your thinking and output short.'
 			)
 
+		self._preserve_planner_memory(model_output)
 		self.state.last_model_output = model_output
 
 		# Check again for paused/stopped state after getting model output
@@ -1461,6 +1455,30 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		# check again if Ctrl+C was pressed before we commit the output to history
 		await self._check_stop_or_pause()
+
+	def _preserve_planner_memory(self, model_output: AgentOutput) -> None:
+		"""Keep working memory intact when a salvaged non-finish Planner turn omits `memory`."""
+		if self._jev is None or not isinstance(model_output.action, list) or not model_output.action:
+			return
+		if isinstance(model_output.memory, str) and model_output.memory.strip():
+			return
+		if model_output.memory is not None and not isinstance(model_output.memory, str):
+			return
+		action_dicts = [a.model_dump(exclude_unset=True) for a in model_output.action if hasattr(a, 'model_dump')]
+		if not action_dicts or any('finish' in d or 'done' in d for d in action_dicts):
+			return
+		for item in reversed(self._message_manager.state.agent_history_items):
+			prev = item.memory.strip() if isinstance(item.memory, str) else ''
+			if prev and not prev.startswith('System1 '):
+				model_output.memory = prev
+				return
+		first = action_dicts[0]
+		if first:
+			name, params = next(iter(first.items()))
+			if isinstance(params, dict):
+				summary = str(params.get('objective') or params.get('reason') or params.get('mode') or '').strip()
+				if summary:
+					model_output.memory = f'{name}: {summary[:180]}'
 
 	async def _execute_actions(self) -> None:
 		"""Execute the actions from model output"""
@@ -1490,6 +1508,11 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		# Record executed actions for loop detection
 		self._update_loop_detector_actions()
+
+		# Pre-dispatch Jev staleness discards (e.g. click_name_drift) are bounded by Jev's own
+		# discard cap in _precheck; do not count them as execution failures that trigger step_error.
+		if self._jev is not None and self._jev.last_step_was_discarded():
+			return
 
 		# check for action errors - only count single-action steps toward consecutive failures;
 		# multi-action steps with errors are handled by loop detection and replan nudges instead

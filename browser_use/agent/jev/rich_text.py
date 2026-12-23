@@ -649,6 +649,15 @@ def _iframe_body_candidates(dom_tree: EnhancedDOMTreeNode | None) -> list[tuple[
 
 
 _GENERIC_EDITOR_LABELS = frozenset({'div', 'body', 'html', 'p', 'section', 'article', 'editor', 'iframe body'})
+_AUXILIARY_EDITOR_TOKENS = (
+	'webai',
+	'aiassistant',
+	'ai-assistant',
+	'ai_assistant',
+	'copilot',
+	'chatbot',
+	'sidebar',
+)
 _GENERIC_EDITOR_HINTS = frozenset(
 	{
 		'正文',
@@ -816,17 +825,23 @@ def resolve_rich_text_editor(
 	if not editors:
 		editors = raw_editors
 
+	def _editor_attr_blob(ed: ResolvedEditor) -> str:
+		blob = ' '.join((ed.node.attributes or {}).get(k, '') for k in ('aria-label', 'placeholder', 'title', 'id', 'class'))
+		if ed.iframe_node is not None:
+			blob += ' ' + ' '.join(
+				(ed.iframe_node.attributes or {}).get(k, '') for k in ('aria-label', 'title', 'name', 'id', 'class')
+			)
+		return blob
+
+	def _is_auxiliary_editor(ed: ResolvedEditor) -> bool:
+		haystack = f'{ed.label} {_editor_attr_blob(ed)}'.casefold()
+		return any(tok in haystack for tok in _AUXILIARY_EDITOR_TOKENS)
+
 	if field_hint and field_hint.strip():
 		hint = ' '.join(field_hint.casefold().split())
 		matched = []
 		for ed in editors:
-			attr_blob = ' '.join(
-				(ed.node.attributes or {}).get(k, '') for k in ('aria-label', 'placeholder', 'title', 'id', 'class')
-			)
-			if ed.iframe_node is not None:
-				attr_blob += ' ' + ' '.join(
-					(ed.iframe_node.attributes or {}).get(k, '') for k in ('aria-label', 'title', 'name', 'id', 'class')
-				)
+			attr_blob = _editor_attr_blob(ed)
 			if hint in ed.label.casefold() or hint in attr_blob.casefold():
 				matched.append(ed)
 		if len(matched) == 1:
@@ -841,9 +856,19 @@ def resolve_rich_text_editor(
 			# Single visible rich-text editor without matching DOM label (e.g. Draft.js <div contenteditable="true">
 			# whose placeholder lives in a sibling overlay, or unlabeled iframe body): accept generic hints directly.
 			return editors[0], None
+		elif hint in _GENERIC_EDITOR_HINTS:
+			# Generic body hint (e.g. "正文") on a page with multiple iframes (e.g. mail compose + AI sidebar):
+			# exclude clearly auxiliary iframes and fall through to focus / preferred_node / dominant-area selection.
+			non_aux = [ed for ed in editors if not _is_auxiliary_editor(ed)]
+			if non_aux:
+				editors = non_aux
 		else:
 			labels = ', '.join(f'"{ed.label}"' for ed in editors[:6])
 			return None, f'No rich-text editor matched field_hint="{field_hint}". Visible editors: {labels}.'
+	elif len(editors) > 1:
+		non_aux = [ed for ed in editors if not _is_auxiliary_editor(ed)]
+		if non_aux:
+			editors = non_aux
 
 	if len(editors) == 1:
 		return editors[0], None

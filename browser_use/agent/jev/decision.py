@@ -799,10 +799,13 @@ def _unique_nearby_label(candidate: Candidate, fields: list[Candidate]) -> str |
 
 def _candidate_field_labels(candidate: Candidate, fields: list[Candidate]) -> tuple[set[str], set[str]]:
 	"""Return (explicit_labels, hint_labels) so synonyms only inspect field_hint on unambiguous single-field pages."""
+	raw_name = candidate.name
+	if candidate.rich_text and raw_name and raw_name.endswith(' (iframe body)'):
+		raw_name = raw_name.removesuffix(' (iframe body)')
 	explicit = {
 		label
 		for value in (
-			candidate.name,
+			raw_name,
 			candidate.placeholder,
 			candidate.aria_label,
 			*(candidate.context.get(key) for key in ('section', 'table_row', 'form')),
@@ -811,8 +814,11 @@ def _candidate_field_labels(candidate: Candidate, fields: list[Candidate]) -> tu
 	}
 	if nearby := _unique_nearby_label(candidate, fields):
 		explicit.add(nearby)
-	if candidate.rich_text and sum(1 for f in fields if f.rich_text) == 1:
-		explicit.add('body')
+	if candidate.rich_text:
+		aux_tokens = ('webai', 'aiassistant', 'ai-assistant', 'copilot', 'chatbot', 'sidebar')
+		primary_rich = [f for f in fields if f.rich_text and not any(tok in (f.name or '').casefold() for tok in aux_tokens)]
+		if (len(primary_rich) == 1 and primary_rich[0].key == candidate.key) or sum(1 for f in fields if f.rich_text) == 1:
+			explicit.add('body')
 	hint_val = candidate.context.get('field_hint')
 	hints = {label} if hint_val and (label := _field_label(hint_val)) else set()
 	return explicit, hints

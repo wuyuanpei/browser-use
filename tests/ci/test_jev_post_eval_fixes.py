@@ -1,0 +1,234 @@
+"""Regression tests for the 5 issues diagnosed from the 39-task official DeepSeek paired eval."""
+
+import html
+
+from browser_use.agent.jev import decision, helpers, planner_context, prompts, rich_text
+from browser_use.agent.jev.views import Candidate, JevSettings
+from browser_use.agent.message_manager.views import HistoryItem
+from browser_use.agent.prompts import SystemPrompt
+from browser_use.agent.service import Agent
+from browser_use.agent.views import AgentStepInfo
+from tests.ci.conftest import create_mock_llm
+from tests.ci.jev_support import FakeJev, browser_eval, serve_page
+from tests.ci.jev_support import jev_browser as _jev_browser_fixture  # noqa: F401
+from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
+from tests.ci.test_jev_executor import close_driver, routed, start_stage
+
+
+def _cand(key: str, *, name: str = '', rich_text: bool = False) -> Candidate:
+	return Candidate(
+		key=key,
+		kind='element',
+		index=int(key) if key.isdigit() else None,
+		role='textbox',
+		tag='body' if rich_text else 'input',
+		name=name,
+		editable=True,
+		rich_text=rich_text,
+	)
+
+
+def test_fix1_preserve_planner_memory_on_salvaged_turns_and_keep_finish_blank(tmp_path):
+	agent = Agent(
+		task='Send email',
+		llm=create_mock_llm(),
+		jev=JevSettings(jev_api_key='local-test', trace_path=tmp_path / 'trace.jsonl'),
+	)
+	output_cls = agent._planner_output_format()
+
+	# Step 1 salvaged flat turn (no prior planner memory): synthesizes from objective.
+	first = output_cls.model_validate(
+		{
+			'memory': None,
+			'action': [
+				{
+					'delegate_subgoal': {
+						'objective': 'Open compose page and fill recipient',
+						'completion': 'Recipient filled',
+						'reason': 'Start compose',
+					}
+				}
+			],
+		}
+	)
+	agent._preserve_planner_memory(first)
+	assert first.memory == 'delegate_subgoal: Open compose page and fill recipient'
+
+	# Later salvaged turn carries forward the last Planner memory (skipping System1 items).
+	agent._message_manager.state.agent_history_items.extend(
+		[
+			HistoryItem(step_number=1, memory='Recipient and subject verified; need formatted body.'),
+			HistoryItem(step_number=2, memory='System1 sg1: CLICK [12] button "发送"'),
+		]
+	)
+	salvaged = output_cls.model_validate(
+		{
+			'memory': None,
+			'action': [
+				{
+					'edit_rich_text': {
+						'mode': 'replace',
+						'html': '<p>Hello</p>',
+						'reason': 'Compose formatted body',
+					}
+				}
+			],
+		}
+	)
+	agent._preserve_planner_memory(salvaged)
+	assert salvaged.memory == 'Recipient and subject verified; need formatted body.'
+
+	# Finish turns intentionally allow empty memory (must NOT overwrite).
+	fin = output_cls.model_validate(
+		{
+			'memory': '',
+			'action': [{'finish': {'success': True, 'reason': 'All verified'}}],
+		}
+	)
+	agent._preserve_planner_memory(fin)
+	assert fin.memory == ''
+
+	# Compact output prompts explicitly forbid top-level action flattening.
+	assert 'never flatten action fields' in prompts.COMPACT_OUTPUT_EXTENSION
+	assert 'never flatten action fields' in prompts.COMPACT_OUTPUT_OPTIONAL_REASON_EXTENSION
+
+
+async def test_fix2_rich_text_generic_hint_ignores_auxiliary_iframe_in_chromium(jev_browser, httpserver):
+	"""On mail pages with an auxiliary AI iframe (e.g. 139 Mail webaiIframe), field_hint='正文' resolves the main body."""
+	body_doc = "<body><p></p><script>document.designMode='on'</script></body>"
+	aux_doc = "<body><p>AI助手</p><script>document.designMode='on'</script></body>"
+	url = serve_page(
+		httpserver,
+		'/mail-139-aux',
+		f"""
+		<iframe id="main-editor" style="width:600px;height:280px;border:1px solid #888"
+		        srcdoc="{html.escape(body_doc)}"></iframe>
+		<iframe id="webaiIframe" name="webaiIframe" title="webaiIframe"
+		        style="width:360px;height:280px;border:1px solid #ccc"
+		        srcdoc="{html.escape(aux_doc)}"></iframe>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+
+	# 1. Generic hint "正文" succeeds despite auxiliary webaiIframe.
+	res = await rich_text.execute_rich_text_edit(
+		jev_browser,
+		summary,
+		None,
+		mode='replace',
+		html_content="<p style='font-size:16pt'><b>主正文内容</b></p>",
+		field_hint='正文',
+	)
+	assert res.ok and res.text_verified and res.style_verified, res.summary_text
+	main_text = await browser_eval(jev_browser, "document.getElementById('main-editor').contentDocument.body.innerText.trim()")
+	aux_text = await browser_eval(jev_browser, "document.getElementById('webaiIframe').contentDocument.body.innerText.trim()")
+	assert main_text == '主正文内容'
+	assert aux_text == 'AI助手'
+
+	# 2. Omitting field_hint also targets the primary body instead of failing on webaiIframe.
+	summary2 = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	res2 = await rich_text.execute_rich_text_edit(
+		jev_browser,
+		summary2,
+		None,
+		mode='append',
+		html_content='<p>追加行</p>',
+	)
+	assert res2.ok and res2.text_verified, res2.summary_text
+
+	# 3. Explicitly requesting field_hint='webai' still targets the auxiliary iframe directly.
+	summary3 = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	res3 = await rich_text.execute_rich_text_edit(
+		jev_browser,
+		summary3,
+		None,
+		mode='replace',
+		html_content='<p>定向改写AI</p>',
+		field_hint='webai',
+	)
+	assert res3.ok and res3.text_verified, res3.summary_text
+	assert (
+		await browser_eval(jev_browser, "document.getElementById('webaiIframe').contentDocument.body.innerText.trim()")
+		== '定向改写AI'
+	)
+
+
+def test_fix3_iframe_body_field_info_and_literal_resolution_with_auxiliary_iframe():
+	main_body = _cand('101', name='iframe body', rich_text=True)
+	aux_body = _cand('102', name='webaiIframe (iframe body)', rich_text=True)
+	plain_subj = _cand('103', name='主题', rich_text=False)
+
+	# field_info surfaces rich_text=True only for rich-text editors.
+	assert helpers.field_info(main_body).get('rich_text') is True
+	assert 'rich_text' not in helpers.field_info(plain_subj)
+	assert 'rich_text=true' in prompts.TEXT_PROMPT
+
+	# resolve_input_literal matches 正文=... against main iframe body even with webaiIframe present.
+	val = decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', main_body, [plain_subj, main_body, aux_body])
+	assert val == '明早九点开会'
+	assert decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', aux_body, [plain_subj, main_body, aux_body]) is None
+
+
+def test_fix4_isolated_prompt_removes_conflicting_toolbar_rule_and_keeps_variants():
+	# Default isolated mode removes the old conflicting toolbar-first line and mandates edit_rich_text.
+	default_sys = str(
+		SystemPrompt(use_thinking=True, flash_mode=False, jev_mode='isolated', jev_component_view=True)
+		.get_system_message()
+		.content
+	)
+	assert 'Enable the required rich-text formatting before entering' not in default_sys
+	assert 'ALWAYS use edit_rich_text' in default_sys
+	assert 'System1 cannot press Ctrl+A' in default_sys
+
+	# Opt-in rich_source and formatted_input variants still keep their own instructions cleanly.
+	rich_src = str(
+		SystemPrompt(use_thinking=True, flash_mode=False, jev_mode='isolated', jev_rich_source=True).get_system_message().content
+	)
+	assert 'source_body' in rich_src
+	fmt_in = str(
+		SystemPrompt(use_thinking=True, flash_mode=False, jev_mode='isolated', jev_formatted_input=True)
+		.get_system_message()
+		.content
+	)
+	assert 'formatted_body' in fmt_in
+
+
+async def test_fix5_discarded_click_drift_does_not_trigger_step_error_until_cap(jev_browser, httpserver, tmp_path):
+	"""A single click_name_drift discard must let System1 re-observe instead of aborting as step_error."""
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body='<button id="btn" type="button">保存草稿</button>',
+	)
+	FakeJev(
+		httpserver,
+		[
+			{'operation': 'CLICK', 'target': '保存草稿'},
+			{'operation': 'CLICK', 'target': '继续编辑'},
+		],
+	)
+	try:
+		# Step 1: System1 predicts click on "保存草稿", then button mutates before dispatch -> discarded.
+		out1 = await routed(agent, execute=False)
+		assert out1.model_output is not None
+		await browser_eval(jev_browser, "document.getElementById('btn').textContent = '继续编辑'")
+		agent.state.last_model_output = out1.model_output
+		await agent._execute_actions()
+		assert executor.last_step_was_discarded() is True
+		await agent._post_process()
+		assert agent.state.consecutive_failures == 0
+
+		# Step 2: Next route in the same subgoal must NOT hand back with step_error; System1 re-observes and acts.
+		summary2 = await agent._prepare_context(AgentStepInfo(1, 20))
+		out2 = await executor.route(agent, summary2)
+		assert out2.model_output is not None
+		assert executor.runs[-1].handback is None
+	finally:
+		await close_driver(agent)
+
+
+def test_fix5_collect_rule_allows_multi_item_single_stage():
+	assert 'make saving it the next stage' not in planner_context.COLLECT_RULE
+	assert 'scroll and COLLECT multiple items sequentially' in planner_context.COLLECT_RULE

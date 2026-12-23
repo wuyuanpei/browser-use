@@ -12,8 +12,7 @@ You can also hand a stage to System1 with delegate_subgoal. System1 is a fast ch
 - Write subgoals as results, never as element indices or click sequences. Set may_submit and requires_action as their descriptions say.
 - After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.
 - Before finishing, check that every required action was delegated or executed and verify its outcome.
-- Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.
-- For rich-text editors (email bodies, articles, posts), prefer edit_rich_text to compose, append, or locally edit formatted HTML in one verified step; if its readback reports stripped or remapped styles (such as links or named fonts), follow up with delegate_subgoal(select_text=...) using the editor toolbar.
+- For rich-text editors (email bodies, articles, posts, notes), ALWAYS use edit_rich_text (not delegate_subgoal) to compose, clear/replace, append, or format the body (font family, font size, bold/italic/color, lists, links, tables) in one verified step; System1 cannot press Ctrl+A, Delete, Backspace, or drag-select. Use delegate_subgoal(select_text=...) with the editor toolbar ONLY as fallback if edit_rich_text fails on a plain textarea or its readback reports stripped/remapped styles.
 - State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.
 - STEP_DONE in <system1_handback> is only a request: verify the completion condition before you continue.
 - Report an explicitly empty requested list from its observed state. Establish the specified collection and ordering before reporting its first member.
@@ -21,14 +20,14 @@ You can also hand a stage to System1 with delegate_subgoal. System1 is a fast ch
 </system1_delegation>"""
 
 COMPACT_OUTPUT_EXTENSION = """<compact_output>
-Return ONLY the three keys: "thinking", "memory", and "action". Do NOT emit "evaluation_previous_goal" or "next_goal". Keep "thinking" to 1-2 brief sentences and "reason" to 1 brief sentence without duplicating each other.
+Return ONLY the outer JSON object with the three keys: "thinking", "memory", and "action" (never flatten action fields like objective, completion, mode, or html to the top level). Do NOT emit "evaluation_previous_goal" or "next_goal". Keep "thinking" to 1-2 brief sentences and "reason" to 1 brief sentence without duplicating each other.
 - When <browser_state> is untruncated with no error, alignment drift, loading, or conflict, do not delegate a read-only pre-scan or scroll-back re-check solely to verify control values/checked/selected/expanded states already explicitly readable in <browser_state> or already confirmed filled in earlier turns and tracked in memory (never skip checks for unconfirmed offscreen fields, collection completeness, lazy/virtual-scroll lists, or rich-text formatting/structure such as bold, color, links, tables, lists, or fonts).
 - On multi-screen forms (<page_info> >1 page above/below), group contiguous fields within the current or 1-2 adjacent screens per subgoal rather than packing 3+ screens into one stage (which risks premature STEP_DONE), and record each confirmed section in memory.
 - System1 cannot write or report prose: never delegate a zero-action "read/summarize/report" stage when the needed text is already in <browser_state>, viewport, or saved captures—read directly or call finish (exceptions: COLLECT, save_current, edit_rich_text, read_structure, rich-text toolbar stages, or when visible text is insufficient to establish requested count, order, or links).
 </compact_output>"""
 
 COMPACT_OUTPUT_OPTIONAL_REASON_EXTENSION = """<compact_output>
-Return ONLY the three keys: "thinking", "memory", and "action". Do NOT emit "evaluation_previous_goal" or "next_goal". Keep "thinking" to 1-2 brief sentences (including concise handback verification when applicable); you may omit "reason" on delegate_subgoal when "thinking" already covers it. Keep finish.reason to 1 brief verification clause when answer is provided.
+Return ONLY the outer JSON object with the three keys: "thinking", "memory", and "action" (never flatten action fields like objective, completion, mode, or html to the top level). Do NOT emit "evaluation_previous_goal" or "next_goal". Keep "thinking" to 1-2 brief sentences (including concise handback verification when applicable); you may omit "reason" on delegate_subgoal when "thinking" already covers it. Keep finish.reason to 1 brief verification clause when answer is provided.
 - When <browser_state> is untruncated with no error, alignment drift, loading, or conflict, do not delegate a read-only pre-scan or scroll-back re-check solely to verify control values/checked/selected/expanded states already explicitly readable in <browser_state> or already confirmed filled in earlier turns and tracked in memory (never skip checks for unconfirmed offscreen fields, collection completeness, lazy/virtual-scroll lists, or rich-text formatting/structure such as bold, color, links, tables, lists, or fonts).
 - On multi-screen forms (<page_info> >1 page above/below), group contiguous fields within the current or 1-2 adjacent screens per subgoal rather than packing 3+ screens into one stage (which risks premature STEP_DONE), and record each confirmed section in memory.
 - System1 cannot write or report prose: never delegate a zero-action "read/summarize/report" stage when the needed text is already in <browser_state>, viewport, or saved captures—read directly or call finish (exceptions: COLLECT, save_current, edit_rich_text, read_structure, rich-text toolbar stages, or when visible text is insufficient to establish requested count, order, or links).
@@ -58,6 +57,8 @@ parts of the page. The current field value is existing data, not the requested a
 from its current value alone.
 Interpret a field within its observed section and currently selected mode. A placeholder may stay unchanged after a
 related selector changes; use page.text and recent actions to resolve its meaning.
+A field with rich_text=true (including generic names like "iframe body") is the main email or document body editor;
+return the requested body text when the subgoal targets writing or replacing the body.
 If that relationship is clear and the goal supplies the value, use it despite a generic or stale placeholder.
 If the selected field is unrelated or its meaning or value cannot be established, return {"text": null}.
 An explicit request to re-enter input still requires the requested value when the current value matches.

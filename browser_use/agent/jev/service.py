@@ -556,11 +556,7 @@ class JevExecutor:
 		self._finalize_lock = asyncio.Lock()
 		self.usage = UsageLedger(agent.token_cost_service, self.trace)
 		self.helpers = ModelHelpers(settings, agent.llm, self.invoke_llm, agent.settings.llm_timeout or 60)
-		skills_ready = (
-			settings.mode == 'isolated'
-			and not agent.sensitive_data
-			and agent.settings.override_system_message is None
-		)
+		skills_ready = settings.mode == 'isolated' and not agent.sensitive_data and agent.settings.override_system_message is None
 		layout = self.planner_context is not None and skills_ready
 		self.skills = None
 		if os.getenv('JEV_SKILLS') == '1':
@@ -1882,11 +1878,9 @@ class JevExecutor:
 				progress_reason = 'url_new'
 			elif len(new_lines) >= 2:
 				progress_reason = 'new_text'
-			elif (
-				run.start_editor_format is not None
-				and state.normalize_editor_format(obs.editor_format or '')
-				!= state.normalize_editor_format(run.start_editor_format)
-			):
+			elif run.start_editor_format is not None and state.normalize_editor_format(
+				obs.editor_format or ''
+			) != state.normalize_editor_format(run.start_editor_format):
 				progress_reason = 'editor_format'
 			elif any(a.status == 'executed_ok' and a.operation == 'COLLECT' and a.capture_saved for a in run.executed_actions):
 				progress_reason = 'collect_saved'
@@ -3392,6 +3386,12 @@ class JevExecutor:
 			jpeg.write_bytes(base64.b64decode(request.image.jpeg_b64, validate=True))
 			record['request_images'] = {'page-screenshot': jpeg.name}
 		path.write_text(json.dumps(record, ensure_ascii=False, allow_nan=False, default=str), encoding='utf-8')
+
+	def last_step_was_discarded(self) -> bool:
+		if self._source != 'system1' or self.active_run is None or not self.active_run.actions:
+			return False
+		last = self.active_run.actions[-1]
+		return last.step == self.step and last.status == 'discarded'
 
 	async def on_dispatch(self, agent: 'Agent') -> ActionResult | None:
 		record = self.pending_record

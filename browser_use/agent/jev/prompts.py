@@ -225,8 +225,21 @@ def render_handback(
 				result += f', verified={action.verified}'
 			if action.operation == 'COLLECT':
 				result += f', saved_new={action.capture_saved}'
-			if detail := effects.get(action.n):
-				result += ' observed=' + json.dumps(detail, ensure_ascii=False, separators=(',', ':'))
+			if raw_detail := effects.get(action.n):
+				detail = dict(raw_detail)
+				if action.operation in ('SCROLL_DOWN', 'SCROLL_UP') and i < len(actions):
+					detail.pop('appeared', None)
+				focus = detail.get('focus')
+				if (
+					isinstance(focus, (list, tuple))
+					and len(focus) == 2
+					and focus[0] is None
+					and action.target_label
+					and focus[1] == action.target_label
+				):
+					detail.pop('focus', None)
+				if detail:
+					result += ' observed=' + json.dumps(detail, ensure_ascii=False, separators=(',', ':'))
 		lines.append(f'{i}. {action.operation}{label}{value} -> {result}')
 	if execution_feedback:
 		writes = [(i, action) for i, action in enumerate(actions, 1) if action.operation == 'TYPE_TEXT']

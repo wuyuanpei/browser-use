@@ -579,3 +579,82 @@ def test_compact_history_strips_only_strict_single_line_system1_noise():
 	# Original HistoryItems remain untouched.
 	assert '(operation p=0.91' in (items[1].memory or '')
 	assert items[1].action_results is not None
+
+
+def test_render_handback_trims_intermediate_scroll_appeared_and_redundant_focus_preserving_href():
+	from browser_use.agent.jev.prompts import render_handback
+	from browser_use.agent.jev.views import ActionRecord, Handback
+
+	run = SubgoalRun(
+		id='sg1',
+		params=DelegateSubgoalParams(objective='Browse books', completion='Next page open', reason='Navigate'),
+		identity='browse',
+		max_actions=10,
+		started_step=1,
+		start_url='https://books.example/p1',
+		start_site='books.example',
+		actions=[
+			ActionRecord(
+				n=1,
+				step=1,
+				run_id='sg1',
+				operation='SCROLL_DOWN',
+				target_key='page',
+				target_label='[page] the whole page',
+				bu_action={'scroll': {'down': True}},
+				fingerprint_before='f1',
+				url_before='https://books.example/p1',
+				status='executed_ok',
+				page_changed=True,
+			),
+			ActionRecord(
+				n=2,
+				step=2,
+				run_id='sg1',
+				operation='TYPE_TEXT',
+				target_key='42',
+				target_label='[42] searchbox "Search"',
+				text='Turing',
+				bu_action={'input': {'index': 42, 'text': 'Turing', 'clear': True}},
+				fingerprint_before='f2',
+				url_before='https://books.example/p1',
+				status='executed_ok',
+				verified=True,
+				page_changed=True,
+			),
+			ActionRecord(
+				n=3,
+				step=3,
+				run_id='sg1',
+				operation='SCROLL_DOWN',
+				target_key='page',
+				target_label='[page] the whole page',
+				bu_action={'scroll': {'down': True}},
+				fingerprint_before='f3',
+				url_before='https://books.example/p1',
+				status='executed_ok',
+				page_changed=True,
+			),
+		],
+		handback=Handback(reason='step_done', detail='done', step=4),
+	)
+	effects = {
+		1: {'appeared': ['[10] link "Old" href=https://books.example/old'], 'appeared_count': 12},
+		2: {
+			'readback': 'Turing',
+			'states': [{'value': ''}, {'focused': True, 'value': 'Turing'}],
+			'focus': [None, '[42] searchbox "Search"'],
+		},
+		3: {'appeared': ['[99] link "Next" href=https://books.example/p2'], 'appeared_count': 5},
+	}
+	rendered = render_handback(run, False, effects=effects)
+	# Intermediate scroll omits verbose appeared list while keeping appeared_count.
+	assert 'https://books.example/old' not in rendered
+	assert '"appeared_count":12' in rendered
+	# Redundant focus=[None, target_label] is omitted while readback and states remain.
+	assert '"readback":"Turing"' in rendered
+	assert '"focus":' not in rendered
+	# Final scroll preserves appeared list AND href verbatim.
+	assert 'https://books.example/p2' in rendered
+	# Original effects dict is never mutated.
+	assert 'appeared' in effects[1] and 'focus' in effects[2]

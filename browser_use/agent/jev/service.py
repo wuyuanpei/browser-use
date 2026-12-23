@@ -57,6 +57,7 @@ from browser_use.agent.jev.views import (
 	NEW_TEXT_MAX_LINES,
 	NO_ACTION_HANDBACK_LIMIT,
 	NO_EFFECT_LIMIT,
+	NO_PROGRESS_FINISH_LIMIT,
 	PAGE_TEXT_LIMIT,
 	REPEAT_LIMIT,
 	REPEAT_WINDOW,
@@ -482,8 +483,11 @@ class JevExecutor:
 		self._first_capture = 0
 		self._failed_finish_basis: _FinishSaveBasis | None = None
 		self._progress_urls: set[str] = set()
+		self._seen_progress_states: set[str] = set()
 		self._stalled_pages: dict[str, tuple[int, str]] = {}
 		self._no_progress_runs = 0
+		self._dead_click: tuple[str, str, int] | None = None
+		self._dead_click_ttl = 0
 		self._planner_page_action = False
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state: BrowserStateSummary | None = None
@@ -609,8 +613,12 @@ class JevExecutor:
 		self._failed_finish_basis = None
 		self._planner_actions.clear()
 		self._progress_urls.clear()
+		self._seen_progress_states.clear()
 		self._stalled_pages.clear()
 		self._no_progress_runs = 0
+		self._dead_click = None
+		self._dead_click_ttl = 0
+		self.finish_only = False
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state = None
 		for task in self._summary_tasks:
@@ -1198,6 +1206,9 @@ class JevExecutor:
 		)
 		self.runs.append(run)
 		self._effects.clear()
+		if self._last_delegate_navigated:
+			self._dead_click = None
+			self._dead_click_ttl = 0
 		self._last_candidate_limit_omitted = 0
 		self._selected_field = None
 		if selected_rt_node is not None:
@@ -1668,13 +1679,29 @@ class JevExecutor:
 			messages.append(UserMessage(content=self._handback_message))
 		elif self._handback_message and self.planner_context and self.planner_context.reminders:
 			messages.append(UserMessage(content='\n'.join(self.planner_context.reminders)))
-		if self._no_progress_runs >= 3:
+		if self._no_progress_runs >= NO_PROGRESS_FINISH_LIMIT:
+			terminal_action = 'finish' if self.settings.mode == 'isolated' else 'done'
+			self.finish_only = True
+			self.trace.write('stagnation_stop_loss', self.step, no_progress_runs=self._no_progress_runs)
 			messages.append(
 				UserMessage(
 					content=(
-						'<stagnation_decision_point>The last three delegated stages made no substantive progress. '
-						'Choose a different route or URL, set screenshot_required=true if layout is ambiguous, or finish '
-						'with the available evidence and any missing requirements.</stagnation_decision_point>'
+						f'<stagnation_stop_loss>The last {self._no_progress_runs} delegated stages made no substantive progress. '
+						f'Call {terminal_action} now with verified progress and set success=false naming the unresolved blocker '
+						'if any requirement remains unmet.</stagnation_stop_loss>'
+					)
+				)
+			)
+		elif self._no_progress_runs >= 3:
+			screenshot_hint = (
+				'set screenshot_required=true if layout is ambiguous, ' if self.settings.screenshot_policy == 'smart' else ''
+			)
+			messages.append(
+				UserMessage(
+					content=(
+						f'<stagnation_decision_point>The last {self._no_progress_runs} delegated stages made no substantive progress. '
+						f'Choose a different route or URL, {screenshot_hint}or finish with the available evidence and any missing '
+						'requirements.</stagnation_decision_point>'
 					)
 				)
 			)
@@ -1719,26 +1746,47 @@ class JevExecutor:
 		)
 		run.status = 'handed_back'
 		run.handback = result
+		progress: bool | None = None
+		progress_reason: str | None = None
 		if obs is not None and obs.url and not obs.state_error:
 			url = rules.document_key(obs.url)
 			new_lines = set(state.progress_lines('\n'.join(run.new_text))) - set(
 				state.progress_lines('\n'.join(run.start_lines or []))
 			)
-			progress = (
-				url not in self._progress_urls
-				or len(new_lines) >= 2
-				or (
-					run.start_editor_format is not None
-					and state.normalize_editor_format(obs.editor_format or '')
-					!= state.normalize_editor_format(run.start_editor_format)
-				)
-				or any(
-					a.status == 'executed_ok'
-					and ((a.operation == 'COLLECT' and a.capture_saved) or a.field_value_changed is True)
-					for a in run.executed_actions
-				)
-			)
+			final_state = self._progress_state_key if obs is self.last_observation else state.progress_state_key(obs)
+			if url not in self._progress_urls:
+				progress_reason = 'url_new'
+			elif len(new_lines) >= 2:
+				progress_reason = 'new_text'
+			elif (
+				run.start_editor_format is not None
+				and state.normalize_editor_format(obs.editor_format or '')
+				!= state.normalize_editor_format(run.start_editor_format)
+			):
+				progress_reason = 'editor_format'
+			elif any(a.status == 'executed_ok' and a.operation == 'COLLECT' and a.capture_saved for a in run.executed_actions):
+				progress_reason = 'collect_saved'
+			elif any(a.status == 'executed_ok' and a.field_value_changed is True for a in run.executed_actions):
+				progress_reason = 'field_value_changed'
+			elif (
+				final_state is not None
+				and run.start_progress_state is not None
+				and final_state != run.start_progress_state
+				and final_state not in self._seen_progress_states
+				and any(a.status == 'executed_ok' for a in run.executed_actions)
+			):
+				progress_reason = 'state_progress'
+			progress = progress_reason is not None
 			self._progress_urls.add(url)
+			if run.start_progress_state is not None:
+				self._seen_progress_states.add(run.start_progress_state)
+			if final_state is not None:
+				self._seen_progress_states.add(final_state)
+			for action in run.executed_actions:
+				if action.progress_before is not None:
+					self._seen_progress_states.add(action.progress_before)
+				if action.progress_after is not None:
+					self._seen_progress_states.add(action.progress_after)
 			if progress:
 				self._no_progress_runs = 0
 				self._stalled_pages.pop(url, None)
@@ -1746,11 +1794,42 @@ class JevExecutor:
 				self._no_progress_runs += 1
 				visits, _ = self._stalled_pages.get(url, (0, ''))
 				self._stalled_pages[url] = (visits + 1, detail[:240])
+			recent = run.executed_actions[-NO_EFFECT_LIMIT:]
+			if (
+				reason == 'no_effect'
+				and final_state is not None
+				and obs.editor_format_node is None
+				and not (self._routed_observation and self._routed_observation.jev_alignment_drift)
+				and len(recent) == NO_EFFECT_LIMIT
+				and not any(a.capture_saved for a in run.executed_actions)
+				and all(
+					a.operation == 'CLICK'
+					and a.status == 'executed_ok'
+					and a.target_backend_node_id is not None
+					and a.page_changed is False
+					and a.field_value_changed is not True
+					and a.progress_before is not None
+					and a.progress_before == a.progress_after == final_state
+					for a in recent
+				)
+				and len({a.target_backend_node_id for a in recent}) == 1
+			):
+				dead_node = recent[-1].target_backend_node_id
+				assert dead_node is not None
+				self._dead_click = (url, final_state, dead_node)
+				self._dead_click_ttl = 1
+			elif self._dead_click is not None:
+				self._dead_click = None
+				self._dead_click_ttl = 0
+		elif self._dead_click is not None:
+			self._dead_click = None
+			self._dead_click_ttl = 0
 		self.trace.write(
 			'handback',
 			self.step,
 			run_id=run.id,
 			**result.model_dump(exclude={'step', 'reverted_inputs'}),
+			**({'progress': progress, 'progress_reason': progress_reason} if progress is not None else {}),
 			**({'reverted_inputs': reverted_inputs} if reverted_inputs else {}),
 			**({'observed_navigation': navigation} if navigation else {}),
 			actions_used=len(run.executed_actions),
@@ -2793,6 +2872,8 @@ class JevExecutor:
 				context.latest_new_text = (self.step, set(run.new_text) - before)
 			if run.start_editor_format is None and not run.executed_actions:
 				run.start_editor_format = obs.editor_format or ''
+			if run.start_progress_state is None and not run.executed_actions:
+				run.start_progress_state = self._progress_state_key
 		if not obs.state_error and key not in self._seen_evidence:
 			self._seen_evidence.add(key)
 			run.new_evidence = True
@@ -2862,6 +2943,38 @@ class JevExecutor:
 		)
 		# Pruning narrows offered choices. Scope and action-risk checks still need the whole observed form.
 		clicks = clicks + decision.matching_offscreen_clicks(obs, run)
+		if self._dead_click is not None:
+			dead_doc, dead_prog, dead_node = self._dead_click
+			if (
+				self._dead_click_ttl > 0
+				and obs.url
+				and not obs.state_error
+				and obs.editor_format_node is None
+				and rules.document_key(obs.url) == dead_doc
+				and self._progress_state_key == dead_prog
+			):
+				self._dead_click_ttl -= 1
+				filtered = [
+					c
+					for c in clicks
+					if c.index is None
+					or (node := browser_state_summary.dom_state.selector_map.get(c.index)) is None
+					or node.backend_node_id != dead_node
+				]
+				if 0 < len(filtered) < len(clicks):
+					self.trace.write(
+						'dead_control_suppressed',
+						self.step,
+						run_id=run.id,
+						backend_node_id=dead_node,
+						clicks_before=len(clicks),
+						clicks_after=len(filtered),
+					)
+					clicks = filtered
+			else:
+				self._dead_click_ttl = 0
+			if self._dead_click_ttl <= 0:
+				self._dead_click = None
 		candidate_obs = obs.model_copy(update={'candidates': {**obs.candidates, 'CLICK': clicks}})
 		offered = decision.offered_operations(
 			candidate_obs,
@@ -3081,6 +3194,11 @@ class JevExecutor:
 			),
 			action=[action],
 		)
+		target_node = (
+			browser_state_summary.dom_state.selector_map.get(target.index)
+			if target and target.kind == 'element' and target.index is not None
+			else None
+		)
 		record = ActionRecord(
 			n=len(run.actions) + 1,
 			step=self.step,
@@ -3088,6 +3206,7 @@ class JevExecutor:
 			operation=choice.operation,
 			bu_action=bu_action,
 			target_key=target.key if target else None,
+			target_backend_node_id=target_node.backend_node_id if target_node is not None else None,
 			target_label=target.element()[:120] if target else None,
 			text=text,
 			fingerprint_before=obs.fingerprint,
@@ -3572,6 +3691,17 @@ class JevExecutor:
 			run.no_effect_streak = run.no_effect_streak + 1 if unchanged else 0
 		if self.planner_context is not None and record.executed:
 			self._effects[record.n] = observed_effect(record, self._effect_basis, obs, summary, readback)
+		if record.executed and (
+			record.page_changed is True
+			or (
+				record.progress_before is not None
+				and record.progress_after is not None
+				and record.progress_before != record.progress_after
+			)
+			or record.operation in ('WAIT', 'SCROLL_UP', 'SCROLL_DOWN', 'TYPE_TEXT', 'SELECT')
+		):
+			self._dead_click = None
+			self._dead_click_ttl = 0
 		self._emit_result()
 
 	def _emit_result(self):

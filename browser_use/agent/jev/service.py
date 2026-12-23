@@ -2210,6 +2210,7 @@ class JevExecutor:
 			vision=image,
 			selected_targets=selected_targets,
 			include_operation_href=include_operation_href,
+			slim_target_rules=self.input_views.jev,
 		)
 		model = self.settings.jev_model if self.backend.name == 'jev' else None
 		wire = (

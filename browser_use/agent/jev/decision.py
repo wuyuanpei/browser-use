@@ -389,6 +389,7 @@ def build_questions(
 	vision: PreparedImage | bool | None = None,
 	selected_targets: dict[str, list[Candidate]] | None = None,
 	include_operation_href: bool = True,
+	slim_target_rules: bool = True,
 ) -> dict[str, dict[str, Any]]:
 	params = run.params
 	if selected_targets is None:
@@ -448,24 +449,31 @@ def build_questions(
 				'description': description,
 				'current_targets': [_operation_target(c, include_href=include_operation_href) for c in targets],
 			}
-		if op in ('SCROLL_DOWN', 'SCROLL_UP'):
-			target_rules = [f'Operation: {op}', wording.SCROLL_TARGET_RULES]
-		elif op == 'TYPE_TEXT':
-			target_rules = [f'Operation: {op}', wording.TYPE_TEXT_TARGET_RULES, wording.TYPE_TEXT_TARGET_RULE]
-		elif op == 'SELECT':
-			target_rules = [f'Operation: {op}', wording.SELECT_TARGET_RULES]
-		else:
-			target_rules = [f'Operation: {op}', wording.CLICK_TARGET_RULES]
-		if op not in ('SCROLL_DOWN', 'SCROLL_UP'):
-			if any('table_row' in c.context or 'table_column' in c.context for c in targets):
-				target_rules.append(wording.TARGET_TABLE_RULE)
-			if any('item_position' in c.context or 'nearby_text' in c.context for c in targets):
-				target_rules.append(wording.TARGET_REPEATED_RULE)
-		if op == 'CLICK':
-			if any('inside_same_label' in c.context or 'contains_same_label' in c.context for c in targets):
-				target_rules.append(wording.TARGET_NESTED_RULE)
-			if research_active:
+		if not slim_target_rules:
+			target_rules = [f'Operation: {op}', wording.TARGET_RULES]
+			if op == 'TYPE_TEXT':
+				target_rules.append(wording.TYPE_TEXT_TARGET_RULE)
+			if op == 'CLICK' and research_active:
 				target_rules.append(wording.COLLECTION_BOUNDARY)
+		else:
+			if op in ('SCROLL_DOWN', 'SCROLL_UP'):
+				target_rules = [f'Operation: {op}', wording.SCROLL_TARGET_RULES]
+			elif op == 'TYPE_TEXT':
+				target_rules = [f'Operation: {op}', wording.TYPE_TEXT_TARGET_RULES, wording.TYPE_TEXT_TARGET_RULE]
+			elif op == 'SELECT':
+				target_rules = [f'Operation: {op}', wording.SELECT_TARGET_RULES]
+			else:
+				target_rules = [f'Operation: {op}', wording.CLICK_TARGET_RULES]
+			if op not in ('SCROLL_DOWN', 'SCROLL_UP'):
+				if any('table_row' in c.context or 'table_column' in c.context for c in targets):
+					target_rules.append(wording.TARGET_TABLE_RULE)
+				if any('item_position' in c.context or 'nearby_text' in c.context for c in targets):
+					target_rules.append(wording.TARGET_REPEATED_RULE)
+			if op == 'CLICK':
+				if any('inside_same_label' in c.context or 'contains_same_label' in c.context for c in targets):
+					target_rules.append(wording.TARGET_NESTED_RULE)
+				if research_active:
+					target_rules.append(wording.COLLECTION_BOUNDARY)
 		if vision:
 			target_rules.append(wording.VISION_TARGET_RULES)
 		target_criteria = {

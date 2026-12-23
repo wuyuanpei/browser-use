@@ -185,6 +185,12 @@ def assert_pr5_prompt(golden, key, prompt):
 				'You have exactly two actions: delegate_subgoal and finish.',
 				1,
 			)
+			rt_item_hint = (
+				' Rich-text body item inside "action": '
+				'{"edit_rich_text":{"mode":"replace","html":"<p style=\'font-size:16pt\'>...</p>","reason":"..."}}.'
+			)
+			assert rt_item_hint in prompt
+			prompt = prompt.replace(rt_item_hint, '', 1)
 			assert 'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.' in prompt
 			prompt = prompt.replace(
 				'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.',

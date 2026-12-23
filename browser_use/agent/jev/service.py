@@ -462,6 +462,7 @@ class JevExecutor:
 		self.optional_delegate_reason = optional_delegate_reason_enabled(
 			isolated
 			and settings.compact_planner_output
+			and not (getattr(agent.llm, 'provider', None) == 'deepseek' and not getattr(agent.llm, 'thinking', False))
 			and self.input_views.planner
 			and not agent.settings.flash_mode
 			and agent.settings.use_thinking

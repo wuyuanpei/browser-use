@@ -647,12 +647,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				jev_execution_feedback=self._jev is not None and self._jev.execution_feedback,
 				jev_formatted_input=self._jev is not None and self._jev.formatted_input and not self._jev.skills,
 				jev_rich_source=self._jev is not None and self._jev.rich_source and not self._jev.skills,
-				jev_compact_output=bool(
-					not self.settings.flash_mode
-					and self.settings.use_thinking
-					and active_jev is not None
-					and active_jev.compact_planner_output
-				),
+				jev_compact_output=self._use_compact_planner_output(),
 				jev_optional_delegate_reason=self._jev is not None and self._jev.optional_delegate_reason,
 			).get_system_message(),
 			file_system=self.file_system,
@@ -937,13 +932,24 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			return AgentOutput.type_with_custom_actions(actions)
 		return AgentOutput.type_with_custom_actions_no_thinking(actions)
 
-	def _planner_output_model_for_actions(self, actions: type[ActionModel]) -> type[AgentOutput]:
+	def _use_compact_planner_output(self) -> bool:
+		"""Return True when the stripped 3-key compact AgentOutput schema is safe and enabled."""
 		if (
-			not self.settings.flash_mode
-			and self.settings.use_thinking
-			and self._jev is not None
-			and self._jev.settings.compact_planner_output
+			self._jev is None
+			or not self._jev.settings.compact_planner_output
+			or not self.settings.use_thinking
+			or self.settings.flash_mode
 		):
+			return False
+		# Non-thinking DeepSeek models (e.g. deepseek-flash) lose the AgentOutput envelope when
+		# evaluation_previous_goal / next_goal are stripped from the tool schema, flattening inner
+		# action params to top-level. Keep the full AgentOutput schema for them.
+		if getattr(self.llm, 'provider', None) == 'deepseek' and not getattr(self.llm, 'thinking', False):
+			return False
+		return True
+
+	def _planner_output_model_for_actions(self, actions: type[ActionModel]) -> type[AgentOutput]:
+		if self._use_compact_planner_output():
 			return AgentOutput.type_with_custom_actions_compact_thinking(actions)
 		return self._output_model_for_actions(actions)
 
@@ -1457,7 +1463,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		await self._check_stop_or_pause()
 
 	def _preserve_planner_memory(self, model_output: AgentOutput) -> None:
-		"""Keep working memory intact when a salvaged non-finish Planner turn omits `memory`."""
+		"""Avoid blank memory on salvaged non-finish Planner turns without copying stale plans."""
 		if self._jev is None or not isinstance(model_output.action, list) or not model_output.action:
 			return
 		if isinstance(model_output.memory, str) and model_output.memory.strip():
@@ -1467,11 +1473,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		action_dicts = [a.model_dump(exclude_unset=True) for a in model_output.action if hasattr(a, 'model_dump')]
 		if not action_dicts or any('finish' in d or 'done' in d for d in action_dicts):
 			return
-		for item in reversed(self._message_manager.state.agent_history_items):
-			prev = item.memory.strip() if isinstance(item.memory, str) else ''
-			if prev and not prev.startswith('System1 '):
-				model_output.memory = prev
-				return
 		first = action_dicts[0]
 		if first:
 			name, params = next(iter(first.items()))

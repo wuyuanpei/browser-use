@@ -28,39 +28,19 @@ def _cand(key: str, *, name: str = '', rich_text: bool = False) -> Candidate:
 	)
 
 
-def test_fix1_preserve_planner_memory_on_salvaged_turns_and_keep_finish_blank(tmp_path):
+def test_fix1_preserve_planner_memory_and_deepseek_full_schema(tmp_path):
+	from browser_use.llm.deepseek.chat import ChatDeepSeek
+
 	agent = Agent(
 		task='Send email',
 		llm=create_mock_llm(),
 		jev=JevSettings(jev_api_key='local-test', trace_path=tmp_path / 'trace.jsonl'),
 	)
+	assert agent._use_compact_planner_output() is True
 	output_cls = agent._planner_output_format()
 
-	# Step 1 salvaged flat turn (no prior planner memory): synthesizes from objective.
-	first = output_cls.model_validate(
-		{
-			'memory': None,
-			'action': [
-				{
-					'delegate_subgoal': {
-						'objective': 'Open compose page and fill recipient',
-						'completion': 'Recipient filled',
-						'reason': 'Start compose',
-					}
-				}
-			],
-		}
-	)
-	agent._preserve_planner_memory(first)
-	assert first.memory == 'delegate_subgoal: Open compose page and fill recipient'
-
-	# Later salvaged turn carries forward the last Planner memory (skipping System1 items).
-	agent._message_manager.state.agent_history_items.extend(
-		[
-			HistoryItem(step_number=1, memory='Recipient and subject verified; need formatted body.'),
-			HistoryItem(step_number=2, memory='System1 sg1: CLICK [12] button "发送"'),
-		]
-	)
+	# Salvaged non-finish turn synthesizes concise current-action note without copying stale prior memory.
+	agent._message_manager.state.agent_history_items.append(HistoryItem(step_number=1, memory='Next: open compose page.'))
 	salvaged = output_cls.model_validate(
 		{
 			'memory': None,
@@ -76,7 +56,7 @@ def test_fix1_preserve_planner_memory_on_salvaged_turns_and_keep_finish_blank(tm
 		}
 	)
 	agent._preserve_planner_memory(salvaged)
-	assert salvaged.memory == 'Recipient and subject verified; need formatted body.'
+	assert salvaged.memory == 'edit_rich_text: Compose formatted body'
 
 	# Finish turns intentionally allow empty memory (must NOT overwrite).
 	fin = output_cls.model_validate(
@@ -88,9 +68,30 @@ def test_fix1_preserve_planner_memory_on_salvaged_turns_and_keep_finish_blank(tm
 	agent._preserve_planner_memory(fin)
 	assert fin.memory == ''
 
-	# Compact output prompts explicitly forbid top-level action flattening.
-	assert 'never flatten action fields' in prompts.COMPACT_OUTPUT_EXTENSION
-	assert 'never flatten action fields' in prompts.COMPACT_OUTPUT_OPTIONAL_REASON_EXTENSION
+	# Non-thinking DeepSeek keeps the full AgentOutput envelope to prevent top-level action flattening.
+	ds_no_think = ChatDeepSeek(model='deepseek-flash', api_key='test-key', thinking=False)
+	ds_agent = Agent(
+		task='Send email',
+		llm=ds_no_think,
+		jev=JevSettings(jev_api_key='local-test', trace_path=tmp_path / 'ds_trace.jsonl'),
+	)
+	assert ds_agent._use_compact_planner_output() is False
+	ds_schema = ds_agent._planner_output_format().model_json_schema()
+	assert 'evaluation_previous_goal' in ds_schema['properties'] and 'next_goal' in ds_schema['properties']
+	assert '<compact_output>' not in str(ds_agent._message_manager.system_prompt.content)
+
+	# Thinking DeepSeek still keeps compact_planner_output enabled.
+	ds_think = ChatDeepSeek(model='deepseek-flash', api_key='test-key', thinking=True)
+	ds_think_agent = Agent(
+		task='Send email',
+		llm=ds_think,
+		jev=JevSettings(jev_api_key='local-test', trace_path=tmp_path / 'ds_think_trace.jsonl'),
+	)
+	assert ds_think_agent._use_compact_planner_output() is True
+
+	# Negative-prompt attention magnet phrase must stay absent from compact output extensions.
+	assert 'never flatten' not in prompts.COMPACT_OUTPUT_EXTENSION
+	assert 'never flatten' not in prompts.COMPACT_OUTPUT_OPTIONAL_REASON_EXTENSION
 
 
 async def test_fix2_rich_text_generic_hint_ignores_auxiliary_iframe_in_chromium(jev_browser, httpserver):

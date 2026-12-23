@@ -125,6 +125,11 @@ class SystemPrompt:
 						'include the newline with the preceding text stage, then choose the list control on the new line.',
 						'- Typed Markdown characters are insufficient unless the editor visibly converts them; write actual HTML tags/styles via edit_rich_text, and only use editor toolbar controls as fallback when edit_rich_text reports stripped/remapped styles or a plain non-rich editor.',
 					)
+					.replace(
+						'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.',
+						'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish. '
+						'Rich-text body item inside "action": {"edit_rich_text":{"mode":"replace","html":"<p style=\'font-size:16pt\'>...</p>","reason":"..."}}.',
+					)
 				)
 			if jev_mode == 'isolated' and jev_save_current:
 				from browser_use.agent.jev.prompts import source_prompt

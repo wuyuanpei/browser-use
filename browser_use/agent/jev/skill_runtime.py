@@ -49,12 +49,16 @@ class Opening(BaseModel):
 			obj = item if isinstance(item, dict) else {'name': item}
 			name = obj.get('name')
 			parts = obj.get('sections')
+			if isinstance(parts, list):
+				cleaned_parts = [int(n) for n in parts if str(n).isascii() and str(n).isdigit() and len(str(n)) < 6]
+				# Keep non-empty invalid section requests non-empty ([0]) so they never silently widen to whole-skill [].
+				sections = cleaned_parts if cleaned_parts or not parts else [0]
+			else:
+				sections = []
 			items.append(
 				{
 					'name': name if isinstance(name, str) else '',
-					'sections': [int(n) for n in parts if str(n).isascii() and str(n).isdigit() and len(str(n)) < 6]
-					if isinstance(parts, list)
-					else [],
+					'sections': sections,
 				}
 			)
 		return items
@@ -103,6 +107,10 @@ def planner_prompt(prompt: str) -> str:
 		.replace(
 			'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.',
 			'Output exactly one action.',
+		)
+		.replace(
+			'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish ',
+			'Output exactly one action. ',
 		)
 		.replace(
 			'- Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.\n',
@@ -307,7 +315,7 @@ class SkillRuntime:
 			version=SKILL_CATALOG_VERSION,
 			image=use_image,
 			image_rejected=image_rejected,
-			fallback=picks is None or bool(requested and len(unknown) == len(requested)),
+			fallback=self.session.last_opening_used_fallback,
 			unknown=[n[:80] for n in unknown],
 			normalized={n[:80]: clean_name(n)[:80] for n in requested if n != clean_name(n) and n not in unknown},
 			error=failure,
@@ -391,6 +399,8 @@ class SkillRuntime:
 			else:
 				body = self.session.find(params.query, page.url if page else '')
 			ex.trace.write('skill_load', ex.step, query=bool(params.query), added=sorted(set(self.session.sections) - before))
+			if body.startswith('ERROR '):
+				return ActionResult(error=body)
 			return ActionResult(extracted_content=body, long_term_memory=body)
 
 		@registry.action(

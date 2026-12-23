@@ -670,10 +670,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				isinstance(saved_system.content, str)
 				and (
 					saved_system.content.startswith('You are the planner of a browser agent.')
-					or (
-						self._jev.settings.mode == 'collaborative'
-						and saved_system.content.startswith('You are an AI agent')
-					)
+					or (self._jev.settings.mode == 'collaborative' and saved_system.content.startswith('You are an AI agent'))
 				)
 			)
 			if is_framework_prompt and (saved_system is None or saved_system.content != current_system.content):

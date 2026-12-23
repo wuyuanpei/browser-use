@@ -150,7 +150,9 @@ async def test_compact_answer_dom_preserves_single_screen_form_values_and_raw_of
 	jev_browser, httpserver, tmp_path, monkeypatch
 ):
 	monkeypatch.delenv('JEV_FINISH_ANSWER', raising=False)
-	long_href = 'https://example.test/help/advanced-search/documentation?section=queries&version=2026&lang=zh-CN&ref=' + ('x' * 40)
+	long_href = 'https://example.test/help/advanced-search/documentation?section=queries&version=2026&lang=zh-CN&ref=' + (
+		'x' * 40
+	)
 	assert len(long_href) > 120
 	url = serve_page(
 		httpserver,
@@ -227,7 +229,9 @@ async def test_cross_task_scope_decoupled_from_finish_answer_and_drift_recorded(
 		ex = agent._jev
 		assert ex is not None
 		agent.state.n_steps = 1
-		ex.captures.add('sg1', 1, {'url': 'https://example.test/p1', 'title': 'P1', 'text': 'Body 1', 'links': []}, summarize=False)
+		ex.captures.add(
+			'sg1', 1, {'url': 'https://example.test/p1', 'title': 'P1', 'text': 'Body 1', 'links': []}, summarize=False
+		)
 		ex.observations.append(observation('https://example.test/p1', 'Body 1').model_copy(update={'step': 1}))
 		ex.task_actions.append(
 			ActionRecord(
@@ -263,7 +267,9 @@ async def test_cross_task_scope_decoupled_from_finish_answer_and_drift_recorded(
 	ex_al = agent_al._jev
 	assert ex_al is not None
 	agent_al.state.n_steps = 1
-	ex_al.captures.add('sg1', 1, {'url': 'https://example.test/p1', 'title': 'P1', 'text': 'Body 1', 'links': []}, summarize=False)
+	ex_al.captures.add(
+		'sg1', 1, {'url': 'https://example.test/p1', 'title': 'P1', 'text': 'Body 1', 'links': []}, summarize=False
+	)
 	ex_al.observations.append(observation('https://example.test/p1', 'Body 1').model_copy(update={'step': 1}))
 	ex_al.task_actions.append(
 		ActionRecord(

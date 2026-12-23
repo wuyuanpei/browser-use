@@ -487,11 +487,7 @@ class JevExecutor:
 		self._finalize_lock = asyncio.Lock()
 		self.usage = UsageLedger(agent.token_cost_service, self.trace)
 		self.helpers = ModelHelpers(settings, agent.llm, self.invoke_llm, agent.settings.llm_timeout or 60)
-		skills_ready = (
-			settings.mode == 'isolated'
-			and not agent.sensitive_data
-			and agent.settings.override_system_message is None
-		)
+		skills_ready = settings.mode == 'isolated' and not agent.sensitive_data and agent.settings.override_system_message is None
 		self.skills = None
 		if os.getenv('JEV_SKILLS') == '1':
 			if not skills_ready:

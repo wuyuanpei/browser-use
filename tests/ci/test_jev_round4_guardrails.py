@@ -161,3 +161,242 @@ async def test_stagnation_decision_point_count_and_policy_hint(jev_browser, http
 		)
 		assert 'The last 4 delegated stages made no substantive progress.' in notice
 		assert ('screenshot_required=true' in notice) is expect_hint
+
+
+async def test_dead_control_suppressed_once_across_subgoal_then_restored(jev_browser, httpserver, tmp_path):
+	"""Repeated no_effect click on one control suppresses it for 1 decision cycle of the next subgoal, then restores it."""
+	url = serve_page(
+		httpserver,
+		'/dead-control',
+		"""
+		<button id="dead" type="button">Dead Tab</button>
+		<button id="other" type="button">Other Tab</button>
+		<button id="real" type="button" onclick="document.getElementById('out').textContent='Opened'">Real Tab</button>
+		<div id="out">Idle</div>
+		""",
+	)
+	fake = FakeJev(
+		httpserver,
+		[
+			# Subgoal 1: click Dead Tab twice -> no_effect handback (arms _dead_click TTL=1)
+			{'operation': 'CLICK', 'target': 'Dead Tab'},
+			{'operation': 'CLICK', 'target': 'Dead Tab'},
+			# Subgoal 2 step 1: Dead Tab is suppressed; click Other Tab (no-op) -> consumes TTL=1
+			{'operation': 'CLICK', 'target': 'Other Tab'},
+			# Subgoal 2 step 2: Dead Tab is restored in candidates; click Real Tab -> done
+			{'operation': 'CLICK', 'target': 'Real Tab'},
+			{'operation': 'STEP_DONE'},
+		],
+	)
+	trace_path = tmp_path / 'trace.jsonl'
+	agent = Agent(
+		task=f'Open {url} and open Real Tab.',
+		llm=create_mock_llm(
+			[
+				subgoal('Open the target tab'),
+				subgoal('Try another tab'),
+				planner_action('finish', success=True, reason='Opened'),
+			]
+		),
+		browser_session=jev_browser,
+		use_judge=False,
+		jev=JevSettings(
+			jev_api_key='local-test',
+			jev_base_url=httpserver.url_for('/'),
+			trace_path=trace_path,
+			min_operation_probability=0,
+			min_target_probability=0,
+			answer_llm=create_mock_llm(['{"text":"Opened."}']),
+		),
+	)
+	history = await agent.run(max_steps=16)
+	assert history.is_successful()
+	assert not fake.errors
+	# Request 0 & 1 (Subgoal 1): Dead Tab offered
+	assert any(
+		'Dead Tab' in FakeJev.field(k, v, 'element') for k, v in fake.requests[0]['questions']['click_target']['criteria'].items()
+	)
+	# Request 2 (Subgoal 2 Step 1): Dead Tab suppressed, Other/Real Tab still offered
+	req2_criteria = fake.requests[2]['questions']['click_target']['criteria']
+	assert all('Dead Tab' not in FakeJev.field(k, v, 'element') for k, v in req2_criteria.items())
+	assert any('Real Tab' in FakeJev.field(k, v, 'element') for k, v in req2_criteria.items())
+	# Request 3 (Subgoal 2 Step 2): TTL=1 expired, Dead Tab is restored
+	req3_criteria = fake.requests[3]['questions']['click_target']['criteria']
+	assert any('Dead Tab' in FakeJev.field(k, v, 'element') for k, v in req3_criteria.items())
+	suppressed = [e for e in _read_trace(trace_path) if e.get('event') == 'dead_control_suppressed']
+	assert len(suppressed) == 1
+	assert suppressed[0]['clicks_after'] == suppressed[0]['clicks_before'] - 1
+
+
+async def test_dead_control_not_suppressed_when_sole_candidate(jev_browser, httpserver, tmp_path):
+	"""Never suppress a dead control if it is the only clickable candidate on the page."""
+	url = serve_page(httpserver, '/sole-dead', '<button id="only" type="button">Only Button</button>')
+	fake = FakeJev(
+		httpserver,
+		[
+			{'operation': 'CLICK', 'target': 'Only Button'},
+			{'operation': 'CLICK', 'target': 'Only Button'},
+			{'operation': 'UNABLE'},
+		],
+	)
+	trace_path = tmp_path / 'trace.jsonl'
+	agent = Agent(
+		task=f'Open {url} and click Only Button.',
+		llm=create_mock_llm(
+			[
+				subgoal('Click Only Button'),
+				subgoal('Retry Only Button'),
+				planner_action('finish', success=False, reason='Unresponsive'),
+			]
+		),
+		browser_session=jev_browser,
+		use_judge=False,
+		jev=JevSettings(
+			jev_api_key='local-test',
+			jev_base_url=httpserver.url_for('/'),
+			trace_path=trace_path,
+			min_operation_probability=0,
+			min_target_probability=0,
+			answer_llm=create_mock_llm(['{"text":"Unresponsive."}']),
+		),
+	)
+	await agent.run(max_steps=12)
+	assert not fake.errors
+	req2_criteria = fake.requests[2]['questions']['click_target']['criteria']
+	assert any('Only Button' in FakeJev.field(k, v, 'element') for k, v in req2_criteria.items())
+	assert not [e for e in _read_trace(trace_path) if e.get('event') == 'dead_control_suppressed']
+
+
+async def test_dead_control_not_suppressed_on_rich_text_page(jev_browser, httpserver, tmp_path):
+	"""Rich-text pages (obs.editor_format_node present) must never suppress toolbar or page click controls."""
+	url = serve_page(
+		httpserver,
+		'/rich-text-dead',
+		"""
+		<button id="swatch" type="button">Red Swatch</button>
+		<button id="bold" type="button">Bold</button>
+		<div id="ed" role="textbox" aria-label="Body" contenteditable="true" style="width:300px;height:100px">Hello</div>
+		""",
+	)
+	fake = FakeJev(
+		httpserver,
+		[
+			{'operation': 'CLICK', 'target': 'Red Swatch'},
+			{'operation': 'CLICK', 'target': 'Red Swatch'},
+			{'operation': 'STEP_DONE'},
+		],
+	)
+	trace_path = tmp_path / 'trace.jsonl'
+	agent = Agent(
+		task=f'Open {url} and format text.',
+		llm=create_mock_llm(
+			[
+				subgoal('Click Red Swatch'),
+				subgoal('Retry formatting'),
+				planner_action('finish', success=True, reason='Done'),
+			]
+		),
+		browser_session=jev_browser,
+		use_judge=False,
+		jev=JevSettings(
+			jev_api_key='local-test',
+			jev_base_url=httpserver.url_for('/'),
+			trace_path=trace_path,
+			min_operation_probability=0,
+			min_target_probability=0,
+			answer_llm=create_mock_llm(['{"text":"Done."}']),
+		),
+	)
+	await agent.run(max_steps=12)
+	assert not fake.errors
+	req2_criteria = fake.requests[2]['questions']['click_target']['criteria']
+	assert any('Red Swatch' in FakeJev.field(k, v, 'element') for k, v in req2_criteria.items())
+	assert not [e for e in _read_trace(trace_path) if e.get('event') == 'dead_control_suppressed']
+
+
+async def test_dead_control_cleared_when_page_state_changes(jev_browser, httpserver, tmp_path):
+	"""If progress_state_key changes before the next subgoal, the armed dead-control suppression must clear."""
+	from tests.ci.jev_support import browser_eval
+	from tests.ci.test_jev_executor import close_driver, routed, start_stage
+
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body="""
+		<button id="dead" type="button">Dead Tab</button>
+		<button id="alt" type="button">Alt Tab</button>
+		<div id="status">Initial status line</div>
+		""",
+	)
+	fake = FakeJev(
+		httpserver,
+		[
+			{'operation': 'CLICK', 'target': 'Dead Tab'},
+			{'operation': 'CLICK', 'target': 'Dead Tab'},
+			{'operation': 'STEP_DONE'},
+		],
+	)
+	try:
+		assert (await routed(agent)).model_output is not None
+		assert (await routed(agent)).model_output is not None
+		# Third route observes second no-effect -> hands back and arms _dead_click
+		assert (await routed(agent)).model_output is None
+		assert executor._dead_click is not None
+		assert executor._dead_click_ttl == 1
+
+		# Mutate visible page state before starting the next subgoal
+		await browser_eval(jev_browser, "document.getElementById('status').textContent = 'Updated status line'")
+		from browser_use.agent.jev.views import DelegateSubgoalParams
+
+		res = await executor.delegate(
+			DelegateSubgoalParams(objective='Retry', completion='Done', reason='State changed'), jev_browser
+		)
+		assert not res.error
+		assert (await routed(agent)).model_output is None
+		assert not fake.errors
+		# Request 2 (new subgoal): Dead Tab must NOT be suppressed because progress_state_key changed
+		req2_criteria = fake.requests[2]['questions']['click_target']['criteria']
+		assert any('Dead Tab' in FakeJev.field(k, v, 'element') for k, v in req2_criteria.items())
+		assert executor._dead_click is None
+	finally:
+		await close_driver(agent)
+
+
+async def test_stagnation_stop_loss_forces_finish_only_at_limit(jev_browser, httpserver, tmp_path):
+	"""Hitting NO_PROGRESS_FINISH_LIMIT (6) forces finish_only=True, emits <stagnation_stop_loss>, and locks schema."""
+	from browser_use.agent.jev.views import NO_PROGRESS_FINISH_LIMIT
+
+	url = serve_page(httpserver, '/stagnation-stop', '<p>Empty cascader</p>')
+	await jev_browser.navigate_to(url)
+	trace_path = tmp_path / 'trace_stop.jsonl'
+	agent = Agent(
+		task='Select option from broken dropdown.',
+		llm=create_mock_llm([]),
+		browser_session=jev_browser,
+		use_judge=False,
+		jev=JevSettings(
+			jev_api_key='local-test',
+			jev_base_url=httpserver.url_for('/'),
+			screenshot_policy='always',
+			trace_path=trace_path,
+		),
+	)
+	assert agent._jev is not None
+	# At limit - 1 (5): advisory <stagnation_decision_point> only, finish_only remains False
+	agent._jev._no_progress_runs = NO_PROGRESS_FINISH_LIMIT - 1
+	res5 = agent._jev._planner((url, 'Empty cascader'))
+	assert agent._jev.finish_only is False
+	assert agent._planner_output_format() is agent.PlannerAgentOutput
+	assert any(isinstance(m.content, str) and '<stagnation_decision_point>' in m.content for m in (res5.context_messages or []))
+
+	# At limit (6): hard stop-loss -> finish_only=True, <stagnation_stop_loss>, schema switches to PlannerDoneAgentOutput
+	agent._jev._no_progress_runs = NO_PROGRESS_FINISH_LIMIT
+	res6 = agent._jev._planner((url, 'Empty cascader'))
+	assert agent._jev.finish_only is True
+	assert agent._planner_output_format() is agent.PlannerDoneAgentOutput
+	assert any(isinstance(m.content, str) and '<stagnation_stop_loss>' in m.content for m in (res6.context_messages or []))
+	assert any(
+		e.get('event') == 'stagnation_stop_loss' and e.get('no_progress_runs') == NO_PROGRESS_FINISH_LIMIT
+		for e in _read_trace(trace_path)
+	)

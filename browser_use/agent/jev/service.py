@@ -64,6 +64,7 @@ from browser_use.agent.jev.views import (
 	NEW_TEXT_MAX_LINES,
 	NO_ACTION_HANDBACK_LIMIT,
 	NO_EFFECT_LIMIT,
+	NO_PROGRESS_FINISH_LIMIT,
 	PAGE_TEXT_LIMIT,
 	REPEAT_LIMIT,
 	REPEAT_WINDOW,
@@ -123,6 +124,30 @@ _VISION_REQUEST_CHAR_BUDGET = 55_000
 _INCREMENT_CONTROL = re.compile(
 	r'^(?:[+−<>‹›«»-]|加|减)$|下一页|上一页|展开|更多|撤销|重做|\b(?:next|prev(?:ious)?|more|undo|redo)\b', re.I
 )
+_MEANINGFUL_EFFECT_KEYS = frozenset(
+	{
+		'label',
+		'readback',
+		'url',
+		'document_changed',
+		'other_selected',
+		'other_cleared',
+		'appeared_selected',
+		'appeared',
+		'left_view',
+	}
+)
+
+
+def _has_meaningful_effect(effect: dict[str, Any]) -> bool:
+	if _MEANINGFUL_EFFECT_KEYS & effect.keys():
+		return True
+	states = effect.get('states')
+	if isinstance(states, list) and len(states) == 2 and isinstance(states[0], dict) and isinstance(states[1], dict):
+		before = {k: v for k, v in states[0].items() if k != 'focused'}
+		after = {k: v for k, v in states[1].items() if k != 'focused'}
+		return before != after
+	return False
 
 
 def _norm_click_name(label: str) -> str:
@@ -516,6 +541,8 @@ class JevExecutor:
 		self._seen_progress_states: set[str] = set()
 		self._stalled_pages: dict[str, tuple[int, str]] = {}
 		self._no_progress_runs = 0
+		self._dead_click: tuple[str, str, int] | None = None
+		self._dead_click_ttl = 0
 		self._planner_page_action = False
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state: BrowserStateSummary | None = None
@@ -666,6 +693,9 @@ class JevExecutor:
 		self._seen_progress_states.clear()
 		self._stalled_pages.clear()
 		self._no_progress_runs = 0
+		self._dead_click = None
+		self._dead_click_ttl = 0
+		self.finish_only = False
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state = None
 		for task in self._summary_tasks:
@@ -975,6 +1005,8 @@ class JevExecutor:
 			self._last_rich_text_field = _TypedField(captured, result.node)
 		self._last_rich_text_format = result.rich_text_format
 		self._no_progress_runs = 0
+		self._dead_click = None
+		self._dead_click_ttl = 0
 		self._planner_actions.append(
 			{
 				'run': 'planner',
@@ -1243,6 +1275,9 @@ class JevExecutor:
 		)
 		self.runs.append(run)
 		self._effects.clear()
+		if navigated:
+			self._dead_click = None
+			self._dead_click_ttl = 0
 		self._last_candidate_limit_omitted = 0
 		self._selected_field = None
 		if selected_rt_node is not None:
@@ -1768,7 +1803,20 @@ class JevExecutor:
 			messages.append(UserMessage(content=handback))
 		elif handback and self.planner_context and self.planner_context.reminders:
 			messages.append(UserMessage(content='\n'.join(self.planner_context.reminders)))
-		if self._no_progress_runs >= 3:
+		if self._no_progress_runs >= NO_PROGRESS_FINISH_LIMIT:
+			terminal_action = 'finish' if self.settings.mode == 'isolated' else 'done'
+			self.finish_only = True
+			self.trace.write('stagnation_stop_loss', self.step, no_progress_runs=self._no_progress_runs)
+			messages.append(
+				UserMessage(
+					content=(
+						f'<stagnation_stop_loss>The last {self._no_progress_runs} delegated stages made no substantive progress. '
+						f'Call {terminal_action} now with verified progress and set success=false naming the unresolved blocker '
+						'if any requirement remains unmet.</stagnation_stop_loss>'
+					)
+				)
+			)
+		elif self._no_progress_runs >= 3:
 			screenshot_hint = (
 				'set screenshot_required=true if layout is ambiguous, ' if self.settings.screenshot_policy == 'smart' else ''
 			)
@@ -1870,6 +1918,36 @@ class JevExecutor:
 				self._no_progress_runs += 1
 				visits, _ = self._stalled_pages.get(url, (0, ''))
 				self._stalled_pages[url] = (visits + 1, detail[:240])
+			recent = run.executed_actions[-NO_EFFECT_LIMIT:]
+			if (
+				reason == 'no_effect'
+				and final_state is not None
+				and obs.editor_format_node is None
+				and not (self._routed_observation and self._routed_observation.jev_alignment_drift)
+				and len(recent) == NO_EFFECT_LIMIT
+				and not any(a.capture_saved for a in run.executed_actions)
+				and all(
+					a.operation == 'CLICK'
+					and a.status == 'executed_ok'
+					and a.target_backend_node_id is not None
+					and a.page_changed is False
+					and a.progress_before is not None
+					and a.progress_before == a.progress_after == final_state
+					and not _has_meaningful_effect(self._effects.get(a.n, {}))
+					for a in recent
+				)
+				and len({a.target_backend_node_id for a in recent}) == 1
+			):
+				dead_node = recent[-1].target_backend_node_id
+				assert dead_node is not None
+				self._dead_click = (url, final_state, dead_node)
+				self._dead_click_ttl = 1
+			elif self._dead_click is not None:
+				self._dead_click = None
+				self._dead_click_ttl = 0
+		elif self._dead_click is not None:
+			self._dead_click = None
+			self._dead_click_ttl = 0
 		self.trace.write(
 			'handback',
 			self.step,
@@ -3009,6 +3087,38 @@ class JevExecutor:
 		)
 		# Pruning narrows offered choices. Scope and action-risk checks still need the whole observed form.
 		clicks = clicks + decision.matching_offscreen_clicks(obs, run)
+		if self._dead_click is not None:
+			dead_doc, dead_prog, dead_node = self._dead_click
+			if (
+				self._dead_click_ttl > 0
+				and obs.url
+				and not obs.state_error
+				and obs.editor_format_node is None
+				and rules.document_key(obs.url) == dead_doc
+				and self._progress_state_key == dead_prog
+			):
+				self._dead_click_ttl -= 1
+				filtered = [
+					c
+					for c in clicks
+					if c.index is None
+					or (node := browser_state_summary.dom_state.selector_map.get(c.index)) is None
+					or node.backend_node_id != dead_node
+				]
+				if 0 < len(filtered) < len(clicks):
+					self.trace.write(
+						'dead_control_suppressed',
+						self.step,
+						run_id=run.id,
+						backend_node_id=dead_node,
+						clicks_before=len(clicks),
+						clicks_after=len(filtered),
+					)
+					clicks = filtered
+			else:
+				self._dead_click_ttl = 0
+			if self._dead_click_ttl <= 0:
+				self._dead_click = None
 		candidate_obs = obs.model_copy(update={'candidates': {**obs.candidates, 'CLICK': clicks}})
 		offered = decision.offered_operations(
 			candidate_obs,
@@ -3228,6 +3338,11 @@ class JevExecutor:
 			),
 			action=[action],
 		)
+		target_node = (
+			browser_state_summary.dom_state.selector_map.get(target.index)
+			if target and target.kind == 'element' and target.index is not None
+			else None
+		)
 		record = ActionRecord(
 			n=len(run.actions) + 1,
 			step=self.step,
@@ -3235,6 +3350,7 @@ class JevExecutor:
 			operation=choice.operation,
 			bu_action=bu_action,
 			target_key=target.key if target else None,
+			target_backend_node_id=target_node.backend_node_id if target_node is not None else None,
 			target_label=target.element()[:120] if target else None,
 			text=text,
 			fingerprint_before=obs.fingerprint,
@@ -3725,6 +3841,17 @@ class JevExecutor:
 			run.no_effect_streak = run.no_effect_streak + 1 if unchanged else 0
 		if record.executed:
 			self._effects[record.n] = observed_effect(record, self._effect_basis, obs, summary, readback)
+			if (
+				record.page_changed is True
+				or (
+					record.progress_before is not None
+					and record.progress_after is not None
+					and record.progress_before != record.progress_after
+				)
+				or record.operation in ('WAIT', 'SCROLL_UP', 'SCROLL_DOWN', 'TYPE_TEXT', 'SELECT')
+			):
+				self._dead_click = None
+				self._dead_click_ttl = 0
 		self._emit_result()
 
 	def _emit_result(self):

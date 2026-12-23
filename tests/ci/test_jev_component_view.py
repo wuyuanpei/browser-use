@@ -33,6 +33,7 @@ async def test_agent_component_modes(monkeypatch, tmp_path, mode, backend, view,
 
 	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_CONTEXT', raising=False)
 	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_ROWS', raising=False)
+	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', raising=False)
 	if view is None:
 		monkeypatch.delenv('BROWSER_USE_JEV_COMPONENT_VIEW', raising=False)
 	else:
@@ -47,7 +48,9 @@ async def test_agent_component_modes(monkeypatch, tmp_path, mode, backend, view,
 	agent = Agent(task='Check the form', llm=create_mock_llm(), jev=settings)
 	assert agent._jev is not None
 	try:
-		assert agent._jev.input_views == components.InputViews(planner=planner, jev=jev, compact_rows=planner)
+		assert agent._jev.input_views == components.InputViews(
+			planner=planner, jev=jev, compact_rows=planner, purify_planner_dom=planner
+		)
 		assert agent._jev.planner_views.layout is planner
 		assert ('an indented tree of page components' in str(agent._message_manager.system_prompt.content)) is planner
 	finally:

@@ -1770,7 +1770,10 @@ def _is_form_control_node(node: EnhancedDOMTreeNode) -> bool:
 		return node.attributes.get('type', 'text').lower() != 'hidden'
 	if tag in {'textarea', 'select'}:
 		return True
-	if node.attributes.get('contenteditable', '').lower() in {'', 'true', 'plaintext-only'} and 'contenteditable' in node.attributes:
+	if (
+		node.attributes.get('contenteditable', '').lower() in {'', 'true', 'plaintext-only'}
+		and 'contenteditable' in node.attributes
+	):
 		return True
 	return node.attributes.get('role') in {'textbox', 'combobox', 'searchbox', 'spinbutton'}
 
@@ -1893,9 +1896,7 @@ def _needs_field_identity(field: Candidate, name_counts: Counter[str]) -> bool:
 	return False
 
 
-def _describe_unlabeled_fields(
-	fields: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]
-) -> None:
+def _describe_unlabeled_fields(fields: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
 	"""Attach preceding exclusive-row labels to unlabeled or generic-placeholder input controls."""
 	unique: list[Candidate] = []
 	seen_ids: set[int] = set()

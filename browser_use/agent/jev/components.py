@@ -490,11 +490,7 @@ def compact_questions(
 	items = []
 	seen = set()
 	fields = original.get('type_text_target', {}).get('criteria', {})
-	field_names = (
-		{c.key: (c.name or '').strip() for c in obs.candidates.get('TYPE_TEXT', [])}
-		if obs is not None
-		else {}
-	)
+	field_names = {c.key: (c.name or '').strip() for c in obs.candidates.get('TYPE_TEXT', [])} if obs is not None else {}
 	for name, q in questions.items():
 		if not name.endswith('_target'):
 			continue

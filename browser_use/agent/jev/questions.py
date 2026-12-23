@@ -98,9 +98,7 @@ TARGET_TABLE_RULE = "Use table row and column labels in context to establish the
 TARGET_REPEATED_RULE = (
 	"For repeated names, nearby_text belongs to that item's branch, and item_position is its DOM order within that group."
 )
-TARGET_NESTED_RULE = (
-	'For nested click candidates with the same label, use their container relationship and observed role to identify the requested control.'
-)
+TARGET_NESTED_RULE = 'For nested click candidates with the same label, use their container relationship and observed role to identify the requested control.'
 
 TYPE_TEXT_TARGET_RULE = (
 	'By default, do not overwrite a field already holding the required value; '

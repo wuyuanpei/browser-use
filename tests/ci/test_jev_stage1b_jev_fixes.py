@@ -354,7 +354,11 @@ async def test_focus_click_review_handles_offscreen_candidate_without_keyerror(t
 		),
 	)
 	questions_dict = {
-		'operation': {'type': 'choice', 'criteria': {'CLICK': {'current_targets': ['[1] button "Save"', '[2] button "Next"']}}, 'instructions': ''},
+		'operation': {
+			'type': 'choice',
+			'criteria': {'CLICK': {'current_targets': ['[1] button "Save"', '[2] button "Next"']}},
+			'instructions': '',
+		},
 		'click_target': {'type': 'choice', 'criteria': {'1': on_btn.criterion(), '2': off_btn.criterion()}, 'instructions': ''},
 	}
 	reply = System1Reply(

@@ -402,3 +402,51 @@ async def test_stagnation_stop_loss_forces_finish_only_at_limit(jev_browser, htt
 		e.get('event') == 'stagnation_stop_loss' and e.get('no_progress_runs') == NO_PROGRESS_FINISH_LIMIT
 		for e in _read_trace(trace_path)
 	)
+
+
+async def test_discarded_click_drift_does_not_trigger_step_error(jev_browser, httpserver, tmp_path):
+	"""A single click_name_drift discard must let System1 re-observe instead of aborting as step_error."""
+	from browser_use.agent.views import AgentStepInfo
+	from tests.ci.jev_support import browser_eval
+	from tests.ci.test_jev_executor import close_driver, routed, start_stage
+
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body='<button id="btn" type="button">保存草稿</button>',
+	)
+	FakeJev(
+		httpserver,
+		[
+			{'operation': 'CLICK', 'target': '保存草稿'},
+			{'operation': 'CLICK', 'target': '继续编辑'},
+		],
+	)
+	try:
+		out1 = await routed(agent, execute=False)
+		assert out1.model_output is not None
+		await browser_eval(jev_browser, "document.getElementById('btn').textContent = '继续编辑'")
+		agent.state.last_model_output = out1.model_output
+		await agent._execute_actions()
+		assert executor.last_step_was_discarded() is True
+		await agent._post_process()
+		assert agent.state.consecutive_failures == 0
+
+		summary2 = await agent._prepare_context(AgentStepInfo(1, 20))
+		out2 = await executor.route(agent, summary2)
+		assert out2.model_output is not None
+		assert executor.runs[-1].handback is None
+	finally:
+		await close_driver(agent)
+
+
+def test_negative_save_and_submit_constraints_block_controls():
+	from browser_use.agent.jev import rules
+
+	assert rules.forbids_save('编辑个人资料但不要保存或提交') is True
+	assert rules.forbids_submit('只填1-10题，填写就好，不要提交') is True
+	assert rules.forbids_save('新建一篇笔记并保存') is False
+	assert rules.is_save_control('button', '保存') is True
+	assert rules.is_save_control('link', '保存') is False
+	assert rules.is_submit_control('button', '提交') is True

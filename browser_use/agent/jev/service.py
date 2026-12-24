@@ -2163,8 +2163,19 @@ class JevExecutor:
 		if self.gate.is_off('risky_action'):
 			return None
 		target = choice.target
-		effect = target.risky_effect if target and choice.operation == 'CLICK' else None
 		label = target.element() if target else ''
+		if choice.operation == 'CLICK' and target is not None:
+			forbidden_kind = None
+			if rules.forbids_save(self.agent.task) and rules.is_save_control(target.role, target.name):
+				forbidden_kind = 'saving'
+			elif rules.forbids_submit(self.agent.task) and rules.is_submit_control(target.role, target.name):
+				forbidden_kind = 'submitting'
+			if forbidden_kind is not None:
+				detail = f'forbidden_{forbidden_kind}: {label}'
+				self.gate.evaluate('risky_action', True, detail, self.step)
+				if self.settings.checks.mode('risky_action') != 'record':
+					return 'risk_denied', f'The original task explicitly forbids {forbidden_kind}; do not click {label}.'
+		effect = target.risky_effect if target and choice.operation == 'CLICK' else None
 		via = None
 		if choice.operation == 'PRESS_ENTER' and target is not None:
 			inherited = rules.enter_effect(target, obs.candidates.get('CLICK', []))
@@ -3247,6 +3258,12 @@ class JevExecutor:
 			jpeg.write_bytes(base64.b64decode(request.image.jpeg_b64, validate=True))
 			record['request_images'] = {'page-screenshot': jpeg.name}
 		path.write_text(json.dumps(record, ensure_ascii=False, allow_nan=False, default=str), encoding='utf-8')
+
+	def last_step_was_discarded(self) -> bool:
+		if self._source != 'system1' or self.active_run is None or not self.active_run.actions:
+			return False
+		last = self.active_run.actions[-1]
+		return last.step == self.step and last.status == 'discarded'
 
 	async def on_dispatch(self, agent: 'Agent') -> ActionResult | None:
 		record = self.pending_record

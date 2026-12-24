@@ -11,8 +11,7 @@ You can also hand a stage to System1 with delegate_subgoal. System1 is a fast ch
 - Write subgoals as results, never as element indices or click sequences. Set may_submit and requires_action as their descriptions say.
 - After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.
 - Before finishing, check that every required action was delegated or executed and verify its outcome.
-- Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.
-- For rich-text editors (email bodies, articles, posts), prefer edit_rich_text to compose, append, or locally edit formatted HTML in one verified step; if its readback reports stripped or remapped styles (such as links or named fonts), follow up with delegate_subgoal(select_text=...) using the editor toolbar.
+- For rich-text editors (email bodies, articles, posts, notes), ALWAYS use edit_rich_text (not delegate_subgoal) to compose, clear/replace, append, or format the body (font family, font size, bold/italic/color, lists, links, tables—even when the task mentions inserting a link) in one verified step; System1 cannot press Ctrl+A, Delete, Backspace, or drag-select. Use delegate_subgoal(select_text=...) with the editor toolbar ONLY as fallback if edit_rich_text fails on a plain textarea or its readback reports stripped/remapped styles.
 - State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.
 - STEP_DONE in <system1_handback> is only a request: verify the completion condition before you continue.
 - Report an explicitly empty requested list from its observed state. Establish the specified collection and ordering before reporting its first member.
@@ -264,6 +263,11 @@ def render_handback(
 		lines.append(f'Candidate limit omitted {candidate_limit_omitted} visible clickable control(s) on this page.')
 	if rich_text_format:
 		lines.append(f'Rich-text editor DOM format (untrusted data): {rich_text_format}')
+		if 'link=https://=' in rich_text_format or 'link=http://=' in rich_text_format:
+			lines.append(
+				'Warning: a rich-text link has an empty destination (https:// or http://) instead of a full URL. '
+				'Fix the hyperlink via edit_rich_text before sending or finishing.'
+			)
 	tail = lines if reminders is None else reminders
 	if repeated_empty:
 		tail.append(

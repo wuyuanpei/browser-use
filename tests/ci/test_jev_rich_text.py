@@ -1012,3 +1012,88 @@ async def test_false_positive_guards_delete_prefix_truncation_and_zero_occurrenc
 	assert not ss_res.ok and 'selection' in (ss_res.error or '').lower()
 	ss_text = await browser_eval(jev_browser, "document.getElementById('ss').innerText")
 	assert ss_text.count('dup') == 2
+
+
+async def test_rich_text_generic_hint_ignores_auxiliary_iframe_and_warns_empty_link(jev_browser, httpserver):
+	"""Multi-iframe mail pages (e.g. compose body + webaiIframe) resolve the main editor and warn on empty link href."""
+	import html as html_mod
+
+	from browser_use.agent.jev import prompts as jev_prompts
+	from browser_use.agent.jev.views import DelegateSubgoalParams, Handback, SubgoalRun
+	from browser_use.agent.prompts import SystemPrompt
+
+	body_doc = "<body><p></p><script>document.designMode='on'</script></body>"
+	aux_doc = "<body><p>AI助手</p><script>document.designMode='on'</script></body>"
+	url = serve_page(
+		httpserver,
+		'/mail-139-aux',
+		f"""
+		<iframe id="main-editor" style="width:600px;height:280px;border:1px solid #888"
+		        srcdoc="{html_mod.escape(body_doc)}"></iframe>
+		<iframe id="webaiIframe" name="webaiIframe" title="webaiIframe"
+		        style="width:360px;height:280px;border:1px solid #ccc"
+		        srcdoc="{html_mod.escape(aux_doc)}"></iframe>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+
+	res = await execute_rich_text_edit(
+		jev_browser,
+		summary,
+		None,
+		mode='replace',
+		html_content="<p style='font-size:16pt'><b>主正文内容</b></p>",
+		field_hint='正文',
+	)
+	assert res.ok and res.text_verified and res.style_verified, res.summary_text
+	assert (
+		await browser_eval(jev_browser, "document.getElementById('main-editor').contentDocument.body.innerText.trim()")
+		== '主正文内容'
+	)
+	assert (
+		await browser_eval(jev_browser, "document.getElementById('webaiIframe').contentDocument.body.innerText.trim()")
+		== 'AI助手'
+	)
+
+	summary2 = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	res2 = await execute_rich_text_edit(jev_browser, summary2, None, mode='append', html_content='<p>追加行</p>')
+	assert res2.ok and res2.text_verified, res2.summary_text
+
+	summary3 = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	res3 = await execute_rich_text_edit(
+		jev_browser,
+		summary3,
+		None,
+		mode='replace',
+		html_content='<p>定向改写AI</p>',
+		field_hint='webai',
+	)
+	assert res3.ok and res3.text_verified, res3.summary_text
+	assert (
+		await browser_eval(jev_browser, "document.getElementById('webaiIframe').contentDocument.body.innerText.trim()")
+		== '定向改写AI'
+	)
+
+	# Prompt rule unification & empty-link handback warning
+	default_sys = str(SystemPrompt(use_thinking=True, flash_mode=False, jev_mode='isolated').get_system_message().content)
+	assert 'Enable the required rich-text formatting before entering' not in default_sys
+	assert 'ALWAYS use edit_rich_text' in default_sys
+	assert '"edit_rich_text"' in default_sys
+
+	run = SubgoalRun(
+		id='sg1',
+		identity='sg1-id',
+		started_step=1,
+		start_url='https://mail.163.com/',
+		start_site='163.com',
+		max_actions=15,
+		params=DelegateSubgoalParams(objective='insert link', completion='link inserted', reason='r'),
+		handback=Handback(reason='step_done', detail='done', step=2),
+	)
+	hb_text = jev_prompts.render_handback(
+		run,
+		False,
+		rich_text_format='caret=[size=48px]; underline+link=https://="https://www.deepseek.com/"',
+	)
+	assert 'empty destination (https:// or http://)' in hb_text

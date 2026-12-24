@@ -47,6 +47,8 @@ parts of the page. The current field value is existing data, not the requested a
 from its current value alone.
 Interpret a field within its observed section and currently selected mode. A placeholder may stay unchanged after a
 related selector changes; use page.text and recent actions to resolve its meaning.
+A field with rich_text=true (including generic names like "iframe body") is the main email or document body editor;
+return the requested body text when the subgoal targets writing or replacing the body.
 If that relationship is clear and the goal supplies the value, use it despite a generic or stale placeholder.
 If the selected field is unrelated or its meaning or value cannot be established, return {"text": null}.
 An explicit request to re-enter input still requires the requested value when the current value matches.

@@ -373,3 +373,30 @@ async def test_focus_click_review_handles_offscreen_candidate_without_keyerror(t
 	proofs, aliases = await ex._focus_click_review(summary, obs, reply, questions_dict)
 	assert proofs == {} and aliases == {}
 	await ex.aclose()
+
+
+def test_iframe_body_field_info_and_literal_resolution_with_auxiliary_iframe():
+	from browser_use.agent.jev import prompts
+
+	main_body = Candidate(
+		key='101', kind='element', index=101, role='textbox', tag='body', name='iframe body', editable=True, rich_text=True
+	)
+	aux_body = Candidate(
+		key='102',
+		kind='element',
+		index=102,
+		role='textbox',
+		tag='body',
+		name='webaiIframe (iframe body)',
+		editable=True,
+		rich_text=True,
+	)
+	plain_subj = Candidate(key='103', kind='element', index=103, role='textbox', tag='input', name='主题', editable=True)
+
+	assert helpers.field_info(main_body).get('rich_text') is True
+	assert 'rich_text' not in helpers.field_info(plain_subj)
+	assert 'rich_text=true' in prompts.TEXT_PROMPT
+
+	val = decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', main_body, [plain_subj, main_body, aux_body])
+	assert val == '明早九点开会'
+	assert decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', aux_body, [plain_subj, main_body, aux_body]) is None

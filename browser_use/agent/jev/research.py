@@ -131,6 +131,27 @@ class CaptureStore:
 				preview = self._preview_summary(record)
 				summary_text = f'[preview] {preview}' if preview else '(summary unavailable)'
 			lines.append(f'- {record.id} | {record.url} | {record.title} | {summary_text}')
-			if record.links:
-				lines.append('  links: ' + '; '.join(f'{link["text"]} -> {link["url"]}' for link in record.links[:10]))
+			if display_links := _display_capture_links(record):
+				lines.append('  links: ' + '; '.join(f'{link["text"]} -> {link["url"]}' for link in display_links))
 		return '\n'.join([*lines, '</jev_state>'])
+
+
+_REGULATORY_LINK_HOSTS = frozenset({'beian.miit.gov.cn', 'www.beian.gov.cn', 'beian.gov.cn'})
+
+
+def _display_capture_links(record: Capture, *, limit: int = 6) -> list[dict[str, str]]:
+	"""Trim unambiguous regulatory footer noise for Planner display while keeping raw record.links intact."""
+	if not record.links:
+		return []
+	page_host = (urlsplit(record.url).hostname or '').lower()
+	primary: list[dict[str, str]] = []
+	secondary: list[dict[str, str]] = []
+	for link in record.links:
+		host = (urlsplit(link['url']).hostname or '').lower()
+		if host in _REGULATORY_LINK_HOSTS:
+			continue
+		if page_host and (host == page_host or host.endswith('.' + page_host)):
+			primary.append(link)
+		else:
+			secondary.append(link)
+	return (primary + secondary)[:limit]

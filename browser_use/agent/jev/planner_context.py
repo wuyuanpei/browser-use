@@ -14,10 +14,11 @@ if TYPE_CHECKING:
 
 COLLECT_RULE = (
 	'COLLECT saves the current viewport text, while browser_state can include other items offscreen. '
-	'For multi-item reading, if the viewport contains an unsaved requested body, make saving it the '
-	'next stage before scrolling to another item. One capture can cover items visible together. '
-	'Associate an expand control with its own item using its container or surrounding text. '
-	'For a truncated body, expand that item and save the newly revealed text.'
+	'Use COLLECT only when the viewport shows requested item details or fields that would be lost after '
+	'scrolling or navigating (skip bare search-result lists, unexpanded stubs, or tag-only posts without '
+	'requested text). For multi-item reading, one stage may expand and COLLECT multiple qualifying items '
+	'sequentially, and one capture can cover items visible together. Associate an expand control with its '
+	'own item using its container or surrounding text.'
 )
 REVIEW_RULE = (
 	'STEP_DONE is only a request. Verify completion against browser_state '

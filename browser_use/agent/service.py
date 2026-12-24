@@ -620,12 +620,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				jev_mode=active_jev.mode if active_jev is not None and active_jev.mode != 'off' else None,
 				jev_screenshot_policy=active_jev.screenshot_policy if active_jev is not None else 'off',
 				jev_component_view=self._jev is not None and self._jev.input_views.planner,
-				jev_compact_output=bool(
-					not self.settings.flash_mode
-					and self.settings.use_thinking
-					and active_jev is not None
-					and active_jev.compact_planner_output
-				),
+				jev_compact_output=self._use_compact_planner_output(),
 			).get_system_message(),
 			file_system=self.file_system,
 			state=self.state.message_manager_state,
@@ -897,13 +892,24 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			return AgentOutput.type_with_custom_actions(actions)
 		return AgentOutput.type_with_custom_actions_no_thinking(actions)
 
-	def _planner_output_model_for_actions(self, actions: type[ActionModel]) -> type[AgentOutput]:
+	def _use_compact_planner_output(self) -> bool:
+		"""Return True when the stripped 3-key compact AgentOutput schema is safe and enabled."""
 		if (
-			not self.settings.flash_mode
-			and self.settings.use_thinking
-			and self._jev is not None
-			and self._jev.settings.compact_planner_output
+			self._jev is None
+			or not self._jev.settings.compact_planner_output
+			or not self.settings.use_thinking
+			or self.settings.flash_mode
 		):
+			return False
+		# Non-thinking DeepSeek models (e.g. deepseek-flash) lose the AgentOutput envelope when
+		# evaluation_previous_goal / next_goal are stripped from the tool schema, flattening inner
+		# action params to top-level. Keep the full AgentOutput schema for them.
+		if getattr(self.llm, 'provider', None) == 'deepseek' and not getattr(self.llm, 'thinking', False):
+			return False
+		return True
+
+	def _planner_output_model_for_actions(self, actions: type[ActionModel]) -> type[AgentOutput]:
+		if self._use_compact_planner_output():
 			return AgentOutput.type_with_custom_actions_compact_thinking(actions)
 		return self._output_model_for_actions(actions)
 

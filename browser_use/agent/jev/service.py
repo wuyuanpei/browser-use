@@ -1110,7 +1110,9 @@ class JevExecutor:
 		)
 		messages = [UserMessage(content=context)]
 		if records := self.captures.records[self._first_capture :]:
-			limit = min(PAGE_TEXT_LIMIT, VISIBLE_TEXT_LIMIT // len(records))
+			# Keep a stable per-capture display cap (only shrinking beyond 20 captures) so earlier
+			# captures do not mutate length as new captures arrive; full text stays in capture files.
+			limit = min(PAGE_TEXT_LIMIT, 2_500, VISIBLE_TEXT_LIMIT // len(records))
 			sensitive = collect_sensitive_data_values(self.agent.sensitive_data or {})
 			evidence = [
 				{

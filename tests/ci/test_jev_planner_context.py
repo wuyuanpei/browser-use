@@ -289,3 +289,60 @@ def test_compact_history_strips_only_strict_single_line_system1_noise():
 
 	assert '(operation p=0.91' in (items[1].memory or '')
 	assert items[1].action_results is not None
+
+
+def test_non_thinking_deepseek_keeps_full_schema_with_inplace_brevity_and_capture_cleanup(tmp_path):
+	from browser_use.agent.jev import planner_context, research
+	from browser_use.llm.deepseek.chat import ChatDeepSeek
+
+	# 1. Non-thinking DeepSeek keeps full 7-key AgentOutput + gets in-place <output> brevity.
+	ds_no_think = ChatDeepSeek(model='deepseek-flash', api_key='test-key', thinking=False)
+	ds_agent = Agent(
+		task='Read posts',
+		llm=ds_no_think,
+		jev=JevSettings(jev_api_key='local-test', trace_path=tmp_path / 'ds_trace.jsonl'),
+	)
+	assert ds_agent._use_compact_planner_output() is False
+	ds_schema = ds_agent._planner_output_format().model_json_schema()
+	assert 'evaluation_previous_goal' in ds_schema['properties'] and 'next_goal' in ds_schema['properties']
+	sys_txt = str(ds_agent._message_manager.system_prompt.content)
+	assert '<compact_output>' not in sys_txt
+	assert '1-2 brief sentences (<=50 words)' in sys_txt
+	assert 'Leave "current_plan_item" and "plan_update" null' in sys_txt
+	assert sys_txt.index('Leave "current_plan_item" and "plan_update" null') < sys_txt.index('</output>')
+
+	# Thinking DeepSeek still uses compact 3-key schema.
+	ds_think = ChatDeepSeek(model='deepseek-flash', api_key='test-key', thinking=True)
+	ds_think_agent = Agent(
+		task='Read posts',
+		llm=ds_think,
+		jev=JevSettings(jev_api_key='local-test', trace_path=tmp_path / 'ds_think_trace.jsonl'),
+	)
+	assert ds_think_agent._use_compact_planner_output() is True
+
+	# 2. COLLECT_RULE skips bare search lists / tag-only stubs while allowing sequential qualifying items.
+	assert 'make saving it the next stage' not in planner_context.COLLECT_RULE
+	assert 'skip bare search-result lists' in planner_context.COLLECT_RULE
+	assert 'expand and COLLECT multiple qualifying items sequentially' in planner_context.COLLECT_RULE
+
+	# 3. _display_capture_links filters regulatory beian hosts and caps at 6 while keeping raw record.links.
+	raw_links = [
+		{'text': '沪ICP备13030189号', 'url': 'https://beian.miit.gov.cn/'},
+		{'text': '沪公网安备', 'url': 'https://www.beian.gov.cn/portal/registerSystemInfo'},
+		*[{'text': f'笔记{i}', 'url': f'https://www.xiaohongshu.com/explore/{i}'} for i in range(8)],
+	]
+	cap = research.Capture(
+		id='p1',
+		agent_id='a1',
+		run_id='sg1',
+		step=1,
+		observed_at='2026-12-23T00:00:00Z',
+		url='https://www.xiaohongshu.com/search_result',
+		title='Search',
+		text='content',
+		links=raw_links,
+	)
+	shown = research._display_capture_links(cap)
+	assert len(shown) == 6
+	assert all('beian' not in item['url'] for item in shown)
+	assert len(cap.links) == 10

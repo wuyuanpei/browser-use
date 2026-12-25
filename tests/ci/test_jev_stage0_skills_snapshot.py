@@ -97,9 +97,7 @@ async def test_skill_load_returns_error_action_result_on_unknown_skill(monkeypat
 
 
 async def test_on_new_task_aligned_resets_capture_deduplication_consistently(tmp_path):
-	agent = make_agent(
-		'Task A', [], JevSettings(jev_api_key='test', context_mode='aligned', trace_path=tmp_path / 'trace.jsonl')
-	)
+	agent = make_agent('Task A', [], JevSettings(jev_api_key='test', context_mode='aligned', trace_path=tmp_path / 'trace.jsonl'))
 	ex = agent._jev
 	assert ex is not None and ex.planner_context is not None
 	page = {'url': 'https://example.test/doc', 'title': 'Doc', 'text': 'Important document body text.', 'links': []}

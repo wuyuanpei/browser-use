@@ -145,7 +145,10 @@ def _safe_href(raw: str | None) -> str | None:
 		return None
 	try:
 		parsed = urlsplit(cleaned)
+		port = parsed.port
 	except ValueError:
+		return None
+	if port is not None and port == 0:
 		return None
 	scheme = parsed.scheme.lower()
 	if scheme in {'http', 'https'}:
@@ -240,10 +243,16 @@ class SanitizedHtml:
 	plain_text: str
 	is_plain_text: bool
 	has_block_markup: bool
+	starts_with_block: bool = False
+	block_lines: list[str] = field(default_factory=list)
 	runs: list[ExpectedRun] = field(default_factory=list)
 	ul_items: list[str] = field(default_factory=list)
 	ol_items: list[str] = field(default_factory=list)
+	ul_lists: list[list[str]] = field(default_factory=list)
+	ol_lists: list[list[str]] = field(default_factory=list)
 	table_cells: list[str] = field(default_factory=list)
+	table_rows: list[list[str]] = field(default_factory=list)
+	tables: list[list[list[str]]] = field(default_factory=list)
 
 
 class _WhitelistSanitizer(HTMLParser):
@@ -256,13 +265,35 @@ class _WhitelistSanitizer(HTMLParser):
 		self.runs: list[ExpectedRun] = []
 		self.ul_items: list[str] = []
 		self.ol_items: list[str] = []
+		self.ul_lists: list[list[str]] = []
+		self.ol_lists: list[list[str]] = []
 		self.table_cells: list[str] = []
+		self.table_rows: list[list[str]] = []
+		self.tables: list[list[list[str]]] = []
 		self._li_stack: list[tuple[str, list[str]]] = []
+		self._list_stack: list[tuple[str, list[str]]] = []
 		self._cell_stack: list[list[str]] = []
+		self._row_stack: list[list[str]] = []
+		self._table_stack: list[list[list[str]]] = []
 		self.has_block_markup: bool = False
+		self.starts_with_block: bool = False
+		self._saw_leading_token: bool = False
+		self.block_lines: list[str] = []
+		self._cur_block_parts: list[str] = []
 		self.saw_allowed_tag: bool = False
 		self._last_ended_space: bool = False
 		self._run_break: bool = False
+
+	def _flush_block_line(self) -> None:
+		if not self._cur_block_parts:
+			return
+		line = ' '.join(''.join(self._cur_block_parts).split())
+		self._cur_block_parts.clear()
+		if line:
+			self.block_lines.append(line)
+
+	def _in_pre(self) -> bool:
+		return any(tag == 'pre' for tag, _ in self.tag_stack)
 
 	def _active_style(self) -> dict[str, Any]:
 		acc: dict[str, Any] = {
@@ -302,8 +333,16 @@ class _WhitelistSanitizer(HTMLParser):
 		if tag not in VOID_TAGS and len(self.tag_stack) >= 64:
 			return
 		self.saw_allowed_tag = True
+		if not self._saw_leading_token and tag in (BLOCK_TAGS | {'br'}):
+			self.starts_with_block = True
+			self._saw_leading_token = True
 		if tag in BLOCK_TAGS:
 			self.has_block_markup = True
+			self._flush_block_line()
+		elif tag == 'br':
+			self._flush_block_line()
+		elif tag in {'td', 'th'} and self._cur_block_parts:
+			self._cur_block_parts.append(' ')
 		if tag in (BLOCK_TAGS | {'td', 'th', 'br'}):
 			self._run_break = True
 		attr_map = {k.lower(): v for k, v in attrs if k}
@@ -372,11 +411,55 @@ class _WhitelistSanitizer(HTMLParser):
 			self.plain_parts.append('\n')
 			return
 		self.tag_stack.append((tag, delta))
-		if tag == 'li':
+		if tag in {'ul', 'ol'}:
+			self._list_stack.append((tag, []))
+		elif tag == 'li':
 			kind = self._current_list_kind() or 'ul'
 			self._li_stack.append((kind, []))
+		elif tag == 'table':
+			self._table_stack.append([])
+		elif tag == 'tr':
+			self._row_stack.append([])
 		elif tag in {'td', 'th'}:
 			self._cell_stack.append([])
+
+	def _close_popped_tag(self, popped: str) -> None:
+		self.out.append(f'</{popped}>')
+		if popped in (BLOCK_TAGS | {'td', 'th'}) and self.plain_parts and not self.plain_parts[-1].endswith('\n'):
+			self.plain_parts.append('\n')
+		if popped in BLOCK_TAGS:
+			self._flush_block_line()
+		if popped in (BLOCK_TAGS | {'td', 'th'}):
+			self._run_break = True
+		if popped == 'li' and self._li_stack:
+			kind, parts = self._li_stack.pop()
+			item_text = ' '.join(''.join(parts).split())
+			if item_text:
+				(self.ol_items if kind == 'ol' else self.ul_items).append(item_text)
+				for list_kind, list_items in reversed(self._list_stack):
+					if list_kind == kind:
+						list_items.append(item_text)
+						break
+		elif popped in {'ul', 'ol'} and self._list_stack:
+			list_kind, list_items = self._list_stack.pop()
+			if list_items:
+				(self.ol_lists if list_kind == 'ol' else self.ul_lists).append(list_items)
+		elif popped in {'td', 'th'} and self._cell_stack:
+			cell_text = ' '.join(''.join(self._cell_stack.pop()).split())
+			if cell_text:
+				self.table_cells.append(cell_text)
+			if self._row_stack:
+				self._row_stack[-1].append(cell_text)
+		elif popped == 'tr' and self._row_stack:
+			row = self._row_stack.pop()
+			if any(row):
+				self.table_rows.append(row)
+				if self._table_stack:
+					self._table_stack[-1].append(row)
+		elif popped == 'table' and self._table_stack:
+			tbl = self._table_stack.pop()
+			if tbl:
+				self.tables.append(tbl)
 
 	def handle_endtag(self, tag: str) -> None:
 		tag = tag.lower()
@@ -392,26 +475,24 @@ class _WhitelistSanitizer(HTMLParser):
 			return
 		while len(self.tag_stack) > match_idx:
 			popped, _ = self.tag_stack.pop()
-			self.out.append(f'</{popped}>')
-			if popped in (BLOCK_TAGS | {'td', 'th'}) and self.plain_parts and not self.plain_parts[-1].endswith('\n'):
-				self.plain_parts.append('\n')
-			if popped in (BLOCK_TAGS | {'td', 'th'}):
-				self._run_break = True
-			if popped == 'li' and self._li_stack:
-				kind, parts = self._li_stack.pop()
-				item_text = ' '.join(''.join(parts).split())
-				if item_text:
-					(self.ol_items if kind == 'ol' else self.ul_items).append(item_text)
-			elif popped in {'td', 'th'} and self._cell_stack:
-				cell_text = ' '.join(''.join(self._cell_stack.pop()).split())
-				if cell_text:
-					self.table_cells.append(cell_text)
+			self._close_popped_tag(popped)
 
 	def handle_data(self, data: str) -> None:
 		if self.drop_depth > 0 or not data:
 			return
+		if not self._saw_leading_token and data.strip():
+			self._saw_leading_token = True
 		self.out.append(html.escape(data, quote=False))
 		self.plain_parts.append(data)
+		if self._in_pre() and '\n' in data:
+			parts = data.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+			for idx, part in enumerate(parts):
+				if idx > 0:
+					self._flush_block_line()
+				if part:
+					self._cur_block_parts.append(part)
+		else:
+			self._cur_block_parts.append(data)
 		if self._li_stack:
 			self._li_stack[-1][1].append(data)
 		if self._cell_stack:
@@ -468,16 +549,8 @@ class _WhitelistSanitizer(HTMLParser):
 	def finalize(self) -> None:
 		while self.tag_stack:
 			popped, _ = self.tag_stack.pop()
-			self.out.append(f'</{popped}>')
-			if popped == 'li' and self._li_stack:
-				kind, parts = self._li_stack.pop()
-				item_text = ' '.join(''.join(parts).split())
-				if item_text:
-					(self.ol_items if kind == 'ol' else self.ul_items).append(item_text)
-			elif popped in {'td', 'th'} and self._cell_stack:
-				cell_text = ' '.join(''.join(self._cell_stack.pop()).split())
-				if cell_text:
-					self.table_cells.append(cell_text)
+			self._close_popped_tag(popped)
+		self._flush_block_line()
 
 
 MAX_RICH_HTML_CHARS = 100_000
@@ -492,11 +565,14 @@ def sanitize_rich_html(raw: str) -> SanitizedHtml:
 		rendered = escaped.replace('\n', '<br>')
 		plain = raw.replace('\r\n', '\n').replace('\r', '\n')
 		runs = [ExpectedRun(text=' '.join(plain.split()))] if plain.strip() else []
+		block_lines = [' '.join(line.split()) for line in plain.split('\n') if line.strip()]
 		return SanitizedHtml(
 			html=rendered,
 			plain_text=plain,
 			is_plain_text=True,
 			has_block_markup=False,
+			starts_with_block=bool(re.match(r'^[ \t]*\n', plain)),
+			block_lines=block_lines[:60],
 			runs=runs,
 		)
 	parser = _WhitelistSanitizer()
@@ -512,10 +588,16 @@ def sanitize_rich_html(raw: str) -> SanitizedHtml:
 		plain_text=plain,
 		is_plain_text=is_plain,
 		has_block_markup=parser.has_block_markup,
+		starts_with_block=parser.starts_with_block,
+		block_lines=parser.block_lines[:60],
 		runs=parser.runs[:40],
 		ul_items=parser.ul_items[:24],
 		ol_items=parser.ol_items[:24],
+		ul_lists=[lst[:24] for lst in parser.ul_lists[:12]],
+		ol_lists=[lst[:24] for lst in parser.ol_lists[:12]],
 		table_cells=parser.table_cells[:36],
+		table_rows=[row[:16] for row in parser.table_rows[:24]],
+		tables=[[row[:16] for row in tbl[:24]] for tbl in parser.tables[:8]],
 	)
 
 
@@ -654,33 +736,48 @@ def _iframe_body_candidates(dom_tree: EnhancedDOMTreeNode | None) -> list[tuple[
 _GENERIC_EDITOR_LABELS = frozenset({'div', 'body', 'html', 'p', 'section', 'article', 'editor', 'iframe body'})
 _AUXILIARY_EDITOR_TOKENS = (
 	'webai',
-	'aiassistant',
 	'copilot',
+	'assistant',
 	'chatbot',
+	'aiassistant',
 	'aichat',
 	'ai助手',
+	'智能助手',
+	'写作助手',
+	'正文助手',
+	'sidebar',
 )
 _GENERIC_EDITOR_HINTS = frozenset(
 	{
 		'正文',
 		'邮件正文',
 		'文章正文',
+		'文档正文',
 		'内容',
 		'正文内容',
+		'文本',
 		'编辑器',
 		'富文本',
 		'富文本编辑器',
 		'body',
 		'content',
 		'editor',
+		'text',
+		'rich text',
+		'rich-text',
+		'richtext',
+		'rich text editor',
 		'main',
+		'main editor',
 		'message',
 		'compose',
 		'article',
 		'email body',
 		'mail body',
+		'document body',
 	}
 )
+_GENERIC_EDITOR_HINTS_COMPACT = frozenset(re.sub(r'[\s_-]+', '', h) for h in _GENERIC_EDITOR_HINTS)
 
 
 def resolve_rich_text_editor(
@@ -828,7 +925,9 @@ def resolve_rich_text_editor(
 		editors = raw_editors
 
 	def _editor_attr_blob(ed: ResolvedEditor) -> str:
-		blob = ' '.join((ed.node.attributes or {}).get(k, '') for k in ('aria-label', 'placeholder', 'title', 'id', 'class'))
+		blob = ' '.join(
+			(ed.node.attributes or {}).get(k, '') for k in ('aria-label', 'placeholder', 'title', 'name', 'id', 'class')
+		)
 		if ed.iframe_node is not None:
 			blob += ' ' + ' '.join(
 				(ed.iframe_node.attributes or {}).get(k, '') for k in ('aria-label', 'title', 'name', 'id', 'class')
@@ -837,16 +936,22 @@ def resolve_rich_text_editor(
 
 	def _is_auxiliary_editor(ed: ResolvedEditor) -> bool:
 		haystack = re.sub(r'[\s_-]+', '', f'{ed.label} {_editor_attr_blob(ed)}'.casefold())
-		return any(tok in haystack for tok in _AUXILIARY_EDITOR_TOKENS)
+		return any(tok in haystack for tok in _AUXILIARY_EDITOR_TOKENS) or bool(re.search(r'ai.{0,4}助手', haystack))
 
 	if field_hint and field_hint.strip():
 		hint = ' '.join(field_hint.casefold().split())
-		if hint in _GENERIC_EDITOR_HINTS:
-			# Generic body hint (e.g. "正文", "body"): exclude auxiliary AI/chat iframes BEFORE matching
-			# so an AI widget titled "AI 正文助手" or a focused auxiliary iframe never wins over the main body.
+		compact_hint = re.sub(r'[\s_-]+', '', hint)
+		if hint in _GENERIC_EDITOR_HINTS or compact_hint in _GENERIC_EDITOR_HINTS_COMPACT:
+			# Generic body/editor hint (e.g. "正文", "body", "editor"): exclude auxiliary AI/chat/sidebar
+			# editors FIRST and NEVER fall back to them when no primary editor remains.
 			non_aux = [ed for ed in editors if not _is_auxiliary_editor(ed)]
-			if non_aux:
-				editors = non_aux
+			if not non_aux:
+				labels = ', '.join(f'"{ed.label}"' for ed in editors[:6])
+				return (
+					None,
+					f'Only auxiliary rich-text editor(s) are visible ({labels}); pass an explicit field_hint to target one.',
+				)
+			editors = non_aux
 			if len(editors) == 1:
 				return editors[0], None
 			matched = [ed for ed in editors if hint in ed.label.casefold() or hint in _editor_attr_blob(ed).casefold()]
@@ -860,12 +965,21 @@ def resolve_rich_text_editor(
 				attr_blob = _editor_attr_blob(ed)
 				if hint in ed.label.casefold() or hint in attr_blob.casefold():
 					matched.append(ed)
+			if not matched and len(compact_hint) >= 2:
+				for ed in editors:
+					compact_hay = re.sub(r'[\s_-]+', '', f'{ed.label} {_editor_attr_blob(ed)}'.casefold())
+					if compact_hint in compact_hay:
+						matched.append(ed)
 			if len(matched) == 1:
 				return matched[0], None
 			if len(matched) > 1:
 				editors = matched
-			elif len(editors) == 1 and (
-				editors[0].label.casefold() in _GENERIC_EDITOR_LABELS or editors[0].label.casefold().endswith('(iframe body)')
+			elif (
+				len(editors) == 1
+				and not _is_auxiliary_editor(editors[0])
+				and (
+					editors[0].label.casefold() in _GENERIC_EDITOR_LABELS or editors[0].label.casefold().endswith('(iframe body)')
+				)
 			):
 				return editors[0], None
 			else:
@@ -873,16 +987,20 @@ def resolve_rich_text_editor(
 				return None, f'No rich-text editor matched field_hint="{field_hint}". Visible editors: {labels}.'
 	else:
 		# No explicit hint: honor an explicit preferred_node binding first (e.g. follow-up select_text on the
-		# exact editor just edited), before filtering auxiliary iframes out of multi-editor fallbacks.
+		# exact editor just edited), before filtering auxiliary editors out of automatic selection.
 		if preferred_node is not None:
 			pref_key = (preferred_node.target_id, preferred_node.backend_node_id)
 			for ed in editors:
 				if (ed.node.target_id, ed.node.backend_node_id) == pref_key:
 					return ed, None
-		if len(editors) > 1:
-			non_aux = [ed for ed in editors if not _is_auxiliary_editor(ed)]
-			if non_aux:
-				editors = non_aux
+		non_aux = [ed for ed in editors if not _is_auxiliary_editor(ed)]
+		if not non_aux:
+			labels = ', '.join(f'"{ed.label}"' for ed in editors[:6])
+			return (
+				None,
+				f'Only auxiliary rich-text editor(s) are visible ({labels}); pass an explicit field_hint to target one.',
+			)
+		editors = non_aux
 
 	if len(editors) == 1:
 		return editors[0], None
@@ -1139,7 +1257,16 @@ const locateTargetRange = (host, targetText, occurrence) => {
 	const range = doc.createRange();
 	range.setStart(startLoc[0], startLoc[1]);
 	range.setEnd(endLoc[0], Math.min(endLoc[0].nodeValue.length, endLoc[1] + 1));
-	return { ok: true, range, startLoc, endLoc, matchCount: matches.length, chosenOccurrence: chosenIdx + 1 };
+	return {
+		ok: true,
+		range,
+		startLoc,
+		endLoc,
+		matchCount: matches.length,
+		chosenOccurrence: chosenIdx + 1,
+		beforePrefix: idx.text.slice(0, startPos),
+		beforeSuffix: idx.text.slice(endPos),
+	};
 };
 
 const checkPlaceholderVisible = (host) => {
@@ -1164,7 +1291,7 @@ const checkPlaceholderVisible = (host) => {
 """
 
 _WRITE_HTML_JS = (
-	'async function(mode, sanitizedHtml, plainText, isPlainText) {'
+	'async function(mode, sanitizedHtml, plainText, isPlainText, startsWithBlock) {'
 	+ _JS_SHARED_HELPERS
 	+ r"""
 	const host = resolveHost(this);
@@ -1297,9 +1424,26 @@ _WRITE_HTML_JS = (
 			moveCaretEnd();
 		}
 		let inserted = false;
-		try {
-			inserted = Boolean(doc.execCommand('insertHTML', false, sanitizedHtml));
-		} catch (_) {}
+		if (mode === 'append' && startsWithBlock && beforeText) {
+			// Blink's execCommand('insertHTML', '<p>...') merges a single block into the trailing <p>.
+			// Insert block markup cleanly as sibling nodes at the end of host to preserve paragraph boundaries.
+			try {
+				const r = doc.createRange();
+				r.selectNodeContents(host);
+				r.collapse(false);
+				const frag = r.createContextualFragment(sanitizedHtml);
+				r.insertNode(frag);
+				moveCaretEnd();
+				inserted = true;
+			} catch (_) {
+				try { host.innerHTML = beforeHtml; } catch (__) {}
+			}
+		}
+		if (!inserted) {
+			try {
+				inserted = Boolean(doc.execCommand('insertHTML', false, sanitizedHtml));
+			} catch (_) {}
+		}
 		if (!inserted) {
 			try {
 				const sel = win.getSelection();
@@ -1540,6 +1684,8 @@ _PREP_LOCAL_RANGE_JS = (
 		isFramework: isFw,
 		matchCount: loc.matchCount,
 		chosenOccurrence: loc.chosenOccurrence,
+		beforePrefix: loc.beforePrefix,
+		beforeSuffix: loc.beforeSuffix,
 		spansFullLi,
 		touchesStyledInline,
 		beforeNormText: normalizeSearchStr(host.innerText || ''),
@@ -1881,6 +2027,48 @@ _VERIFY_RICH_TEXT_JS = (
 	const beforeCompact = beforeNormText !== null ? compactStr(beforeNormText) : '';
 	const expectedCompact = compactStr(exp.plainText || '');
 	const targetCompact = compactStr(exp.targetText || '');
+	const chosenOcc = typeof exp.chosenOccurrence === 'number' && exp.chosenOccurrence >= 1 ? exp.chosenOccurrence : 1;
+	const toCompactLines = (s) => normalizeSearchStr(s || '').split('\n').map(l => compactStr(l)).filter(Boolean);
+
+	const resolveLocalSplice = () => {
+		if (typeof exp.beforePrefix === 'string' && typeof exp.beforeSuffix === 'string') {
+			return {
+				pfx: compactStr(exp.beforePrefix),
+				sfx: compactStr(exp.beforeSuffix),
+				actual: docCompact,
+			};
+		}
+		if (beforeNormText !== null && targetCompact) {
+			const normBefore = normalizeSearchStr(beforeNormText);
+			const normTgt = normalizeSearchStr(exp.targetText || '').trim();
+			let matches = normTgt ? findAllMatches(normBefore, normTgt) : [];
+			if (!matches.length && normTgt && normTgt.includes(' ')) {
+				matches = findAllMatches(normBefore.replace(/\n/g, ' '), normTgt.replace(/\n/g, ' '));
+			}
+			if (matches.length >= chosenOcc) {
+				const [mStart, mEnd] = matches[chosenOcc - 1];
+				return {
+					pfx: compactStr(normBefore.slice(0, mStart)),
+					sfx: compactStr(normBefore.slice(mEnd)),
+					actual: compactLive,
+				};
+			}
+			const compactMatches = findAllMatches(beforeCompact, targetCompact);
+			if (compactMatches.length >= chosenOcc) {
+				const [mStart, mEnd] = compactMatches[chosenOcc - 1];
+				return {
+					pfx: beforeCompact.slice(0, mStart),
+					sfx: beforeCompact.slice(mEnd),
+					actual: compactLive,
+				};
+			}
+		}
+		return null;
+	};
+	const localSplice = (mode === 'insert_before' || mode === 'insert_after' || mode === 'replace_text' || mode === 'delete_text')
+		? resolveLocalSplice()
+		: null;
+
 	if (textVerified && mode === 'replace' && expectedCompact) {
 		if (compactLive !== expectedCompact) {
 			textVerified = false;
@@ -1889,6 +2077,26 @@ _VERIFY_RICH_TEXT_JS = (
 	} else if (textVerified && mode === 'append' && beforeNormText !== null) {
 		const expectedNorm = normalizeSearchStr(exp.plainText || '').trim();
 		if (expectedNorm) {
+			const beforeLines = toCompactLines(beforeNormText);
+			const liveLines = toCompactLines(fullLiveText);
+			const expBlockLines = Array.isArray(exp.expectedBlocks) && exp.expectedBlocks.length > 0
+				? exp.expectedBlocks.map(compactStr).filter(Boolean)
+				: toCompactLines(exp.plainText || '');
+			const hasStructuralBlocks = Boolean(
+				exp.hasBlockMarkup
+				|| (exp.ulLists || []).length > 0
+				|| (exp.olLists || []).length > 0
+				|| (exp.ulItems || []).length > 0
+				|| (exp.olItems || []).length > 0
+				|| (exp.tables || []).length > 0
+				|| (exp.tableRows || []).length > 0
+				|| (exp.tableCells || []).length > 0
+			);
+			const requiresLeadingBreak = typeof exp.startsWithBlock === 'boolean'
+				? exp.startsWithBlock
+				: Boolean(hasStructuralBlocks || /^[ \t]*\n/.test(normalizeSearchStr(exp.plainText || '')));
+			const arraysEqual = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
 			if (beforeCompact) {
 				if (!compactLive.startsWith(beforeCompact)) {
 					textVerified = false;
@@ -1898,6 +2106,31 @@ _VERIFY_RICH_TEXT_JS = (
 					if (expectedCompact && appendedTail !== expectedCompact) {
 						textVerified = false;
 						stripped.push('appended text did not match expected content at the end after existing content');
+					} else if (beforeLines.length > 0 && expBlockLines.length > 0) {
+						if (requiresLeadingBreak) {
+							const separateOk =
+								liveLines.length === beforeLines.length + expBlockLines.length
+								&& arraysEqual(liveLines.slice(0, beforeLines.length), beforeLines)
+								&& arraysEqual(liveLines.slice(beforeLines.length), expBlockLines);
+							if (!separateOk) {
+								textVerified = false;
+								stripped.push('append lost paragraph/block boundary (new block merged into existing line or blocks collapsed)');
+							}
+						} else if (expBlockLines.length > 1) {
+							const separateOk =
+								liveLines.length === beforeLines.length + expBlockLines.length
+								&& arraysEqual(liveLines.slice(0, beforeLines.length), beforeLines)
+								&& arraysEqual(liveLines.slice(beforeLines.length), expBlockLines);
+							const inlineJoinedOk =
+								liveLines.length === beforeLines.length + expBlockLines.length - 1
+								&& arraysEqual(liveLines.slice(0, beforeLines.length - 1), beforeLines.slice(0, -1))
+								&& liveLines[beforeLines.length - 1] === (beforeLines[beforeLines.length - 1] + expBlockLines[0])
+								&& arraysEqual(liveLines.slice(beforeLines.length), expBlockLines.slice(1));
+							if (!separateOk && !inlineJoinedOk) {
+								textVerified = false;
+								stripped.push('append lost line/paragraph boundary within appended content');
+							}
+						}
 					}
 				}
 			} else {
@@ -1909,6 +2142,9 @@ _VERIFY_RICH_TEXT_JS = (
 				} else if (expectedCompact && !compactLive.endsWith(expectedCompact)) {
 					textVerified = false;
 					stripped.push('appended text was not placed at the end of the editor');
+				} else if (expBlockLines.length > 1 && !arraysEqual(liveLines, expBlockLines)) {
+					textVerified = false;
+					stripped.push('append lost paragraph/block boundaries across appended paragraphs');
 				}
 			}
 		}
@@ -1925,22 +2161,17 @@ _VERIFY_RICH_TEXT_JS = (
 			}
 		}
 		if (textVerified && targetCompact && expectedCompact) {
-			const occ = typeof exp.chosenOccurrence === 'number' && exp.chosenOccurrence >= 1 ? exp.chosenOccurrence : 1;
 			let placedAtOccurrence = false;
-			if (beforeCompact) {
-				const beforeMatches = findAllMatches(beforeCompact, targetCompact);
-				if (occ <= beforeMatches.length) {
-					const [mStart, mEnd] = beforeMatches[occ - 1];
-					const spliced = mode === 'insert_before'
-						? (beforeCompact.slice(0, mStart) + expectedCompact + beforeCompact.slice(mStart))
-						: (beforeCompact.slice(0, mEnd) + expectedCompact + beforeCompact.slice(mEnd));
-					placedAtOccurrence = compactLive === spliced;
-				}
+			if (localSplice) {
+				const spliced = mode === 'insert_before'
+					? (localSplice.pfx + expectedCompact + targetCompact + localSplice.sfx)
+					: (localSplice.pfx + targetCompact + expectedCompact + localSplice.sfx);
+				placedAtOccurrence = localSplice.actual === spliced;
 			}
 			if (!placedAtOccurrence) {
-				if (beforeCompact) {
+				if (localSplice || beforeCompact) {
 					textVerified = false;
-					stripped.push(`inserted text was not placed at occurrence #${occ} ${mode === 'insert_before' ? 'before' : 'after'} target_text`);
+					stripped.push(`inserted text was not placed at occurrence #${chosenOcc} ${mode === 'insert_before' ? 'before' : 'after'} target_text`);
 				} else {
 					const orderedPair = mode === 'insert_before' ? (expectedCompact + targetCompact) : (targetCompact + expectedCompact);
 					if (!compactLive.includes(orderedPair)) {
@@ -1957,32 +2188,48 @@ _VERIFY_RICH_TEXT_JS = (
 			textVerified = false;
 			stripped.push('editor text unchanged after replace_text (write may have been ignored)');
 		}
-		if (textVerified && typeof exp.beforeTargetCount === 'number' && exp.beforeTargetCount > 0 && targetCompact && expectedCompact && !expectedCompact.includes(targetCompact)) {
+		if (textVerified && localSplice && expectedCompact) {
+			const spliced = localSplice.pfx + expectedCompact + localSplice.sfx;
+			if (localSplice.actual !== spliced) {
+				textVerified = false;
+				stripped.push(`replace_text did not replace occurrence #${chosenOcc} of target_text with expected text`);
+			}
+		} else if (textVerified && beforeCompact && targetCompact && !localSplice) {
+			textVerified = false;
+			stripped.push(`replace_text could not verify occurrence #${chosenOcc} of target_text against pre-edit content`);
+		} else if (textVerified && typeof exp.beforeTargetCount === 'number' && exp.beforeTargetCount > 0 && targetCompact && expectedCompact && !expectedCompact.includes(targetCompact)) {
 			const afterTargetMatches = findAllMatches(fullLiveText, tgtNorm).length || findAllMatches(compactLive, targetCompact).length;
 			if (afterTargetMatches >= exp.beforeTargetCount) {
 				textVerified = false;
 				stripped.push('replace_text left target_text unreplaced (target match count did not decrease)');
 			}
 		}
+	} else if (textVerified && mode === 'delete_text') {
+		if (localSplice) {
+			const spliced = localSplice.pfx + localSplice.sfx;
+			if (localSplice.actual !== spliced) {
+				textVerified = false;
+				stripped.push(`delete_text did not remove occurrence #${chosenOcc} of target_text`);
+			}
+		}
 	}
 
 	// Anchor sequential run matching at the written block's start offset in docCompact.
-	const chosenOcc = typeof exp.chosenOccurrence === 'number' && exp.chosenOccurrence >= 1 ? exp.chosenOccurrence : 1;
 	let blockStart = 0;
 	if (mode === 'append' && beforeCompact && docCompact.startsWith(beforeCompact)) {
 		blockStart = beforeCompact.length;
 	} else if ((mode === 'insert_before' || mode === 'insert_after') && targetCompact && expectedCompact) {
-		const beforeMatches = beforeCompact ? findAllMatches(beforeCompact, targetCompact) : [];
-		if (beforeMatches.length >= chosenOcc) {
-			const [mStart, mEnd] = beforeMatches[chosenOcc - 1];
-			blockStart = mode === 'insert_before' ? mStart : mEnd;
+		if (localSplice) {
+			blockStart = mode === 'insert_before' ? localSplice.pfx.length : (localSplice.pfx.length + targetCompact.length);
 		} else {
 			const pair = mode === 'insert_before' ? (expectedCompact + targetCompact) : (targetCompact + expectedCompact);
 			const p = docCompact.indexOf(pair);
 			if (p >= 0) blockStart = mode === 'insert_before' ? p : p + targetCompact.length;
 		}
 	} else if (mode === 'replace_text' && expectedCompact) {
-		if (beforeCompact && beforeCompact === docCompact) {
+		if (localSplice) {
+			blockStart = localSplice.pfx.length;
+		} else if (beforeCompact && beforeCompact === docCompact) {
 			const occMatches = findAllMatches(docCompact, expectedCompact);
 			if (chosenOcc <= occMatches.length) {
 				blockStart = occMatches[chosenOcc - 1][0];
@@ -2071,33 +2318,170 @@ _VERIFY_RICH_TEXT_JS = (
 		}
 	}
 
-	const ulLive = Array.from(host.querySelectorAll('ul li')).map(li => normalizeSearchStr(li.innerText || '').trim()).filter(Boolean);
-	const olLive = Array.from(host.querySelectorAll('ol li')).map(li => normalizeSearchStr(li.innerText || '').trim()).filter(Boolean);
-	const tdLive = Array.from(host.querySelectorAll('table td, table th')).map(td => normalizeSearchStr(td.innerText || '').trim()).filter(Boolean);
-
-	const ulLiveCompact = ulLive.map(compactStr);
-	const olLiveCompact = olLive.map(compactStr);
-	const tdLiveCompact = tdLive.map(compactStr);
-	const allItemsPresent = (expectedItems, liveItems) => {
-		const used = new Array(liveItems.length).fill(false);
+	const orderedItemsMatch = (expectedItems, liveItems) => {
+		let cursor = 0;
 		for (const item of expectedItems) {
 			const want = compactStr(item);
 			if (!want) continue;
-			const idx = liveItems.findIndex((live, i) => !used[i] && live.includes(want));
-			if (idx < 0) return false;
-			used[idx] = true;
+			let found = -1;
+			for (let i = cursor; i < liveItems.length; i++) {
+				const entry = liveItems[i];
+				const text = typeof entry === 'string' ? entry : entry.text;
+				const nested = typeof entry === 'string' ? false : Boolean(entry.nested);
+				if (text === want || (nested && text.includes(want))) {
+					found = i;
+					break;
+				}
+			}
+			if (found < 0) return false;
+			cursor = found + 1;
 		}
 		return true;
 	};
 
-	if ((exp.ulItems || []).length > 0 && !allItemsPresent(exp.ulItems, ulLiveCompact)) {
-		stripped.push('unordered list (<ul>) was flattened or incomplete — use toolbar bullet-list control');
+	const extractLiveListGroups = (tagName) => {
+		const lists = Array.from(host.querySelectorAll(tagName) || []);
+		const groups = [];
+		for (const lst of lists) {
+			const rawLis = Array.from(lst.querySelectorAll('li') || []).filter(
+				li => !li.closest || li.closest('ul, ol') === lst
+			);
+			const items = rawLis
+				.map(li => ({
+					text: compactStr(li.innerText || ''),
+					nested: Boolean(li.querySelector && li.querySelector('ul, ol')),
+				}))
+				.filter(it => Boolean(it.text));
+			if (items.length > 0) groups.push(items);
+		}
+		return groups;
+	};
+
+	const listGroupsMatch = (expectedLists, liveGroups) => {
+		let cursor = 0;
+		for (const expList of expectedLists) {
+			const cleanList = (expList || []).filter(it => Boolean(compactStr(it)));
+			if (!cleanList.length) continue;
+			let found = -1;
+			for (let i = cursor; i < liveGroups.length; i++) {
+				if (orderedItemsMatch(cleanList, liveGroups[i])) {
+					found = i;
+					break;
+				}
+			}
+			if (found < 0) return false;
+			cursor = found + 1;
+		}
+		return true;
+	};
+
+	const ulLiveLists = extractLiveListGroups('ul');
+	const olLiveLists = extractLiveListGroups('ol');
+	const ulLiveFlat = Array.from(host.querySelectorAll('ul li') || [])
+		.map(li => ({
+			text: compactStr(li.innerText || ''),
+			nested: Boolean(li.querySelector && li.querySelector('ul, ol')),
+		}))
+		.filter(it => Boolean(it.text));
+	const olLiveFlat = Array.from(host.querySelectorAll('ol li') || [])
+		.map(li => ({
+			text: compactStr(li.innerText || ''),
+			nested: Boolean(li.querySelector && li.querySelector('ul, ol')),
+		}))
+		.filter(it => Boolean(it.text));
+
+	if ((exp.ulLists || []).length > 0) {
+		if (!listGroupsMatch(exp.ulLists, ulLiveLists)) {
+			stripped.push('unordered list (<ul>) was flattened, incomplete, or out of order — use toolbar bullet-list control');
+		}
+	} else if ((exp.ulItems || []).length > 0 && !orderedItemsMatch(exp.ulItems, ulLiveFlat)) {
+		stripped.push('unordered list (<ul>) was flattened, incomplete, or out of order — use toolbar bullet-list control');
 	}
-	if ((exp.olItems || []).length > 0 && !allItemsPresent(exp.olItems, olLiveCompact)) {
-		stripped.push('ordered list (<ol>) was flattened or incomplete — use toolbar numbered-list control');
+
+	if ((exp.olLists || []).length > 0) {
+		if (!listGroupsMatch(exp.olLists, olLiveLists)) {
+			stripped.push('ordered list (<ol>) was flattened, incomplete, or out of order — use toolbar numbered-list control');
+		}
+	} else if ((exp.olItems || []).length > 0 && !orderedItemsMatch(exp.olItems, olLiveFlat)) {
+		stripped.push('ordered list (<ol>) was flattened, incomplete, or out of order — use toolbar numbered-list control');
 	}
-	if ((exp.tableCells || []).length > 0 && !allItemsPresent(exp.tableCells, tdLiveCompact)) {
-		stripped.push('table (<table>) was stripped or incomplete — use toolbar insert-table control');
+
+	const extractLiveTables = () => {
+		const tblEls = Array.from(host.querySelectorAll('table') || []);
+		const grids = [];
+		for (const tbl of tblEls) {
+			const trs = Array.from(tbl.querySelectorAll('tr') || []).filter(tr => !tr.closest || tr.closest('table') === tbl);
+			const rows = [];
+			for (const tr of trs) {
+				const cells = Array.from(tr.querySelectorAll('td, th') || []).filter(c => !c.closest || c.closest('tr') === tr);
+				const cellTexts = cells.map(c => compactStr(c.innerText || ''));
+				if (cellTexts.length > 0 && cellTexts.some(Boolean)) {
+					rows.push(cellTexts);
+				}
+			}
+			if (rows.length > 0) grids.push(rows);
+		}
+		return grids;
+	};
+
+	const tableRowMatches = (expRow, liveRow) => {
+		const expCells = (expRow || []).map(compactStr);
+		if (liveRow.length !== expCells.length) return false;
+		for (let c = 0; c < expCells.length; c++) {
+			if (liveRow[c] !== expCells[c]) return false;
+		}
+		return true;
+	};
+
+	const tableGridMatches = (expRows, liveRows) => {
+		let rowCursor = 0;
+		for (const expRow of expRows) {
+			if (!(expRow || []).some(c => Boolean(compactStr(c)))) continue;
+			let found = -1;
+			for (let r = rowCursor; r < liveRows.length; r++) {
+				if (tableRowMatches(expRow, liveRows[r])) {
+					found = r;
+					break;
+				}
+			}
+			if (found < 0) return false;
+			rowCursor = found + 1;
+		}
+		return true;
+	};
+
+	const liveTables = extractLiveTables();
+	const tdLiveFlat = Array.from(host.querySelectorAll('table td, table th') || [])
+		.map(td => compactStr(td.innerText || ''))
+		.filter(Boolean);
+
+	if ((exp.tables || []).length > 0) {
+		let tblCursor = 0;
+		let allTablesOk = true;
+		for (const expTbl of exp.tables) {
+			if (!(expTbl || []).length) continue;
+			let found = -1;
+			for (let t = tblCursor; t < liveTables.length; t++) {
+				if (tableGridMatches(expTbl, liveTables[t])) {
+					found = t;
+					break;
+				}
+			}
+			if (found < 0) {
+				allTablesOk = false;
+				break;
+			}
+			tblCursor = found + 1;
+		}
+		if (!allTablesOk) {
+			stripped.push('table (<table>) was stripped, incomplete, or had wrong row/column cell layout — use toolbar insert-table control');
+		}
+	} else if ((exp.tableRows || []).length > 0) {
+		if (!liveTables.some(lt => tableGridMatches(exp.tableRows, lt))) {
+			stripped.push('table (<table>) was stripped, incomplete, or had wrong row/column cell layout — use toolbar insert-table control');
+		}
+	} else if ((exp.tableCells || []).length > 0 && !orderedItemsMatch(exp.tableCells, tdLiveFlat)) {
+		stripped.push('table (<table>) was stripped, incomplete, or out of order — use toolbar insert-table control');
 	}
 
 	probe.remove();
@@ -2424,6 +2808,8 @@ async def execute_rich_text_edit(
 	engine = ''
 	write_path = ''
 	before_norm_text: str | None = None
+	before_prefix: str | None = None
+	before_suffix: str | None = None
 	before_match_count = 0
 	chosen_occurrence = 1
 	html_changed = False
@@ -2436,7 +2822,7 @@ async def execute_rich_text_edit(
 				browser,
 				node,
 				_WRITE_HTML_JS,
-				[mode, sanitized.html, sanitized.plain_text, sanitized.is_plain_text],
+				[mode, sanitized.html, sanitized.plain_text, sanitized.is_plain_text, sanitized.starts_with_block],
 			)
 			data = json.loads(raw_res) if isinstance(raw_res, str) else {}
 			engine = str(data.get('engine') or '')
@@ -2469,6 +2855,8 @@ async def execute_rich_text_edit(
 			touches_styled = bool(prep.get('touchesStyledInline'))
 			root_style = prep.get('rootStyle') or {}
 			before_norm_text = prep.get('beforeNormText') if isinstance(prep.get('beforeNormText'), str) else None
+			before_prefix = prep.get('beforePrefix') if isinstance(prep.get('beforePrefix'), str) else None
+			before_suffix = prep.get('beforeSuffix') if isinstance(prep.get('beforeSuffix'), str) else None
 			before_match_count = int(prep.get('matchCount') or 0)
 			chosen_occurrence = int(prep.get('chosenOccurrence') or 1)
 			if prep.get('hasFocus') is False:
@@ -2568,15 +2956,24 @@ async def execute_rich_text_edit(
 			expectations = {
 				'mode': mode,
 				'beforeNormText': before_norm_text,
+				'beforePrefix': before_prefix,
+				'beforeSuffix': before_suffix,
 				'beforeTargetCount': before_match_count,
 				'chosenOccurrence': chosen_occurrence,
 				'htmlChanged': html_changed,
 				'plainText': sanitized.plain_text,
+				'hasBlockMarkup': sanitized.has_block_markup,
+				'startsWithBlock': sanitized.starts_with_block,
+				'expectedBlocks': sanitized.block_lines,
 				'targetText': target_text or '',
 				'runs': [r.to_js_dict() for r in sanitized.runs],
 				'ulItems': sanitized.ul_items,
 				'olItems': sanitized.ol_items,
+				'ulLists': sanitized.ul_lists,
+				'olLists': sanitized.ol_lists,
 				'tableCells': sanitized.table_cells,
+				'tableRows': sanitized.table_rows,
+				'tables': sanitized.tables,
 			}
 			ver_raw = await _call_on_node(
 				browser,
@@ -2598,7 +2995,7 @@ async def execute_rich_text_edit(
 			if isinstance(ver, dict) and ver.get('engine'):
 				engine = str(ver['engine'])
 		elif mode == 'delete_text':
-			# Verify target_text match count actually decreased after Backspace.
+			# Verify target_text match count decreased AND exact chosen occurrence was removed (TOCTOU guard).
 			after_count = await _call_on_node(
 				browser,
 				node,
@@ -2606,16 +3003,36 @@ async def execute_rich_text_edit(
 				[target_text or ''],
 				await_promise=False,
 			)
-			if isinstance(after_count, int) and after_count >= 0 and before_match_count > 0:
-				text_verified = after_count < before_match_count
-			else:
-				text_verified = False
+			count_ok = (
+				isinstance(after_count, int) and after_count >= 0 and before_match_count > 0 and after_count < before_match_count
+			)
+			del_expectations = {
+				'mode': 'delete_text',
+				'beforeNormText': before_norm_text,
+				'beforePrefix': before_prefix,
+				'beforeSuffix': before_suffix,
+				'chosenOccurrence': chosen_occurrence,
+				'targetText': target_text or '',
+			}
+			ver_raw = await _call_on_node(
+				browser,
+				node,
+				_VERIFY_RICH_TEXT_JS,
+				[json.dumps(del_expectations, ensure_ascii=False)],
+				await_promise=False,
+			)
+			ver = json.loads(ver_raw) if isinstance(ver_raw, str) else {}
+			splice_ok = isinstance(ver, dict) and bool(ver.get('ok')) and bool(ver.get('textVerified'))
+			text_verified = count_ok and splice_ok
 			style_verified = text_verified
 			if not text_verified:
-				stripped.append(
-					f'delete_text did not remove "{(target_text or "")[:60]}" '
-					f'(match count stayed {after_count}/{before_match_count})'
-				)
+				if isinstance(ver, dict) and ver.get('strippedOrRemapped'):
+					stripped.extend(list(ver['strippedOrRemapped']))
+				if not count_ok:
+					stripped.append(
+						f'delete_text did not remove "{(target_text or "")[:60]}" '
+						f'(match count stayed {after_count}/{before_match_count})'
+					)
 
 		rt_format = await jev_state.read_rich_text_format(browser, node)
 		parts = [

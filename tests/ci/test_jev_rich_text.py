@@ -1163,3 +1163,432 @@ async def test_rich_text_generic_hint_ignores_auxiliary_iframe_and_warns_empty_l
 		rich_text_format='caret=[size=48px]; underline+link=https://="https://www.deepseek.com/"',
 	)
 	assert 'empty destination (https:// or http://)' in hb_text
+
+
+# ---------------------------------------------------------------------------
+# 5. Clean-Room Recheck Regression Tests (25-B1, 25-B2, 25-B3, 25-B4, 25-7)
+# ---------------------------------------------------------------------------
+
+
+def test_auxiliary_editor_exclusion_and_safe_href_ports():
+	"""25-B1 + 25-7: generic/empty hints reject sole or mixed aux editors; _safe_href rejects invalid ports."""
+	from browser_use.agent.jev.rich_text import ResolvedEditor, _safe_href, resolve_rich_text_editor
+	from browser_use.dom.views import DOMRect, EnhancedDOMTreeNode, NodeType
+
+	def _ed(nid: int, label: str, attrs: dict[str, str] | None = None, *, focused: bool = False) -> ResolvedEditor:
+		node = EnhancedDOMTreeNode(
+			node_id=nid,
+			backend_node_id=nid,
+			node_type=NodeType.ELEMENT_NODE,
+			node_name='DIV',
+			node_value='',
+			attributes={'contenteditable': 'true', **(attrs or {})},
+			is_scrollable=False,
+			is_visible=True,
+			absolute_position=DOMRect(x=0, y=0, width=400, height=200),
+			target_id='tab-1',
+			frame_id=None,
+			session_id=None,
+			content_document=None,
+			shadow_root_type=None,
+			shadow_roots=None,
+			parent_node=None,
+			children_nodes=[],
+			ax_node=None,
+			snapshot_node=None,
+		)
+		return ResolvedEditor(node=node, label=label, focused=focused, area=80000.0)
+
+	ai_body_helper = _ed(1, 'AI 正文助手', {'title': 'AI 正文助手'}, focused=True)
+	webai = _ed(2, 'webaiIframe (iframe body)', {'id': 'webaiIframe'})
+	sidebar = _ed(3, 'sidebar editor', {'aria-label': 'sidebar editor', 'id': 'sidebar-ed'})
+	smart_helper = _ed(4, '智能助手', {'title': '写作助手'})
+	primary = _ed(5, 'iframe body', {'id': 'mail-body'})
+
+	# Sole auxiliary editors must NEVER be selected on empty or generic hints
+	for solo in (ai_body_helper, webai, sidebar, smart_helper):
+		for hint in (None, '', '正文', 'body', 'editor', '内容', 'content', 'text', '富文本', 'rich text'):
+			chosen, err = resolve_rich_text_editor(None, None, field_hint=hint, extra_editors=[solo])
+			assert chosen is None and err is not None, f'Expected None for solo={solo.label!r}, hint={hint!r}, got {chosen}'
+
+	# Sole webaiIframe must also not be selected via unlabeled-single fallback on an unrelated explicit hint
+	chosen_unrel, err_unrel = resolve_rich_text_editor(None, None, field_hint='摘要', extra_editors=[webai])
+	assert chosen_unrel is None and err_unrel is not None
+
+	# Generic hints filter auxiliary editors BEFORE substring matching even if aux label contains '正文' or 'editor'
+	chosen_main, err_main = resolve_rich_text_editor(None, None, field_hint='正文', extra_editors=[ai_body_helper, primary])
+	assert chosen_main is not None and chosen_main.node.backend_node_id == 5 and err_main is None
+
+	# Generic hint rejects auxiliary preferred_node in favor of primary (or None when no primary exists)
+	chosen_pref_override, _ = resolve_rich_text_editor(
+		None, None, field_hint='正文', preferred_node=ai_body_helper.node, extra_editors=[ai_body_helper, primary]
+	)
+	assert chosen_pref_override is not None and chosen_pref_override.node.backend_node_id == 5
+	chosen_pref_solo, _ = resolve_rich_text_editor(
+		None, None, field_hint='正文', preferred_node=ai_body_helper.node, extra_editors=[ai_body_helper]
+	)
+	assert chosen_pref_solo is None
+
+	chosen_ed, err_ed = resolve_rich_text_editor(None, None, field_hint='editor', extra_editors=[sidebar, primary])
+	assert chosen_ed is not None and chosen_ed.node.backend_node_id == 5 and err_ed is None
+
+	# Explicit non-generic hints still resolve auxiliary editors cleanly
+	chosen_webai, err_webai = resolve_rich_text_editor(None, None, field_hint='webai', extra_editors=[primary, webai])
+	assert chosen_webai is not None and chosen_webai.node.backend_node_id == 2 and err_webai is None
+
+	chosen_sidebar, err_sidebar = resolve_rich_text_editor(None, None, field_hint='sidebar', extra_editors=[primary, sidebar])
+	assert chosen_sidebar is not None and chosen_sidebar.node.backend_node_id == 3 and err_sidebar is None
+
+	chosen_ai, err_ai = resolve_rich_text_editor(None, None, field_hint='AI 正文助手', extra_editors=[primary, ai_body_helper])
+	assert chosen_ai is not None and chosen_ai.node.backend_node_id == 1 and err_ai is None
+
+	# 25-7: _safe_href invalid port & protocol rejections
+	assert _safe_href('https://example.com:bad/') is None
+	assert _safe_href('https://example.com:99999/') is None
+	assert _safe_href('https://example.com:0/') is None
+	assert _safe_href('javascript:alert(1)') is None
+	assert _safe_href('data:text/html,<b>x</b>') is None
+	assert _safe_href('/relative/path') is None
+	assert _safe_href('example.com/no-scheme') is None
+	assert _safe_href('mailto:') is None
+	assert _safe_href('https://example.com:8443/ok') == 'https://example.com:8443/ok'
+	assert _safe_href('  HTTPS://XN--BCHER-KVA.EXAMPLE/Path  ') == 'HTTPS://XN--BCHER-KVA.EXAMPLE/Path'
+	assert _safe_href('mailto:user@example.com') == 'mailto:user@example.com'
+
+
+def test_sanitize_rich_html_extracts_blocks_lists_and_2d_table_grids():
+	"""Verify structured extraction of block_lines, starts_with_block, ul_lists, ol_lists, and 2D tables."""
+	san = sanitize_rich_html(
+		'<p>写好故事的三个关键点</p>'
+		'<ul><li>人物要立住</li><li>冲突要抓人</li><li>结尾要有力</li></ul>'
+		'<ol><li>一步</li><li>二步</li></ol>'
+		'<table><tr><td>人物要立住</td><td>冲突要抓人</td><td>结尾要有力</td></tr></table>'
+	)
+	assert san.starts_with_block is True
+	assert san.block_lines == [
+		'写好故事的三个关键点',
+		'人物要立住',
+		'冲突要抓人',
+		'结尾要有力',
+		'一步',
+		'二步',
+		'人物要立住 冲突要抓人 结尾要有力',
+	]
+	assert san.ul_lists == [['人物要立住', '冲突要抓人', '结尾要有力']]
+	assert san.ol_lists == [['一步', '二步']]
+	assert san.table_rows == [['人物要立住', '冲突要抓人', '结尾要有力']]
+	assert san.tables == [[['人物要立住', '冲突要抓人', '结尾要有力']]]
+
+	inline_san = sanitize_rich_html('<b>内联后缀</b>')
+	assert inline_san.starts_with_block is False
+	assert inline_san.has_block_markup is False
+
+
+async def test_chromium_toctou_occurrence_append_block_and_ordered_list_table_guards(jev_browser, httpserver):
+	"""Real-Chromium regressions for 25-B1, 25-B2 (TOCTOU drift), 25-B3 (append block boundary), and 25-B4 (list/table order & grid)."""
+	from browser_use.agent.jev.rich_text import _VERIFY_RICH_TEXT_JS, _call_on_node
+
+	# --- 25-B1 in real Chromium: sole AI 正文助手 / sidebar editor rejected on generic hint, accepted on explicit hint ---
+	aux_only_url = serve_page(
+		httpserver,
+		'/aux-only',
+		"""
+		<div id="ai-helper" aria-label="AI 正文助手" contenteditable="true"
+		     style="width:420px;height:140px;border:1px solid #888"><p>助手初始内容</p></div>
+		""",
+	)
+	await jev_browser.navigate_to(aux_only_url)
+	summary_aux = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	aux_generic = await execute_rich_text_edit(
+		jev_browser, summary_aux, None, mode='replace', html_content='<p>误写内容</p>', field_hint='正文'
+	)
+	assert not aux_generic.ok
+	assert await browser_eval(jev_browser, "document.getElementById('ai-helper').innerText.trim()") == '助手初始内容'
+
+	aux_explicit = await execute_rich_text_edit(
+		jev_browser, summary_aux, None, mode='replace', html_content='<p>明确写入助手</p>', field_hint='AI 正文助手'
+	)
+	assert aux_explicit.ok and aux_explicit.text_verified
+	assert await browser_eval(jev_browser, "document.getElementById('ai-helper').innerText.trim()") == '明确写入助手'
+
+	# --- 25-B2: TOCTOU occurrence drift on replace_text (and pure-format + delete_text) ---
+	toctou_url = serve_page(
+		httpserver,
+		'/toctou-replace',
+		'<div id="tc" contenteditable="true" style="width:460px;height:120px"><p>Alpha OLD Beta OLD Gamma</p></div>',
+	)
+	await jev_browser.navigate_to(toctou_url)
+	summary_tc = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	tc_node = next(n for n in summary_tc.dom_state.selector_map.values() if n.attributes.get('id') == 'tc')
+
+	# Simulate TOCTOU drift: requested occurrence #1 (OLD -> NEW), but DOM ended up with occurrence #2 replaced!
+	await browser_eval(jev_browser, "document.getElementById('tc').innerHTML = '<p>Alpha OLD Beta NEW Gamma</p>';")
+	ver_drift_raw = await _call_on_node(
+		jev_browser,
+		tc_node,
+		_VERIFY_RICH_TEXT_JS,
+		[
+			json.dumps(
+				{
+					'mode': 'replace_text',
+					'beforeNormText': 'Alpha OLD Beta OLD Gamma',
+					'beforeTargetCount': 2,
+					'chosenOccurrence': 1,
+					'targetText': 'OLD',
+					'plainText': 'NEW',
+					'runs': [{'text': 'NEW'}],
+				}
+			)
+		],
+		await_promise=False,
+	)
+	ver_drift = json.loads(ver_drift_raw)
+	assert ver_drift['textVerified'] is False and ver_drift['styleVerified'] is False
+
+	# Correct occurrence #1 replaced (Alpha NEW Beta OLD Gamma) MUST pass!
+	await browser_eval(jev_browser, "document.getElementById('tc').innerHTML = '<p>Alpha NEW Beta OLD Gamma</p>';")
+	ver_ok_raw = await _call_on_node(
+		jev_browser,
+		tc_node,
+		_VERIFY_RICH_TEXT_JS,
+		[
+			json.dumps(
+				{
+					'mode': 'replace_text',
+					'beforeNormText': 'Alpha OLD Beta OLD Gamma',
+					'beforeTargetCount': 2,
+					'chosenOccurrence': 1,
+					'targetText': 'OLD',
+					'plainText': 'NEW',
+					'runs': [{'text': 'NEW'}],
+				}
+			)
+		],
+		await_promise=False,
+	)
+	ver_ok = json.loads(ver_ok_raw)
+	assert ver_ok['textVerified'] is True and ver_ok['styleVerified'] is True
+
+	# Pure-format TOCTOU drift: bold applied to occurrence #2 instead of #1 MUST fail styleVerified!
+	await browser_eval(jev_browser, "document.getElementById('tc').innerHTML = '<p>Alpha OLD Beta <b>OLD</b> Gamma</p>';")
+	ver_fmt_drift = json.loads(
+		await _call_on_node(
+			jev_browser,
+			tc_node,
+			_VERIFY_RICH_TEXT_JS,
+			[
+				json.dumps(
+					{
+						'mode': 'replace_text',
+						'beforeNormText': 'Alpha OLD Beta OLD Gamma',
+						'beforeTargetCount': 2,
+						'chosenOccurrence': 1,
+						'targetText': 'OLD',
+						'plainText': 'OLD',
+						'runs': [{'text': 'OLD', 'bold': True}],
+					}
+				)
+			],
+			await_promise=False,
+		)
+	)
+	assert ver_fmt_drift['styleVerified'] is False
+
+	# delete_text TOCTOU drift: occurrence #2 deleted instead of #1 MUST fail textVerified!
+	await browser_eval(jev_browser, "document.getElementById('tc').innerHTML = '<p>Alpha OLD Beta  Gamma</p>';")
+	ver_del_drift = json.loads(
+		await _call_on_node(
+			jev_browser,
+			tc_node,
+			_VERIFY_RICH_TEXT_JS,
+			[
+				json.dumps(
+					{
+						'mode': 'delete_text',
+						'beforeNormText': 'Alpha OLD Beta OLD Gamma',
+						'chosenOccurrence': 1,
+						'targetText': 'OLD',
+					}
+				)
+			],
+			await_promise=False,
+		)
+	)
+	assert ver_del_drift['textVerified'] is False
+
+	# --- 25-B3: append block/paragraph boundary preservation ---
+	fused_append_url = serve_page(
+		httpserver,
+		'/fused-append',
+		"""
+		<div id="fa" class="public-DraftEditor-content" contenteditable="true" style="width:420px;height:140px">
+			<div data-block="true">旧正文</div>
+		</div>
+		<script>
+		const fa = document.getElementById('fa');
+		fa.addEventListener('paste', (e) => {
+			e.preventDefault();
+			const txt = (e.clipboardData.getData('text/plain') || '').replace(/\\n+/g, '');
+			// Buggy editor merges appended <p>新段</p> onto the same line!
+			fa.innerHTML = '<div data-block="true">旧正文' + txt + '</div>';
+		});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(fused_append_url)
+	summary_fa = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	fa_res = await execute_rich_text_edit(jev_browser, summary_fa, None, mode='append', html_content='<p>新段</p>')
+	assert not fa_res.ok and not fa_res.text_verified
+
+	# Real contenteditable editor appending <p>新段</p> onto <p>旧正文</p> creates a separate paragraph and PASSES,
+	# and inline append (no block tags) still works on the same line!
+	real_append_url = serve_page(
+		httpserver,
+		'/real-append',
+		'<div id="ra" contenteditable="true" style="width:420px;height:140px"><p>旧正文</p></div>',
+	)
+	await jev_browser.navigate_to(real_append_url)
+	summary_ra = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	ra_block = await execute_rich_text_edit(jev_browser, summary_ra, None, mode='append', html_content='<p>新段</p>')
+	assert ra_block.ok and ra_block.text_verified and ra_block.style_verified, ra_block.summary_text
+	ra_lines = await browser_eval(
+		jev_browser, "document.getElementById('ra').innerText.split('\\n').map(s => s.trim()).filter(Boolean)"
+	)
+	assert ra_lines == ['旧正文', '新段']
+
+	summary_ra2 = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	ra_inline = await execute_rich_text_edit(jev_browser, summary_ra2, None, mode='append', html_content=' <b>内联</b>')
+	assert ra_inline.ok and ra_inline.text_verified and ra_inline.style_verified, ra_inline.summary_text
+
+	# --- 25-B4: ordered <ul>/<ol> and exact 2D <table> row x col grid verification ---
+	struct_url = serve_page(
+		httpserver,
+		'/struct-verify',
+		'<div id="sv" contenteditable="true" style="width:520px;height:200px"></div>',
+	)
+	await jev_browser.navigate_to(struct_url)
+	summary_sv = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	sv_node = next(n for n in summary_sv.dom_state.selector_map.values() if n.attributes.get('id') == 'sv')
+
+	# 1) Task #26: Reversed <ul> items MUST fail; ordered <ul> items MUST pass
+	ul_san = sanitize_rich_html('<ul><li>人物要立住</li><li>冲突要抓人</li><li>结尾要有力</li></ul>')
+	await browser_eval(
+		jev_browser,
+		"document.getElementById('sv').innerHTML = '<ul><li>结尾要有力</li><li>冲突要抓人</li><li>人物要立住</li></ul>';",
+	)
+	ul_rev = json.loads(
+		await _call_on_node(
+			jev_browser,
+			sv_node,
+			_VERIFY_RICH_TEXT_JS,
+			[json.dumps({'ulItems': ul_san.ul_items, 'ulLists': ul_san.ul_lists}, ensure_ascii=False)],
+			await_promise=False,
+		)
+	)
+	assert ul_rev['styleVerified'] is False
+
+	# Split across two separate <ul>s MUST also fail!
+	await browser_eval(
+		jev_browser,
+		"document.getElementById('sv').innerHTML = '<ul><li>人物要立住</li></ul><ul><li>冲突要抓人</li><li>结尾要有力</li></ul>';",
+	)
+	ul_split = json.loads(
+		await _call_on_node(
+			jev_browser,
+			sv_node,
+			_VERIFY_RICH_TEXT_JS,
+			[json.dumps({'ulItems': ul_san.ul_items, 'ulLists': ul_san.ul_lists}, ensure_ascii=False)],
+			await_promise=False,
+		)
+	)
+	assert ul_split['styleVerified'] is False
+
+	await browser_eval(
+		jev_browser,
+		"document.getElementById('sv').innerHTML = '<ul><li>人物要立住</li><li>冲突要抓人</li><li>结尾要有力</li></ul>';",
+	)
+	ul_ok = json.loads(
+		await _call_on_node(
+			jev_browser,
+			sv_node,
+			_VERIFY_RICH_TEXT_JS,
+			[json.dumps({'ulItems': ul_san.ul_items, 'ulLists': ul_san.ul_lists}, ensure_ascii=False)],
+			await_promise=False,
+		)
+	)
+	assert ul_ok['styleVerified'] is True
+
+	# 2) Reversed <ol> items MUST fail; ordered <ol> items MUST pass
+	ol_san = sanitize_rich_html('<ol><li>步骤一</li><li>步骤二</li><li>步骤三</li></ol>')
+	await browser_eval(
+		jev_browser, "document.getElementById('sv').innerHTML = '<ol><li>步骤三</li><li>步骤二</li><li>步骤一</li></ol>';"
+	)
+	ol_rev = json.loads(
+		await _call_on_node(
+			jev_browser,
+			sv_node,
+			_VERIFY_RICH_TEXT_JS,
+			[json.dumps({'olItems': ol_san.ol_items, 'olLists': ol_san.ol_lists}, ensure_ascii=False)],
+			await_promise=False,
+		)
+	)
+	assert ol_rev['styleVerified'] is False
+
+	await browser_eval(
+		jev_browser, "document.getElementById('sv').innerHTML = '<ol><li>步骤一</li><li>步骤二</li><li>步骤三</li></ol>';"
+	)
+	ol_ok = json.loads(
+		await _call_on_node(
+			jev_browser,
+			sv_node,
+			_VERIFY_RICH_TEXT_JS,
+			[json.dumps({'olItems': ol_san.ol_items, 'olLists': ol_san.ol_lists}, ensure_ascii=False)],
+			await_promise=False,
+		)
+	)
+	assert ol_ok['styleVerified'] is True
+
+	# 3) Task #27: Swapped 1x3 table cells AND transposed 3x1 table MUST fail; ordered 1x3 MUST pass
+	tbl_san = sanitize_rich_html('<table><tr><td>人物要立住</td><td>冲突要抓人</td><td>结尾要有力</td></tr></table>')
+	tbl_exp = json.dumps(
+		{'tables': tbl_san.tables, 'tableRows': tbl_san.table_rows, 'tableCells': tbl_san.table_cells}, ensure_ascii=False
+	)
+	await browser_eval(
+		jev_browser,
+		"document.getElementById('sv').innerHTML = '<table><tr><td>结尾要有力</td><td>冲突要抓人</td><td>人物要立住</td></tr></table>';",
+	)
+	tbl_swapped = json.loads(await _call_on_node(jev_browser, sv_node, _VERIFY_RICH_TEXT_JS, [tbl_exp], await_promise=False))
+	assert tbl_swapped['styleVerified'] is False
+
+	await browser_eval(
+		jev_browser,
+		"document.getElementById('sv').innerHTML = '<table><tr><td>人物要立住</td></tr><tr><td>冲突要抓人</td></tr><tr><td>结尾要有力</td></tr></table>';",
+	)
+	tbl_transposed = json.loads(await _call_on_node(jev_browser, sv_node, _VERIFY_RICH_TEXT_JS, [tbl_exp], await_promise=False))
+	assert tbl_transposed['styleVerified'] is False
+
+	await browser_eval(
+		jev_browser,
+		"document.getElementById('sv').innerHTML = '<table><tr><td>人物要立住</td><td>冲突要抓人</td><td>结尾要有力</td></tr></table>';",
+	)
+	tbl_ok = json.loads(await _call_on_node(jev_browser, sv_node, _VERIFY_RICH_TEXT_JS, [tbl_exp], await_promise=False))
+	assert tbl_ok['styleVerified'] is True
+
+	# 4) 2x2 table with swapped rows MUST fail; ordered 2x2 MUST pass
+	tbl2_san = sanitize_rich_html('<table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>')
+	tbl2_exp = json.dumps(
+		{'tables': tbl2_san.tables, 'tableRows': tbl2_san.table_rows, 'tableCells': tbl2_san.table_cells}, ensure_ascii=False
+	)
+	await browser_eval(
+		jev_browser,
+		"document.getElementById('sv').innerHTML = '<table><tr><td>C</td><td>D</td></tr><tr><td>A</td><td>B</td></tr></table>';",
+	)
+	tbl2_swap_rows = json.loads(await _call_on_node(jev_browser, sv_node, _VERIFY_RICH_TEXT_JS, [tbl2_exp], await_promise=False))
+	assert tbl2_swap_rows['styleVerified'] is False
+
+	await browser_eval(
+		jev_browser,
+		"document.getElementById('sv').innerHTML = '<table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>';",
+	)
+	tbl2_ok = json.loads(await _call_on_node(jev_browser, sv_node, _VERIFY_RICH_TEXT_JS, [tbl2_exp], await_promise=False))
+	assert tbl2_ok['styleVerified'] is True

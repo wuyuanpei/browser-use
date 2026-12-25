@@ -2347,13 +2347,14 @@ async def test_time_budget_hands_back_active_subgoal(jev_browser, httpserver, tm
 		summary = await agent._prepare_context(AgentStepInfo(0, 20))
 		executor._budget_started = service.monotonic()
 		messages = executor._planner().context_messages
-		assert any('remaining_seconds' in message.content for message in messages)
+		assert not any('<time_budget>' in message.content or 'remaining_seconds' in message.content for message in messages)
 		assert not executor.finish_only
 		await asyncio.sleep(0.6)
 		out = await routed(agent, execute=False, summary=summary)
 		assert out.model_output is None and executor.finish_only
 		handback = executor.runs[-1].handback
 		assert handback and handback.reason == 'time_budget'
+		assert any('<time_budget>remaining_seconds:' in message.content for message in out.context_messages)
 		assert any('Only the finish action' in message.content for message in out.context_messages)
 		assert not fake.requests
 	finally:

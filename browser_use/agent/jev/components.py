@@ -2,13 +2,14 @@
 
 import json
 import os
+import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
 from browser_use.agent.jev import decision, state
-from browser_use.agent.jev.views import Candidate
+from browser_use.agent.jev.views import Candidate, Observation, SubgoalRun
 from browser_use.dom.serializer.serializer import ComponentRendering, DOMTreeSerializer
 from browser_use.dom.views import DEFAULT_INCLUDE_ATTRIBUTES, EnhancedDOMTreeNode, SerializedDOMState, SimplifiedNode
 
@@ -212,6 +213,11 @@ def add_covered_state(shared: dict, questions: dict, model: str | None, image: b
 			del shared['page']['covered_fields']
 
 
+_SCROLL_NOTE_SUFFIX_RE = re.compile(
+	r'(?: (?:remaining_px=\d+|center_(?:below|above)_px=\d+|can_scroll=(?:true|false)|last=scroll_not_moved))+$'
+)
+
+
 def fit_request(shared: dict, questions: dict, model: str | None, image: bool, limit: int) -> tuple[dict, dict, int]:
 	"""Drop optional summaries before reducing the target set. A retry must not mutate the first recorded request."""
 	size = decision.request_size(shared, questions, model, with_image=image)
@@ -221,11 +227,39 @@ def fit_request(shared: dict, questions: dict, model: str | None, image: bool, l
 	operation = questions['operation']
 	options = operation['criteria']
 	click = options.get('CLICK')
-	if 'covered_fields' in page or 'observed_values' in page:
+	scroll = page.get('scroll')
+	has_optional_scroll = isinstance(scroll, dict) and ('viewports_above' in scroll or 'viewports_below' in scroll)
+	if 'covered_fields' in page or 'observed_values' in page or 'scroll_targets' in page or has_optional_scroll:
 		page = dict(page)
 		page.pop('covered_fields', None)
 		page.pop('observed_values', None)
+		page.pop('scroll_targets', None)
+		if has_optional_scroll:
+			trimmed_scroll = dict(scroll)
+			trimmed_scroll.pop('viewports_above', None)
+			trimmed_scroll.pop('viewports_below', None)
+			page['scroll'] = trimmed_scroll
 		shared = {**shared, 'page': page}
+	updated_questions: dict[str, Any] | None = None
+	for q_name in ('scroll_down_target', 'scroll_up_target'):
+		q_obj = questions.get(q_name)
+		if not isinstance(q_obj, dict) or not isinstance(q_obj.get('criteria'), dict):
+			continue
+		crit = q_obj['criteria']
+		trimmed_crit = None
+		for k, v in crit.items():
+			if isinstance(v, str):
+				cleaned = _SCROLL_NOTE_SUFFIX_RE.sub('', v)
+				if cleaned != v:
+					if trimmed_crit is None:
+						trimmed_crit = dict(crit)
+					trimmed_crit[k] = cleaned
+		if trimmed_crit is not None:
+			if updated_questions is None:
+				updated_questions = dict(questions)
+			updated_questions[q_name] = {**q_obj, 'criteria': trimmed_crit}
+	if updated_questions is not None:
+		questions = updated_questions
 	if isinstance(click, dict) and 'item_states' in click:
 		click = dict(click)
 		del click['item_states']
@@ -288,7 +322,136 @@ def _operation_summary(op: str, label: str, questions: dict) -> str:
 	return label if role in ('textbox', 'combobox', 'searchbox', 'spinbutton') else text
 
 
-def compact_questions(shared: dict, original: dict, facts: dict[int, dict[str, str]]) -> dict:
+def _align_scroll_containers(
+	shared: dict,
+	questions: dict,
+	obs: Observation | None,
+	run: SubgoalRun | None,
+) -> None:
+	"""Copy scroll state for the wire view and expose physical scroll remaining space when disambiguation helps."""
+	page = shared.get('page')
+	if not isinstance(page, dict):
+		return
+	raw_scroll = page.get('scroll')
+	if isinstance(raw_scroll, dict):
+		scroll = dict(raw_scroll)
+		vh = obs.viewport_height if obs is not None and obs.viewport_height > 0 else 0
+		if vh > 0:
+			if isinstance(scroll.get('pixels_above'), (int, float)):
+				scroll['viewports_above'] = round(scroll['pixels_above'] / vh, 2)
+			if isinstance(scroll.get('pixels_below'), (int, float)):
+				scroll['viewports_below'] = round(scroll['pixels_below'] / vh, 2)
+		page['scroll'] = scroll
+	if obs is None:
+		return
+	down_crit = questions.get('scroll_down_target', {}).get('criteria', {})
+	up_crit = questions.get('scroll_up_target', {}).get('criteria', {})
+	if not down_crit and not up_crit:
+		return
+	# Detect whether the immediately preceding executed action was a failed scroll on a specific (direction, target) of this page.
+	failed_scroll: tuple[str, str] | None = None
+	if run is not None and run.executed_actions:
+		last = run.executed_actions[-1]
+		same_page = not (last.url_after and obs.url and last.url_after != obs.url)
+		if same_page and last.operation in ('SCROLL_DOWN', 'SCROLL_UP'):
+			moved: bool | None = None
+			if last.scroll_effect and last.scroll_effect.measurable and last.scroll_effect.url_changed is False:
+				deltas = (
+					(last.scroll_effect.root_delta_y, last.scroll_effect.center_delta_y)
+					if last.scroll_effect.target_delta_y is None
+					else (last.scroll_effect.target_delta_y,)
+				)
+				moved = any(d is not None and d != 0 for d in deltas)
+			elif last.page_changed is False:
+				moved = False
+			if moved is False:
+				failed_scroll = (last.operation, last.target_key or 'page')
+	raw_page_scroll = page.get('scroll')
+	page_scroll: dict[str, Any] = raw_page_scroll if isinstance(raw_page_scroll, dict) else {}
+	px_below = int(page_scroll.get('pixels_below') or 0)
+	px_above = int(page_scroll.get('pixels_above') or 0)
+	center_below = int(page_scroll.get('center_pixels_below') or 0)
+	center_above = int(page_scroll.get('center_pixels_above') or 0)
+	all_keys = list(dict.fromkeys([*down_crit.keys(), *up_crit.keys()]))
+	multi_containers = len(all_keys) > 1
+	center_mismatch = (px_below == 0 and center_below > 0) or (px_above == 0 and center_above > 0)
+	if not (multi_containers or failed_scroll is not None or center_mismatch):
+		return
+	regions_by_key = {r.key: r for r in obs.scroll_regions}
+	targets_summary: list[dict[str, Any]] = []
+	for key in all_keys:
+		info: dict[str, Any] = {'key': key}
+		if key == 'page':
+			info['remaining_down_px'] = px_below
+			info['remaining_up_px'] = px_above
+			if center_below:
+				info['center_below_px'] = center_below
+			if center_above:
+				info['center_above_px'] = center_above
+			info['can_scroll_down'] = px_below > 0 or center_below > 0
+			info['can_scroll_up'] = px_above > 0 or center_above > 0
+		elif (region := regions_by_key.get(key)) is not None:
+			rem_down = max(0, int(region.scroll_height - region.client_height - region.scroll_top))
+			rem_up = max(0, int(region.scroll_top))
+			info['remaining_down_px'] = rem_down
+			info['remaining_up_px'] = rem_up
+			info['can_scroll_down'] = rem_down > 0
+			info['can_scroll_up'] = rem_up > 0
+		if failed_scroll is not None and failed_scroll[1] == key:
+			info['last_not_moved'] = failed_scroll[0].lower()
+		targets_summary.append(info)
+	if targets_summary:
+		page['scroll_targets'] = targets_summary
+	by_key = {item['key']: item for item in targets_summary}
+	for q_name, op_name, rem_field, can_field, center_field in (
+		('scroll_down_target', 'SCROLL_DOWN', 'remaining_down_px', 'can_scroll_down', 'center_below_px'),
+		('scroll_up_target', 'SCROLL_UP', 'remaining_up_px', 'can_scroll_up', 'center_above_px'),
+	):
+		crit = questions.get(q_name, {}).get('criteria')
+		if not isinstance(crit, dict):
+			continue
+		for key, rendered in list(crit.items()):
+			item = by_key.get(key)
+			if not item or not isinstance(rendered, str):
+				continue
+			notes: list[str] = []
+			if rem_field in item:
+				notes.append(f'remaining_px={item[rem_field]}')
+			if center_field in item:
+				notes.append(f'{center_field}={item[center_field]}')
+			if can_field in item:
+				notes.append(f'can_scroll={"true" if item[can_field] else "false"}')
+			if failed_scroll == (op_name, key):
+				notes.append('last=scroll_not_moved')
+			if notes:
+				crit[key] = rendered + ' ' + ' '.join(notes)
+
+
+def _structured_field_name(key: str, field_crit: dict[str, Any], field_names: dict[str, str]) -> str:
+	"""Return a field's authoritative name without mistaking placeholder=... or attributes for its label."""
+	if key in field_names:
+		return field_names[key]
+	elem = str(field_crit.get('element', ''))
+	role = str(field_crit.get('role', ''))
+	prefix = f'[{key}] {role} '
+	if elem.startswith(prefix) and elem[len(prefix) : len(prefix) + 1] == '"':
+		try:
+			decoded, _ = json.JSONDecoder().raw_decode(elem, len(prefix))
+			if isinstance(decoded, str):
+				return decoded.strip()
+		except json.JSONDecodeError:
+			pass
+	return ''
+
+
+def compact_questions(
+	shared: dict,
+	original: dict,
+	facts: dict[int, dict[str, str]],
+	*,
+	obs: Observation | None = None,
+	run: SubgoalRun | None = None,
+) -> dict:
 	"""Only change the wire view. Keep full structured criteria for review and action validation."""
 	goal = shared['current_subgoal']
 	questions = {}
@@ -327,6 +490,11 @@ def compact_questions(shared: dict, original: dict, facts: dict[int, dict[str, s
 	items = []
 	seen = set()
 	fields = original.get('type_text_target', {}).get('criteria', {})
+	field_names = (
+		{c.key: '' if c.name_source == 'placeholder' else (c.name or '').strip() for c in obs.candidates.get('TYPE_TEXT', [])}
+		if obs is not None
+		else {}
+	)
 	for name, q in questions.items():
 		if not name.endswith('_target'):
 			continue
@@ -348,7 +516,14 @@ def compact_questions(shared: dict, original: dict, facts: dict[int, dict[str, s
 					status.append(_quote(ctx['table_row']) + '=' + _quote(ctx['table_column']))
 			elif key in fields:
 				if v.get('current_value'):
-					status.append(f'[{key}] value=' + _quote(v['current_value']))
+					field_label = (
+						ctx.get('nearby_text')
+						or ctx.get('table_row')
+						or ctx.get('row')
+						or _structured_field_name(key, fields[key], field_names)
+					)
+					if field_label:
+						status.append(f'[{key}] {_quote(field_label)} value=' + _quote(v['current_value']))
 			elif desc := ctx.get('item') or ctx.get('nearby_text'):
 				if st.get('checked') or st.get('pressed'):
 					status.append(_quote(desc) + ' ' + v['element'])
@@ -360,4 +535,5 @@ def compact_questions(shared: dict, original: dict, facts: dict[int, dict[str, s
 		options['CLICK']['item_states'] = items
 	if status:
 		shared['page']['observed_values'] = status
+	_align_scroll_containers(shared, questions, obs, run)
 	return questions

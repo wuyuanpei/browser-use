@@ -331,6 +331,8 @@ def _limit_targets(
 def _operation_target(candidate: Candidate, *, include_href: bool = True) -> str:
 	label = candidate.element(include_href=include_href)
 	notes: list[str] = []
+	if offscreen := candidate.context.get('offscreen'):
+		notes.append(f'offscreen:{offscreen}')
 	if candidate.editable and candidate.states.get('focused'):
 		notes.append('editable and already focused')
 	for state_name in ('pressed', 'checked', 'indeterminate', 'selected', 'expanded'):
@@ -387,6 +389,7 @@ def build_questions(
 	vision: PreparedImage | bool | None = None,
 	selected_targets: dict[str, list[Candidate]] | None = None,
 	include_operation_href: bool = True,
+	slim_target_rules: bool = True,
 ) -> dict[str, dict[str, Any]]:
 	params = run.params
 	if selected_targets is None:
@@ -446,11 +449,31 @@ def build_questions(
 				'description': description,
 				'current_targets': [_operation_target(c, include_href=include_operation_href) for c in targets],
 			}
-		target_rules = [f'Operation: {op}', wording.TARGET_RULES]
-		if op == 'TYPE_TEXT':
-			target_rules.append(wording.TYPE_TEXT_TARGET_RULE)
-		if op == 'CLICK' and research_active:
-			target_rules.append(wording.COLLECTION_BOUNDARY)
+		if not slim_target_rules:
+			target_rules = [f'Operation: {op}', wording.TARGET_RULES]
+			if op == 'TYPE_TEXT':
+				target_rules.append(wording.TYPE_TEXT_TARGET_RULE)
+			if op == 'CLICK' and research_active:
+				target_rules.append(wording.COLLECTION_BOUNDARY)
+		else:
+			if op in ('SCROLL_DOWN', 'SCROLL_UP'):
+				target_rules = [f'Operation: {op}', wording.SCROLL_TARGET_RULES]
+			elif op == 'TYPE_TEXT':
+				target_rules = [f'Operation: {op}', wording.TYPE_TEXT_TARGET_RULES, wording.TYPE_TEXT_TARGET_RULE]
+			elif op == 'SELECT':
+				target_rules = [f'Operation: {op}', wording.SELECT_TARGET_RULES]
+			else:
+				target_rules = [f'Operation: {op}', wording.CLICK_TARGET_RULES]
+			if op not in ('SCROLL_DOWN', 'SCROLL_UP'):
+				if any('table_row' in c.context or 'table_column' in c.context for c in targets):
+					target_rules.append(wording.TARGET_TABLE_RULE)
+				if any('item_position' in c.context or 'nearby_text' in c.context for c in targets):
+					target_rules.append(wording.TARGET_REPEATED_RULE)
+			if op == 'CLICK':
+				if any('inside_same_label' in c.context or 'contains_same_label' in c.context for c in targets):
+					target_rules.append(wording.TARGET_NESTED_RULE)
+				if research_active:
+					target_rules.append(wording.COLLECTION_BOUNDARY)
 		if vision:
 			target_rules.append(wording.VISION_TARGET_RULES)
 		target_criteria = {
@@ -769,6 +792,8 @@ def _has_unrequested_parenthetical(value: str, goal: str | None) -> bool:
 
 
 def _unique_nearby_label(candidate: Candidate, fields: list[Candidate]) -> str | None:
+	if candidate.nearby_text_inferred:
+		return None
 	raw = candidate.context.get('nearby_text')
 	if not raw or len(_ALNUM_CJK_RE.findall(raw)) < 2:
 		return None
@@ -780,12 +805,85 @@ def _unique_nearby_label(candidate: Candidate, fields: list[Candidate]) -> str |
 	return norm
 
 
+AUX_EDITOR_TOKENS: tuple[str, ...] = (
+	'webai',
+	'aiassistant',
+	'assistant',
+	'copilot',
+	'chatbot',
+	'aichat',
+	'sidebar',
+	'侧边栏',
+	'ai助手',
+	'智能助手',
+	'写作助手',
+	'正文助手',
+	'ai写作',
+)
+_AUX_EDITOR_IGNORED_CONTEXT_KEYS = frozenset({'editor_format', 'offscreen', 'item_position', 'unlabeled'})
+_NON_BODY_RICH_TEXT_TOKENS: tuple[str, ...] = (
+	'消息',
+	'聊天',
+	'私信',
+	'chat',
+	'签名',
+	'signature',
+	'search',
+	'query',
+	'搜索',
+	'检索',
+	'标题',
+	'主题',
+	'title',
+	'subject',
+	'recipient',
+	'收件人',
+)
+
+
+def is_auxiliary_editor_label(text: str | None) -> bool:
+	"""Return True when a normalized editor label, iframe id, or context string marks an auxiliary widget."""
+	if not text:
+		return False
+	norm = re.sub(r'[\s_-]+', '', unicodedata.normalize('NFKC', text).casefold())
+	return any(tok in norm for tok in AUX_EDITOR_TOKENS)
+
+
+def is_auxiliary_rich_text_candidate(candidate: Candidate) -> bool:
+	"""Return True when a rich-text candidate's identity cues mark an auxiliary/sidebar/AI editor."""
+	if not candidate.rich_text:
+		return False
+	cues = (
+		candidate.name,
+		candidate.aria_label,
+		candidate.placeholder,
+		*(val for key, val in candidate.context.items() if key not in _AUX_EDITOR_IGNORED_CONTEXT_KEYS),
+	)
+	return any(is_auxiliary_editor_label(value) for value in cues)
+
+
+def _has_non_body_rich_text_label(raw_name: str, candidate: Candidate) -> bool:
+	for value in (raw_name, candidate.aria_label):
+		if not value:
+			continue
+		norm = _field_label(value)
+		if any(tok in norm for tok in _NON_BODY_RICH_TEXT_TOKENS):
+			return True
+	return False
+
+
 def _candidate_field_labels(candidate: Candidate, fields: list[Candidate]) -> tuple[set[str], set[str]]:
 	"""Return (explicit_labels, hint_labels) so synonyms only inspect field_hint on unambiguous single-field pages."""
+	raw_name = candidate.name
+	if candidate.rich_text and raw_name:
+		if raw_name == 'iframe body':
+			raw_name = ''
+		elif raw_name.endswith(' (iframe body)'):
+			raw_name = raw_name.removesuffix(' (iframe body)')
 	explicit = {
 		label
 		for value in (
-			candidate.name,
+			raw_name,
 			candidate.placeholder,
 			candidate.aria_label,
 			*(candidate.context.get(key) for key in ('section', 'table_row', 'form')),
@@ -794,8 +892,14 @@ def _candidate_field_labels(candidate: Candidate, fields: list[Candidate]) -> tu
 	}
 	if nearby := _unique_nearby_label(candidate, fields):
 		explicit.add(nearby)
-	if candidate.rich_text and sum(1 for f in fields if f.rich_text) == 1:
-		explicit.add('body')
+	if candidate.rich_text and not is_auxiliary_rich_text_candidate(candidate):
+		primary_rich = [f for f in fields if f.rich_text and not is_auxiliary_rich_text_candidate(f)]
+		if (
+			len(primary_rich) == 1
+			and primary_rich[0].key == candidate.key
+			and not _has_non_body_rich_text_label(raw_name, candidate)
+		):
+			explicit.add('body')
 	hint_val = candidate.context.get('field_hint')
 	hints = {label} if hint_val and (label := _field_label(hint_val)) else set()
 	return explicit, hints
@@ -824,6 +928,8 @@ def resolve_input_literal(
 	skills_enabled: bool = False,
 ) -> str | None:
 	if not inputs or not inputs.strip():
+		return None
+	if is_auxiliary_rich_text_candidate(target):
 		return None
 	# A query parameter is not a field assignment.
 	raw = inputs.strip()

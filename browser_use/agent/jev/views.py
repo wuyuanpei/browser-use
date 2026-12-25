@@ -701,6 +701,7 @@ class Candidate(JevModel):
 	dialog_key: str | None = None  # backend node id of the nearest dialog ancestor, as str (D31)
 	document_key: tuple[str, int] | None = Field(default=None, exclude=True)
 	name_source: str | None = Field(default=None, exclude=True)
+	nearby_text_inferred: bool = Field(default=False, exclude=True)
 	rect: dict[str, int] | None = None  # clipped CSS viewport coordinates
 	click_path: tuple[int, ...] = Field(default=(), exclude=True)
 

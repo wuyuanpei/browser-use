@@ -335,8 +335,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			owned = {
 				name
 				for name, action in actions.items()
-				if name in {'delegate_subgoal', 'finish', *SYSTEM1_INTERNAL_ACTIONS}
-				and action.param_model.__module__ == 'browser_use.agent.jev.views'
+				if name in {'delegate_subgoal', 'finish', 'skill_load', 'skill_run', 'skill_element', *SYSTEM1_INTERNAL_ACTIONS}
+				and action.param_model.__module__ in {'browser_use.agent.jev.views', 'browser_use.agent.jev.skill_runtime'}
 			}
 			if owned or (jev is not None and jev.mode != 'off'):
 				self.tools = copy(self.tools)
@@ -925,6 +925,10 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		self._jev.finish_only = False
 		if self._jev.settings.mode == 'isolated':
 			planner_actions = ['delegate_subgoal', 'finish']
+			if self._jev.skills:
+				from browser_use.agent.jev.skill_runtime import ACTIONS
+
+				planner_actions.extend(ACTIONS)
 			if self.available_file_paths and 'upload_file' in self.tools.registry.registry.actions:
 				planner_actions.append('upload_file')
 			self.PlannerDoneAgentOutput = self._planner_output_model_for_actions(
@@ -1359,7 +1363,11 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			if self._jev is not None and self._jev.input_views.planner:
 				from browser_use.agent.jev.components import planner_hints
 
-				pending_state_kwargs['component_hints'] = planner_hints(self._jev.component_facts, self._jev.covered_fields)
+				pending_state_kwargs['component_hints'] = planner_hints(
+					self._jev.component_facts,
+					self._jev.covered_fields,
+					keep_indices=self._jev.skills is not None,
+				)
 			if self._jev is not None and self._jev.planner_context is not None:
 				pending_state_kwargs['render_state'] = self._jev.render_planner_state
 			self._message_manager.create_state_messages(**pending_state_kwargs)

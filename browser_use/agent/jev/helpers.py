@@ -115,6 +115,15 @@ class ModelHelpers:
 		subgoal = run.params.model_dump(include={'objective', 'completion', 'inputs', 'text_mode'})
 		effective_mode = decision.resolve_text_mode(run.params.text_mode, field)
 		subgoal['text_mode'] = effective_mode
+		prompt = self.settings.text_prompt or prompts.TEXT_PROMPT
+		if run.skill_context:
+			subgoal['skill_context'] = run.skill_context
+			if field.rich_text:
+				prompt += (
+					'\nThis field accepts literal text. Never generate HTML or Markdown to create formatting. '
+					'For a hyperlink in the body return only the visible label and requested spacing, never its address. '
+					'The link dialog handles the destination. If only a formatting action remains, return null for text.'
+				)
 		payload = {
 			'original_goal': goal,
 			'subgoal': subgoal,
@@ -127,9 +136,7 @@ class ModelHelpers:
 			},
 			'recent_actions': [action_info(a) for a in actions[-6:]],
 		}
-		response = await asyncio.wait_for(
-			self._call('text', self.settings.text_prompt or prompts.TEXT_PROMPT, payload, TextReply), self.timeout
-		)
+		response = await asyncio.wait_for(self._call('text', prompt, payload, TextReply), self.timeout)
 		if response.text is None:
 			return None
 		stripped = response.text.strip()

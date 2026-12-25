@@ -333,6 +333,8 @@ def _operation_target(candidate: Candidate, *, include_href: bool = True) -> str
 	notes: list[str] = []
 	if offscreen := candidate.context.get('offscreen'):
 		notes.append(f'offscreen:{offscreen}')
+	if scroll_owner := candidate.context.get('scroll_owner'):
+		notes.append(f'scroll_owner:{scroll_owner}')
 	if candidate.editable and candidate.states.get('focused'):
 		notes.append('editable and already focused')
 	for state_name in ('pressed', 'checked', 'indeterminate', 'selected', 'expanded'):

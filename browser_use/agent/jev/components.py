@@ -3,7 +3,7 @@
 import json
 import os
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -214,7 +214,7 @@ def add_covered_state(shared: dict, questions: dict, model: str | None, image: b
 
 
 _SCROLL_NOTE_SUFFIX_RE = re.compile(
-	r'(?: (?:remaining_px=\d+|center_(?:below|above)_px=\d+|can_scroll=(?:true|false)|last=scroll_not_moved))+$'
+	r'(?: (?:remaining_px=\d+|center_(?:below|above)_px=\d+|can_scroll=(?:true|false)|last=scroll_not_moved|owns_offscreen=\[[^\]]*\]))+$'
 )
 
 
@@ -372,10 +372,24 @@ def _align_scroll_containers(
 	px_above = int(page_scroll.get('pixels_above') or 0)
 	center_below = int(page_scroll.get('center_pixels_below') or 0)
 	center_above = int(page_scroll.get('center_pixels_above') or 0)
+	owned_by_dir_key: dict[tuple[str, str], list[str]] = defaultdict(list)
+	if obs.scroll_bindings:
+		relevant_offscreen = decision.matching_offscreen_clicks(obs, run) if run is not None else list(obs.offscreen_clicks)
+		matched_names = {c.key: c.name for c in relevant_offscreen if c.name}
+		for binding in obs.scroll_bindings:
+			raw_name = matched_names.get(binding.target_key)
+			if not raw_name:
+				continue
+			clean_label = raw_name.replace('[', '').replace(']', '').replace('\n', ' ').strip()[:32]
+			if not clean_label:
+				continue
+			bucket = owned_by_dir_key[(binding.direction, binding.scroll_key)]
+			if clean_label not in bucket and len(bucket) < 3:
+				bucket.append(clean_label)
 	all_keys = list(dict.fromkeys([*down_crit.keys(), *up_crit.keys()]))
 	multi_containers = len(all_keys) > 1
 	center_mismatch = (px_below == 0 and center_below > 0) or (px_above == 0 and center_above > 0)
-	if not (multi_containers or failed_scroll is not None or center_mismatch):
+	if not (multi_containers or failed_scroll is not None or center_mismatch or owned_by_dir_key):
 		return
 	regions_by_key = {r.key: r for r in obs.scroll_regions}
 	targets_summary: list[dict[str, Any]] = []
@@ -399,13 +413,18 @@ def _align_scroll_containers(
 			info['can_scroll_up'] = rem_up > 0
 		if failed_scroll is not None and failed_scroll[1] == key:
 			info['last_not_moved'] = failed_scroll[0].lower()
+		owned_combined = list(dict.fromkeys([*owned_by_dir_key.get(('down', key), ()), *owned_by_dir_key.get(('up', key), ())]))[
+			:3
+		]
+		if owned_combined:
+			info['owns_offscreen'] = owned_combined
 		targets_summary.append(info)
 	if targets_summary:
 		page['scroll_targets'] = targets_summary
 	by_key = {item['key']: item for item in targets_summary}
-	for q_name, op_name, rem_field, can_field, center_field in (
-		('scroll_down_target', 'SCROLL_DOWN', 'remaining_down_px', 'can_scroll_down', 'center_below_px'),
-		('scroll_up_target', 'SCROLL_UP', 'remaining_up_px', 'can_scroll_up', 'center_above_px'),
+	for q_name, op_name, dir_name, rem_field, can_field, center_field in (
+		('scroll_down_target', 'SCROLL_DOWN', 'down', 'remaining_down_px', 'can_scroll_down', 'center_below_px'),
+		('scroll_up_target', 'SCROLL_UP', 'up', 'remaining_up_px', 'can_scroll_up', 'center_above_px'),
 	):
 		crit = questions.get(q_name, {}).get('criteria')
 		if not isinstance(crit, dict):
@@ -423,6 +442,8 @@ def _align_scroll_containers(
 				notes.append(f'can_scroll={"true" if item[can_field] else "false"}')
 			if failed_scroll == (op_name, key):
 				notes.append('last=scroll_not_moved')
+			if owned := owned_by_dir_key.get((dir_name, key)):
+				notes.append('owns_offscreen=' + json.dumps(owned, ensure_ascii=False, separators=(',', ':')))
 			if notes:
 				crit[key] = rendered + ' ' + ' '.join(notes)
 

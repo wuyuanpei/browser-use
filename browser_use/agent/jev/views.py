@@ -514,6 +514,12 @@ class ScrollRegion(JevModel):
 	client_height: int
 
 
+class ScrollBinding(JevModel):
+	target_key: str
+	scroll_key: str
+	direction: Literal['up', 'down']
+
+
 class ScrollObservation(JevModel):
 	target_id: str
 	document: float
@@ -769,6 +775,7 @@ class Observation(JevModel):
 	links: list[dict[str, str]]  # visible http(s) links: {'text', 'url'}
 	candidates: dict[str, list[Candidate]]  # keyed by CLICK, TYPE_TEXT, SELECT, SCROLL_UP, SCROLL_DOWN
 	offscreen_clicks: list[Candidate] = Field(default_factory=list, exclude=True)
+	scroll_bindings: list[ScrollBinding] = Field(default_factory=list, exclude=True)
 	tabs: list[dict[str, str]]  # other open tabs: {'key', 'tab_id', 'title', 'url'}
 	can_go_back: bool
 	is_pdf: bool

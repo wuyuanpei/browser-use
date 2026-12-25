@@ -3,6 +3,8 @@
 import json
 from typing import Literal
 
+import pytest
+
 from browser_use import Agent
 from browser_use.agent.jev import JevSettings
 from tests.ci.conftest import create_mock_llm
@@ -567,3 +569,436 @@ async def test_forbidden_save_and_submit_blocked_under_default_record_mode(jev_b
 		assert 'submitting' in executor.runs[-1].handback.detail
 	finally:
 		await close_driver(agent)
+
+
+def test_subgoal_progress_key_distinguishes_pagination_masks_clocks_and_ignores_bg_tab_churn():
+	"""Unit invariants for pagination vs live clocks/counters and background-tab URL churn vs tab open/close."""
+	from browser_use.agent.jev import state
+	from browser_use.agent.jev.views import Candidate, Observation
+
+	def make_obs(
+		text: str,
+		*,
+		title: str = '列表',
+		clicks: list[Candidate] | None = None,
+		tabs: list[dict[str, str]] | None = None,
+	) -> Observation:
+		tab_list = list(tabs or [])
+		click_list = list(clicks or [])
+		for tab in tab_list:
+			click_list.append(
+				Candidate(
+					key=tab.get('key', 'tab:1'),
+					kind='tab',
+					role='tab',
+					name=tab.get('title') or tab['url'],
+					href=tab['url'],
+					tab_id=tab.get('tab_id'),
+				)
+			)
+		return Observation(
+			step=1,
+			url='https://example.org/items',
+			title=title,
+			scroll={'y': 0, 'viewport_height': 800, 'page_height': 800, 'pixels_above': 0, 'pixels_below': 0},
+			visible_text=text,
+			links=[],
+			candidates={'CLICK': click_list, 'TYPE_TEXT': [], 'SELECT': [], 'SCROLL_UP': [], 'SCROLL_DOWN': []},
+			tabs=tab_list,
+			can_go_back=False,
+			is_pdf=False,
+			state_error=None,
+			fingerprint='fp',
+		)
+
+	# 1) Numeric-only pagination & active pagination button changes are distinguished by subgoal_progress_key
+	p2 = make_obs(
+		'第 2 页\n编号 1002\n[1002] 记录',
+		clicks=[
+			Candidate(key='1', kind='element', role='button', name='1'),
+			Candidate(key='2', kind='element', role='button', name='2', states={'current': True}),
+			Candidate(key='3', kind='element', role='button', name='3'),
+			Candidate(key='4', kind='element', role='button', name='下一页'),
+		],
+	)
+	p3 = make_obs(
+		'第 3 页\n编号 1003\n[1003] 记录',
+		clicks=[
+			Candidate(key='1', kind='element', role='button', name='1'),
+			Candidate(key='2', kind='element', role='button', name='2'),
+			Candidate(key='3', kind='element', role='button', name='3', states={'current': True}),
+			Candidate(key='4', kind='element', role='button', name='下一页'),
+		],
+	)
+	assert state.progress_state_key(p2) == state.progress_state_key(p3)
+	assert state.subgoal_progress_key(p2) != state.subgoal_progress_key(p3)
+
+	# Moving aria-current="page" alone from button 1 to button 2 also changes subgoal_progress_key
+	cur1 = make_obs(
+		'Items',
+		clicks=[
+			Candidate(key='1', kind='element', role='button', name='1', states={'current': True}),
+			Candidate(key='2', kind='element', role='button', name='2'),
+		],
+	)
+	cur2 = make_obs(
+		'Items',
+		clicks=[
+			Candidate(key='1', kind='element', role='button', name='1'),
+			Candidate(key='2', kind='element', role='button', name='2', states={'current': True}),
+		],
+	)
+	assert state.subgoal_progress_key(cur1) != state.subgoal_progress_key(cur2)
+
+	# 2) Ticking clocks, relative timers, live counters, and title badge counters remain masked
+	c1 = make_obs(
+		'播放中 00:01 / 05:00\n时间12:00:01\n2026-12-25T12:00:01Z\nUpdated 5s ago\n更新于 5 秒前\n在线 101\nOnline: 102\n12 条评论\nTicks: 1',
+		title='(1) 收件箱 12:00:01',
+	)
+	c2 = make_obs(
+		'播放中 00:02 / 05:00\n时间12:00:02\n2026-12-25T12:00:02Z\nUpdated 6s ago\n更新于 6 秒前\n在线 102\nOnline: 105\n13 条评论\nTicks: 2',
+		title='(2) 收件箱 12:00:02',
+	)
+	assert state.progress_state_key(c1) == state.progress_state_key(c2)
+	assert state.subgoal_progress_key(c1) == state.subgoal_progress_key(c2)
+
+	# Pagination still advances even when a clock ticks on the same page
+	mix1 = make_obs('Page 2 / Item 102\n12:00:01')
+	mix2_same_page = make_obs('Page 2 / Item 102\n12:00:02')
+	mix3_next_page = make_obs('Page 3 / Item 103\n12:00:03')
+	assert state.subgoal_progress_key(mix1) == state.subgoal_progress_key(mix2_same_page)
+	assert state.subgoal_progress_key(mix2_same_page) != state.subgoal_progress_key(mix3_next_page)
+
+	# 3) Background tab URL/title churn does NOT change keys, while opening/closing a background tab DOES
+	bg1 = make_obs(
+		'Static active page',
+		tabs=[{'key': 'tab:1', 'tab_id': 'B123', 'title': 'BG One', 'url': 'https://bg.example/step?n=1'}],
+	)
+	bg2 = make_obs(
+		'Static active page',
+		tabs=[{'key': 'tab:1', 'tab_id': 'B123', 'title': 'BG Two', 'url': 'https://bg.example/other?n=2'}],
+	)
+	bg_added = make_obs(
+		'Static active page',
+		tabs=[
+			{'key': 'tab:1', 'tab_id': 'B123', 'title': 'BG Two', 'url': 'https://bg.example/other?n=2'},
+			{'key': 'tab:2', 'tab_id': 'C456', 'title': 'New Tab', 'url': 'https://bg.example/new'},
+		],
+	)
+	assert state.progress_state_key(bg1) == state.progress_state_key(bg2)
+	assert state.subgoal_progress_key(bg1) == state.subgoal_progress_key(bg2)
+	assert state.meaningful_fingerprint(bg1) == state.meaningful_fingerprint(bg2)
+	assert state.progress_state_key(bg2) != state.progress_state_key(bg_added)
+	assert state.subgoal_progress_key(bg2) != state.subgoal_progress_key(bg_added)
+	assert state.meaningful_fingerprint(bg2) != state.meaningful_fingerprint(bg_added)
+
+
+@pytest.mark.parametrize('context_mode', ['legacy', 'aligned'])
+async def test_pagination_numeric_only_changes_do_not_trigger_stagnation_stop_loss(
+	jev_browser, httpserver, tmp_path, context_mode: Literal['legacy', 'aligned']
+):
+	"""Paginating 7+ pages on the same URL with only page numbers/IDs and aria-current changing must NOT trigger stop-loss."""
+	url = serve_page(
+		httpserver,
+		f'/pagination-{context_mode}',
+		"""
+		<div id="info">第 1 页 / 编号 1001</div>
+		<div id="pager">
+			<button id="p1" type="button" aria-current="page" onclick="go(1)">1</button>
+			<button id="p2" type="button" onclick="go(2)">2</button>
+			<button id="p3" type="button" onclick="go(3)">3</button>
+			<button id="p4" type="button" onclick="go(4)">4</button>
+			<button id="p5" type="button" onclick="go(5)">5</button>
+			<button id="p6" type="button" onclick="go(6)">6</button>
+			<button id="p7" type="button" onclick="go(7)">7</button>
+			<button id="p8" type="button" onclick="go(8)">8</button>
+			<button id="p9" type="button" onclick="go(9)">9</button>
+			<button id="next" type="button" onclick="go(page + 1)">下一页</button>
+		</div>
+		<script>
+			let page = 1;
+			function go(n) {
+				page = n;
+				document.getElementById('info').textContent = '第 ' + page + ' 页 / 编号 ' + (1000 + page);
+				for (let i = 1; i <= 9; i++) {
+					const btn = document.getElementById('p' + i);
+					if (i === page) btn.setAttribute('aria-current', 'page');
+					else btn.removeAttribute('aria-current');
+				}
+			}
+		</script>
+		""",
+	)
+	fake_steps = []
+	for page_num in range(2, 10):
+		target = '"8"' if page_num == 8 else '下一页'
+		fake_steps.append({'operation': 'CLICK', 'target': target})
+		fake_steps.append({'operation': 'STEP_DONE'})
+	fake = FakeJev(httpserver, fake_steps)
+	trace_path = tmp_path / f'trace_pagination_{context_mode}.jsonl'
+	agent = Agent(
+		task=f'Open {url} and paginate through pages 1 to 9.',
+		llm=create_mock_llm(
+			[
+				*[subgoal(f'Advance to page {p}') for p in range(2, 10)],
+				planner_action('finish', success=True, reason='Reached page 9'),
+			]
+		),
+		browser_session=jev_browser,
+		use_judge=False,
+		jev=JevSettings(
+			context_mode=context_mode,
+			jev_api_key='local-test',
+			jev_base_url=httpserver.url_for('/'),
+			trace_path=trace_path,
+			min_operation_probability=0,
+			min_target_probability=0,
+			answer_llm=create_mock_llm(['{"text":"Reached page 9."}']),
+		),
+	)
+	history = await agent.run(max_steps=40)
+	assert history.is_successful()
+	assert not fake.errors
+	events = _read_trace(trace_path)
+	handbacks = [e for e in events if e.get('event') == 'handback']
+	assert len(handbacks) == 8
+	assert handbacks[0]['progress'] is True and handbacks[0]['progress_reason'] == 'url_new'
+	assert all(h['progress'] is True and h['progress_reason'] == 'state_progress' for h in handbacks[1:])
+	assert not [e for e in events if e.get('event') == 'stagnation_stop_loss']
+	assert agent._jev is not None
+	assert agent._jev._no_progress_runs == 0
+	assert agent._jev.finish_only is False
+	assert agent._jev._stagnation_stop_loss is False
+	assert agent._jev.last_observation is not None
+	assert '第 9 页 / 编号 1009' in agent._jev.last_observation.visible_text
+
+
+async def test_pagination_oscillation_still_triggers_stagnation_stop_loss(jev_browser, httpserver, tmp_path):
+	"""Bouncing back and forth between already-seen pages (Page 1 <-> Page 2) must still trigger stagnation_stop_loss."""
+	from browser_use.agent.jev.views import NO_PROGRESS_FINISH_LIMIT
+
+	url = serve_page(
+		httpserver,
+		'/pagination-oscillate',
+		"""
+		<div id="info">第 1 页 / 编号 1001</div>
+		<button id="prev" type="button" onclick="go(1)">上一页</button>
+		<button id="next" type="button" onclick="go(2)">下一页</button>
+		<script>
+			function go(n) {
+				document.getElementById('info').textContent = '第 ' + n + ' 页 / 编号 ' + (1000 + n);
+			}
+		</script>
+		""",
+	)
+	fake_steps = []
+	for i in range(NO_PROGRESS_FINISH_LIMIT + 1):
+		fake_steps.append({'operation': 'CLICK', 'target': '下一页' if i % 2 == 0 else '上一页'})
+		fake_steps.append({'operation': 'STEP_DONE'})
+	fake = FakeJev(httpserver, fake_steps)
+	trace_path = tmp_path / 'trace_pagination_oscillate.jsonl'
+	agent = Agent(
+		task=f'Open {url} and inspect pages.',
+		llm=create_mock_llm(
+			[
+				*[subgoal(f'Flip page attempt {i + 1}') for i in range(NO_PROGRESS_FINISH_LIMIT + 1)],
+				planner_action('finish', success=False, reason='Oscillating between pages 1 and 2'),
+			]
+		),
+		browser_session=jev_browser,
+		use_judge=False,
+		jev=JevSettings(
+			jev_api_key='local-test',
+			jev_base_url=httpserver.url_for('/'),
+			trace_path=trace_path,
+			min_operation_probability=0,
+			min_target_probability=0,
+			answer_llm=create_mock_llm(['{"text":"Stuck oscillating."}']),
+		),
+	)
+	await agent.run(max_steps=40)
+	assert not fake.errors
+	events = _read_trace(trace_path)
+	handbacks = [e for e in events if e.get('event') == 'handback']
+	assert len(handbacks) == NO_PROGRESS_FINISH_LIMIT + 1
+	assert handbacks[0]['progress_reason'] == 'url_new'
+	assert all(h['progress'] is False for h in handbacks[1:])
+	assert len([e for e in events if e.get('event') == 'stagnation_stop_loss']) == 1
+	assert agent._jev is not None
+	assert agent._jev._no_progress_runs == NO_PROGRESS_FINISH_LIMIT
+	assert agent._jev.finish_only is True
+	assert agent._jev._stagnation_stop_loss is True
+
+
+@pytest.mark.parametrize('context_mode', ['legacy', 'aligned'])
+async def test_background_tab_url_churn_does_not_prevent_stagnation_stop_loss(
+	jev_browser, httpserver, tmp_path, monkeypatch, context_mode: Literal['legacy', 'aligned']
+):
+	"""A background tab mutating its URL/title on every step must NOT reset _no_progress_runs or suppress stop-loss."""
+	from browser_use.agent.jev.views import NO_PROGRESS_FINISH_LIMIT
+	from browser_use.browser.events import CloseTabEvent
+
+	bg_url = serve_page(httpserver, f'/bg-churn-{context_mode}', '<p>Background tab</p><script>window.__bg=0;</script>')
+	active_url = serve_page(
+		httpserver,
+		f'/stuck-bg-{context_mode}',
+		'<p>Static active page</p><button id="dead" type="button">Dead Control</button>',
+	)
+	await jev_browser.navigate_to(bg_url)
+	bg_target_id = jev_browser.agent_focus_target_id
+	assert bg_target_id is not None
+	await jev_browser.navigate_to(active_url, new_tab=True)
+
+	orig_summary = type(jev_browser).get_browser_state_summary
+	seen_bg_urls: set[str] = set()
+	bg_counter = {'n': 0}
+
+	async def churn_then_summary(self, *args, **kwargs):
+		if self is jev_browser:
+			bg_counter['n'] += 1
+			n = bg_counter['n']
+			cdp_bg = await self.get_or_create_cdp_session(bg_target_id, focus=False)
+			await cdp_bg.cdp_client.send.Runtime.evaluate(
+				params={
+					'expression': f"history.replaceState(null, '', '/bg-churn-{context_mode}?step={n}'); document.title = 'BG {n}';",
+					'returnByValue': True,
+				},
+				session_id=cdp_bg.session_id,
+			)
+		summary = await orig_summary(self, *args, **kwargs)
+		if self is jev_browser:
+			for tab in summary.tabs:
+				if tab.target_id == bg_target_id and tab.url:
+					seen_bg_urls.add(tab.url)
+		return summary
+
+	monkeypatch.setattr(type(jev_browser), 'get_browser_state_summary', churn_then_summary)
+
+	fake_steps = []
+	for _ in range(NO_PROGRESS_FINISH_LIMIT + 1):
+		fake_steps.append({'operation': 'CLICK', 'target': 'Dead Control'})
+		fake_steps.append({'operation': 'STEP_DONE'})
+	fake = FakeJev(httpserver, fake_steps)
+	trace_path = tmp_path / f'trace_bg_churn_{context_mode}.jsonl'
+	agent = Agent(
+		task='Inspect the static active page and resolve the dead control.',
+		llm=create_mock_llm(
+			[
+				*[subgoal(f'Try dead control {i + 1}') for i in range(NO_PROGRESS_FINISH_LIMIT + 1)],
+				planner_action('finish', success=False, reason='Static page stalled despite background tab churn'),
+			]
+		),
+		browser_session=jev_browser,
+		use_judge=False,
+		jev=JevSettings(
+			context_mode=context_mode,
+			jev_api_key='local-test',
+			jev_base_url=httpserver.url_for('/'),
+			trace_path=trace_path,
+			min_operation_probability=0,
+			min_target_probability=0,
+			answer_llm=create_mock_llm(['{"text":"Stalled."}']),
+		),
+	)
+	try:
+		await agent.run(max_steps=40)
+		assert not fake.errors
+		assert len(seen_bg_urls) >= NO_PROGRESS_FINISH_LIMIT
+		events = _read_trace(trace_path)
+		handbacks = [e for e in events if e.get('event') == 'handback']
+		assert len(handbacks) == NO_PROGRESS_FINISH_LIMIT + 1
+		assert handbacks[0]['progress_reason'] == 'url_new'
+		assert all(h['progress'] is False for h in handbacks[1:])
+		assert len([e for e in events if e.get('event') == 'stagnation_stop_loss']) == 1
+		assert agent._jev is not None
+		assert agent._jev._no_progress_runs == NO_PROGRESS_FINISH_LIMIT
+		assert agent._jev.finish_only is True
+		assert agent._jev._stagnation_stop_loss is True
+	finally:
+		monkeypatch.undo()
+		close_event = jev_browser.event_bus.dispatch(CloseTabEvent(target_id=bg_target_id))
+		await close_event
+
+
+@pytest.mark.parametrize('context_mode', ['legacy', 'aligned'])
+async def test_ticking_clock_and_live_counter_still_trigger_stagnation_stop_loss(
+	jev_browser, httpserver, tmp_path, monkeypatch, context_mode: Literal['legacy', 'aligned']
+):
+	"""A static page with a ticking clock, relative timer, and live counter must still trigger stagnation_stop_loss."""
+	from browser_use.agent.jev.views import NO_PROGRESS_FINISH_LIMIT
+
+	url = serve_page(
+		httpserver,
+		f'/clock-stuck-{context_mode}',
+		"""
+		<p id="clock">时间 12:00:01</p>
+		<p id="ago">Updated 1s ago</p>
+		<p id="online">在线 101</p>
+		<button id="dead" type="button">Dead Control</button>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	orig_summary = type(jev_browser).get_browser_state_summary
+	tick_state = {'n': 1}
+	seen_texts: set[str] = set()
+
+	async def tick_then_summary(self, *args, **kwargs):
+		if self is jev_browser:
+			tick_state['n'] += 1
+			n = tick_state['n']
+			cdp = await self.get_or_create_cdp_session()
+			await cdp.cdp_client.send.Runtime.evaluate(
+				params={
+					'expression': (
+						f"document.getElementById('clock').textContent = '时间 12:00:{n:02d}';"
+						f"document.getElementById('ago').textContent = 'Updated {n}s ago';"
+						f"document.getElementById('online').textContent = '在线 {100 + n}';"
+					),
+					'returnByValue': True,
+				},
+				session_id=cdp.session_id,
+			)
+		return await orig_summary(self, *args, **kwargs)
+
+	monkeypatch.setattr(type(jev_browser), 'get_browser_state_summary', tick_then_summary)
+
+	fake_steps = []
+	for _ in range(NO_PROGRESS_FINISH_LIMIT + 1):
+		fake_steps.append({'operation': 'CLICK', 'target': 'Dead Control'})
+		fake_steps.append({'operation': 'STEP_DONE'})
+	fake = FakeJev(httpserver, fake_steps)
+	trace_path = tmp_path / f'trace_clock_stuck_{context_mode}.jsonl'
+	agent = Agent(
+		task='Inspect the static ticking page.',
+		llm=create_mock_llm(
+			[
+				*[subgoal(f'Check static clock page {i + 1}') for i in range(NO_PROGRESS_FINISH_LIMIT + 1)],
+				planner_action('finish', success=False, reason='Page is stuck despite ticking clock'),
+			]
+		),
+		browser_session=jev_browser,
+		use_judge=False,
+		jev=JevSettings(
+			context_mode=context_mode,
+			jev_api_key='local-test',
+			jev_base_url=httpserver.url_for('/'),
+			trace_path=trace_path,
+			min_operation_probability=0,
+			min_target_probability=0,
+			answer_llm=create_mock_llm(['{"text":"Stuck."}']),
+		),
+	)
+	await agent.run(max_steps=40)
+	assert not fake.errors
+	assert agent._jev is not None
+	seen_texts.update(o.visible_text for o in agent._jev.observations)
+	assert len(seen_texts) >= 4
+	events = _read_trace(trace_path)
+	handbacks = [e for e in events if e.get('event') == 'handback']
+	assert len(handbacks) == NO_PROGRESS_FINISH_LIMIT + 1
+	assert handbacks[0]['progress_reason'] == 'url_new'
+	assert all(h['progress'] is False for h in handbacks[1:])
+	assert len([e for e in events if e.get('event') == 'stagnation_stop_loss']) == 1
+	assert agent._jev._no_progress_runs == NO_PROGRESS_FINISH_LIMIT
+	assert agent._jev.finish_only is True
+	assert agent._jev._stagnation_stop_loss is True

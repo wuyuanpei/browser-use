@@ -605,6 +605,8 @@ class ActionRecord(JevModel):
 	state_after: str | None = None
 	progress_before: str | None = Field(default=None, exclude=True)
 	progress_after: str | None = Field(default=None, exclude=True)
+	subgoal_progress_before: str | None = Field(default=None, exclude=True)
+	subgoal_progress_after: str | None = Field(default=None, exclude=True)
 	target_signature: str | None = None
 	status: ActionStatus = 'predicted'
 	error: str | None = None
@@ -650,6 +652,8 @@ class SubgoalRun(JevModel):
 	start_lines: list[str] | None = Field(default=None, exclude=True)
 	start_editor_format: str | None = Field(default=None, exclude=True)
 	start_progress_state: str | None = Field(default=None, exclude=True)
+	start_subgoal_progress_state: str | None = Field(default=None, exclude=True)
+	ambient_numeric_drift: bool = Field(default=False, exclude=True)
 	new_text: list[str] = Field(default_factory=list)
 	applied: bool = False  # any applied action in this run
 	no_effect_streak: int = 0

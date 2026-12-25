@@ -47,6 +47,7 @@ from browser_use.agent.jev.snapshot import PageFrame, planner_outline
 from browser_use.agent.jev.trace import JevTrace
 from browser_use.agent.jev.usage import Role, UsageLedger
 from browser_use.agent.jev.views import (
+	CONSECUTIVE_WAIT_LIMIT,
 	JEV_INPUT_USD_PER_MTOK,
 	LOOP_CYCLE_REPEATS,
 	LOOP_MAX_PERIOD,
@@ -1994,15 +1995,19 @@ class JevExecutor:
 
 	async def _action_check(self, run: SubgoalRun, obs: Observation, choice: decision.Decision) -> tuple[Stop | None, str | None]:
 		op, target = choice.operation, choice.target
+		executed = run.executed_actions
+		if (
+			op == 'WAIT'
+			and len(executed) >= CONSECUTIVE_WAIT_LIMIT
+			and all(a.operation == 'WAIT' for a in executed[-CONSECUTIVE_WAIT_LIMIT:])
+		):
+			return ('wait_limit', f'System1 chose WAIT {CONSECUTIVE_WAIT_LIMIT + 1} times in a row.'), None
 		repeated: Stop = ('repeated_action', 'System1 was about to repeat the same action on an unchanged page a third time.')
 		if op != 'TYPE_TEXT':
 			if self._repeat(run, obs, choice, None):
 				return repeated, None
 			if stop := self._loop_repeat(run, choice, None):
 				return stop, None
-		executed = run.executed_actions
-		if op == 'WAIT' and executed and executed[-1].operation == 'WAIT':
-			return ('wait_limit', 'System1 chose WAIT twice in a row.'), None
 		submission = (op == 'PRESS_ENTER' and self._enter_is_submit(obs, target)) or (
 			op == 'CLICK' and target and target.is_submit
 		)

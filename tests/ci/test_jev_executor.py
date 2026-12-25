@@ -83,9 +83,12 @@ async def test_matching_offscreen_button_is_executable(jev_browser, httpserver, 
 	)
 	history = await agent.run(max_steps=7)
 	assert history.is_successful()
-	targets = fake.requests[0]['questions']['click_target']['criteria'].values()
-	assert any('Approve request' in target['element'] and target['context']['offscreen'] == 'below' for target in targets)
-	assert all('Show history' not in target['element'] for target in targets)
+	targets = fake.requests[0]['questions']['click_target']['criteria']
+	assert any(
+		'Approve request' in FakeJev.field(k, v, 'element') and FakeJev.field(k, v, 'offscreen') == 'below'
+		for k, v in targets.items()
+	)
+	assert all('Show history' not in FakeJev.field(k, v, 'element') for k, v in targets.items())
 	assert await browser_eval(jev_browser, "document.getElementById('status').textContent") == 'Approved'
 
 
@@ -235,7 +238,7 @@ async def test_dense_inbox_keeps_compose_and_search(jev_browser, httpserver, tmp
 	assert fake.requests and not fake.errors
 	questions = fake.requests[0]['questions']
 	assert len(questions['click_target']['criteria']) == min(filler_count + 2, 200)
-	assert any('搜索邮件' in entry['element'] for entry in questions['type_text_target']['criteria'].values())
+	assert any('搜索邮件' in FakeJev.field(k, v, 'element') for k, v in questions['type_text_target']['criteria'].items())
 	first = next(event for event in _events(tmp_path / 'trace.jsonl') if event['event'] == 'system1_decision')
 	assert first['observed_candidate_counts']['click_target'] == filler_count + 2
 	assert history.is_successful() and observed == (['会议'] if search else ['草稿已打开'])
@@ -413,7 +416,7 @@ async def test_jev_reobserves_when_categories_load_during_native_capture(jev_bro
 	assert not fake.errors
 	request = fake.requests[0]
 	assert 'Beauty' in request['state']['page']['text'] and 'Nothing loaded yet' not in request['state']['page']['text']
-	assert any('Beauty' in v['element'] for v in request['questions']['click_target']['criteria'].values())
+	assert any('Beauty' in FakeJev.field(k, v, 'element') for k, v in request['questions']['click_target']['criteria'].items())
 	rows = _events(tmp_path / 'trace.jsonl')
 	handback = next(row for row in rows if row['event'] == 'handback' and row['reason'] == 'step_done')
 	same_step = next(row for row in rows if row['event'] == 'system1_decision' and row['step'] == handback['step'])
@@ -855,7 +858,11 @@ async def test_region_scroll_moves_only_panel_and_consumes_budget(jev_browser, h
 		assert effect.target_delta_y is not None and effect.target_delta_y > 0
 		assert run.executed_actions[0].page_changed is True
 		criteria = fake.requests[0]['questions']['scroll_down_target']['criteria']
-		assert 'rect' in criteria[run.executed_actions[0].target_key]
+		region = criteria[run.executed_actions[0].target_key]
+		if isinstance(region, str):
+			assert len(region.split('xywh=')[1].split(',')) == 4
+		else:
+			assert 'rect' in region
 		assert 'scroll_region' not in str(agent._planner_output_format().model_json_schema())
 	finally:
 		await close_driver(agent)
@@ -2036,8 +2043,8 @@ async def test_click_review_groups_only_the_same_native_pointer_event(jev_browse
 	try:
 		assert (await routed(agent)).model_output is not None and not fake.errors
 		before, review = (request['questions']['click_target']['criteria'] for request in fake.requests)
-		count = lambda choices: sum(isinstance(c, dict) and '"Open"' in c['element'] for c in choices.values())
-		assert count(before) == 2 and count(review) == (2 if separate else 1)
+		assert sum('"Open"' in FakeJev.field(k, v, 'element') for k, v in before.items()) == 2
+		assert sum(isinstance(c, dict) and '"Open"' in c['element'] for c in review.values()) == (2 if separate else 1)
 		assert await browser_eval(jev_browser, 'out.value') == 'Clicked'
 		assert len(executor.task_actions) == 1
 	finally:

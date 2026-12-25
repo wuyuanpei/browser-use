@@ -129,6 +129,8 @@ def test_changed_field_with_identical_viewport(tmp_path, reason, status, expecte
 @pytest.mark.parametrize('pilot', ['D', 'exact', 'outline', 'AB'])
 async def test_smart_jevs_hand_back_verified_changes_without_repeating_actions(httpserver, tmp_path, monkeypatch, pilot):
 	monkeypatch.setenv('JEV_COST_PILOT', pilot)
+	if pilot in ('outline', 'AB'):
+		monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'off')
 	url = serve_page(
 		httpserver,
 		'/form',
@@ -157,6 +159,7 @@ async def test_smart_jevs_hand_back_verified_changes_without_repeating_actions(h
 	assert len(fake.requests) == 2 and predict.await_count == 2
 	before, after = (call.args[0] for call in predict.await_args_list)
 	assert before[0].text == after[0].text
+	assert before[1].text.count('<browser_state>') == 1 and before[1].text.count('</browser_state>') == 1
 	assert ('Interactive outline' in before[1].text) == (pilot in ('outline', 'AB'))
 	assert 'Do not write the final answer yourself' in before[0].text
 	assert history.final_result() == 'Selected'

@@ -1,0 +1,389 @@
+"""Component views must preserve executable keys and visible evidence."""
+
+from copy import deepcopy
+
+import pytest
+
+from browser_use.agent.jev import components
+from browser_use.agent.jev.views import Candidate
+from browser_use.dom.views import NodeType, SerializedDOMState, SimplifiedNode
+from tests.ci.jev_support import FakeJev, browser_eval
+from tests.ci.jev_support import jev_browser as _jev_browser_fixture  # noqa: F401
+from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
+from tests.ci.test_jev_executor import close_driver, routed, start_stage
+from tests.ci.test_jev_latency_phase1 import _make_node, _sample_dom_state
+
+
+@pytest.mark.parametrize(
+	('mode', 'backend', 'view', 'planner', 'jev'),
+	[
+		('isolated', 'jev', None, True, True),
+		('isolated', 'jev', 'off', False, False),
+		('isolated', 'jev', 'planner', True, False),
+		('isolated', 'jev', 'jev', False, True),
+		('isolated', 'jev', 'both', True, True),
+		('collaborative', 'jev', 'both', False, False),
+		('isolated', 'llm', 'both', False, False),
+	],
+)
+async def test_agent_component_modes(monkeypatch, tmp_path, mode, backend, view, planner, jev):
+	from browser_use import Agent
+	from browser_use.agent.jev.views import JevSettings
+	from tests.ci.conftest import create_mock_llm
+
+	if view is None:
+		monkeypatch.delenv('BROWSER_USE_JEV_COMPONENT_VIEW', raising=False)
+	else:
+		monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', view)
+	settings = JevSettings(
+		mode=mode,
+		system1=backend,
+		jev_api_key='local-test',
+		system1_llm=create_mock_llm() if backend == 'llm' else None,
+		trace_path=tmp_path / 'trace.jsonl',
+	)
+	agent = Agent(task='Check the form', llm=create_mock_llm(), jev=settings)
+	assert agent._jev is not None
+	try:
+		assert agent._jev.input_views == components.InputViews(planner=planner, jev=jev)
+		assert ('an indented tree of page components' in str(agent._message_manager.system_prompt.content)) is planner
+	finally:
+		await agent.eventbus.stop(clear=True, timeout=3)
+		await agent._jev.aclose()
+
+
+def test_compact_planner_preserves_attributes_and_does_not_mutate_selector_map():
+	dom = _sample_dom_state()
+	raw = dom.llm_representation()
+	text = components.planner_dom(dom, None, False, {2: 'group="Contact"'})
+	assert 'placeholder=Enter email' in text and 'image_alt=Product Hero' in text
+	assert 'image_src' not in text and 'group="Contact"' in text
+	assert '[2]' not in text and '[1]' not in text
+	assert raw == dom.llm_representation() and sorted(dom.selector_map) == [1, 2]
+
+
+def test_repeated_items_keep_all_keys_false_state_and_rect():
+	details = {}
+	for k, checked in [('1', False), ('2', True)]:
+		c = Candidate(
+			key=k,
+			index=int(k),
+			kind='element',
+			name='Save',
+			role='button',
+			states={'pressed': checked},
+			context={'nearby_text': 'Book ' + k, 'item_position': k + ' of 2'},
+			rect={'x': 0, 'y': 8, 'w': 9, 'h': 10},
+		)
+		details[k] = c.criterion(include_rect=True)
+	state = {'page': {}, 'current_subgoal': {'objective': 'Save book 1', 'completion': 'Book 1 saved'}}
+	instructions = 'Current objective: Save book 1\nCompletion: Book 1 saved\nPreserve other entries.'
+	qs = {
+		'operation': {
+			'instructions': instructions,
+			'criteria': {'CLICK': {'current_targets': [v['element'] for v in details.values()]}},
+		},
+		'click_target': {'instructions': instructions, 'criteria': details},
+	}
+	before = deepcopy(qs)
+	wire = components.compact_questions(state, qs, {})
+	assert qs == before and list(wire['click_target']['criteria']) == ['1', '2']
+	assert 'xywh=0,8,9,10' in wire['click_target']['criteria']['1']
+	items = wire['operation']['criteria']['CLICK']['item_states']
+	assert 'Book 1' in items[0] and 'pressed=false' in items[0] and 'pressed=true' in items[1]
+	assert 'Preserve other entries.' in wire['click_target']['instructions']
+
+
+def test_operation_summaries_keep_distinct_form_fields_and_option_keys():
+	fields = [
+		Candidate(key=str(i), index=i, kind='element', name='Start', role=role)
+		for i, role in enumerate(['textbox', 'textbox', 'combobox', 'combobox', 'searchbox', 'spinbutton'], 1)
+	]
+	buttons = [Candidate(key=str(i), index=i, kind='element', name='Save', role='button') for i in (7, 8)]
+	options = [Candidate(key=f'{i}:0', index=i, kind='option', name='North', role='option') for i in (3, 4)]
+	qs = {'operation': {'instructions': 'Choose', 'criteria': {}}}
+	for op, items in [('CLICK', fields + buttons), ('TYPE_TEXT', fields[:2]), ('SELECT', options)]:
+		qs['operation']['criteria'][op] = {'current_targets': [c.element() for c in items]}
+		qs[op.lower() + '_target'] = {'instructions': 'Choose', 'criteria': {c.key: c.criterion() for c in items}}
+	before = deepcopy(qs)
+	wire = components.compact_questions({'page': {}, 'current_subgoal': {}}, qs, {})
+	choices = wire['operation']['criteria']
+	assert choices['CLICK']['current_targets'] == [c.element() for c in fields] + ['button "Save" ×2']
+	assert choices['TYPE_TEXT']['current_targets'] == [c.element() for c in fields[:2]]
+	assert choices['SELECT']['current_targets'] == [c.element() for c in options]
+	assert qs == before
+
+
+def _obscured(name, value, kind='text'):
+	from tests.ci.test_dom_paint_order_serialization import _make_snapshot
+
+	node = _make_node(node_id=7, tag_name='input', attributes={'type': kind, 'placeholder': name, 'value': 'stale'})
+	assert node.absolute_position
+	node.snapshot_node = _make_snapshot(1, node.absolute_position)
+	node.snapshot_node.input_value = value
+	return SimplifiedNode(original_node=node, children=[], ignored_by_paint_order=True)
+
+
+def test_covered_state_is_not_an_action_or_a_previous_value():
+	first = _obscured('Start', '2026-01-01')
+	second = _obscured('Start', '')
+	box = _obscured('Terms', None, 'checkbox')
+	assert box.original_node.snapshot_node is not None
+	assert first.original_node.snapshot_node is not None
+	box.original_node.snapshot_node.input_checked = False
+	root = SimplifiedNode(original_node=_make_node(node_id=5, tag_name='form'), children=[first, second, box])
+	dom = SerializedDOMState(_root=root, selector_map={})
+	evidence = components.covered_fields(dom)
+	assert len(evidence) == 3
+	text = components.planner_dom(dom, None, False, components.planner_hints({}, evidence))
+	assert 'name="Start" value="2026-01-01" actionable=false' in text
+	assert 'name="Start" value="" actionable=false' in text
+	assert 'name="Terms" checked=false actionable=false' in text
+	assert 'stale' not in text and dom.selector_map == {}
+	assert 'covered-field' not in dom.llm_representation()
+	first.original_node.snapshot_node.input_value = None
+	assert len(components.covered_fields(dom)) == 2
+	first.original_node.snapshot_node.input_value = 'new'
+	first.ignored_by_paint_order = False
+	assert len(components.covered_fields(dom)) == 2
+
+
+@pytest.mark.parametrize('kind', ['password', 'hidden', 'file', 'submit'])
+def test_no_sensitive_or_non_field_state(kind):
+	field = _obscured('Example', 'never expose', kind)
+	dom = SerializedDOMState(_root=field, selector_map={})
+	assert components.covered_fields(dom) == {}
+	field.original_node.attributes.update(type='text', autocomplete='section-checkout cc-number')
+	assert components.covered_fields(dom) == {}
+	field.original_node.attributes.pop('autocomplete')
+	assert not components.covered_fields(dom, {'api': 'never expose'})
+	field.original_node.is_visible = False
+	assert not components.covered_fields(dom)
+
+
+def test_jev_covered_values_never_add_targets_or_exceed_budget():
+	questions = {'operation': {'instructions': 'Choose', 'criteria': {'WAIT': 'Wait'}}}
+	before = deepcopy(questions)
+	state = {'page': {}}
+	evidence = components.covered_fields(SerializedDOMState(_root=_obscured('Account', '12'), selector_map={}))
+	components.add_covered_state(state, questions, 'jev-latest', False, evidence, 2)
+	assert state == {'page': {}}
+	components.add_covered_state(state, questions, 'jev-latest', False, evidence, 1000)
+	assert 'value="12"' in state['page']['covered_fields'][0]
+	assert questions == before
+
+
+def test_covered_fields_keep_local_labels_and_do_not_leak_markup_or_cross_frames():
+	from tests.ci.test_dom_paint_order_serialization import _make_snapshot
+
+	label = _make_node(node_id=1, tag_name='#text', node_type=NodeType.TEXT_NODE, node_value='Billing')
+	assert label.absolute_position
+	label.snapshot_node = _make_snapshot(1, label.absolute_position)
+	field = _obscured('City', 'A<test>')
+	wrapper = _make_node(node_id=4, tag_name='div')
+	block = SimplifiedNode(original_node=wrapper, children=[field])
+	root = SimplifiedNode(
+		original_node=_make_node(node_id=3, tag_name='form'), children=[SimplifiedNode(original_node=label, children=[]), block]
+	)
+	dom = SerializedDOMState(_root=root, selector_map={})
+	fields = components.covered_fields(dom)
+	assert 'near="Billing"' in fields[id(field)] and '<test>' not in fields[id(field)]
+	assert 'covered-field' not in components.planner_dom(dom, ['placeholder'], False, components.planner_hints({}, fields))
+	wrapper.node_name = 'IFRAME'
+	assert 'Billing' not in components.covered_fields(dom)[id(field)]
+	wrapper.attributes['aria-hidden'] = 'true'
+	assert not components.covered_fields(dom)
+
+
+def test_covered_native_select_uses_only_observed_selection():
+	from tests.ci.test_dom_paint_order_serialization import _make_snapshot
+
+	option = _make_node(node_id=1, tag_name='option', attributes={'label': 'North', 'selected': ''})
+	assert option.absolute_position
+	option.snapshot_node = _make_snapshot(1, option.absolute_position)
+	select = _make_node(node_id=2, tag_name='select', attributes={'aria-label': 'Region'}, children=[option])
+	assert select.absolute_position
+	select.snapshot_node = _make_snapshot(1, select.absolute_position)
+	field = SimplifiedNode(original_node=select, children=[], ignored_by_paint_order=True)
+	dom = SerializedDOMState(_root=field, selector_map={})
+	assert not components.covered_fields(dom)
+	option.snapshot_node.option_selected = True
+	assert 'selected="North"' in components.covered_fields(dom)[id(field)]
+	select.attributes['multiple'] = ''
+	assert not components.covered_fields(dom)
+
+
+def test_native_table_and_select_preserve_field_identity_without_matrix_answer():
+	def node(tag, *children, text=''):
+		items = list(children)
+		if text:
+			items.append(_make_node(node_id=8, tag_name='#text', node_type=NodeType.TEXT_NODE, node_value=text))
+		parent = _make_node(node_id=5, tag_name=tag, children=items)
+		for child in items:
+			child.parent_node = parent
+		return parent
+
+	field = node('select')
+	node(
+		'table',
+		node('tr', node('th', text='Employee'), node('th', text='Dept')),
+		node('tr', node('th', text='Lee'), node('td', field)),
+	)
+	context = {'table_row': 'Lee', 'table_column': 'Dept'}
+	assert components.relations({21: field})[21] == context
+	option = Candidate(key='21:2', index=21, kind='option', name='Sales', role='option', value='Sales', states={'selected': True})
+	other = option.model_copy(update={'key': '22:1', 'index': 22, 'context': context})
+	questions = {
+		'operation': {'instructions': 'Choose', 'criteria': {'SELECT': {'current_targets': [option.element(), other.element()]}}},
+		'select_target': {'instructions': 'Choose', 'criteria': {c.key: c.criterion() for c in (option, other)}},
+	}
+	state = {'page': {}, 'current_subgoal': {}}
+	wire = components.compact_questions(state, questions, {21: {'item': 'Employee Sam'}})
+	details = wire['select_target']['criteria']
+	assert 'item="Employee Sam"' in details['21:2'] and 'item=' not in details['22:1']
+	assert 'row="Lee" col="Dept" value="Sales" selected=true' in details['22:1']
+	assert '"Lee"="Dept"' not in state['page'].get('observed_values', [])
+
+
+def test_optional_summaries_do_not_displace_candidates_or_change_the_previous_request():
+	from browser_use.agent.jev import decision
+
+	control = Candidate(
+		key='1',
+		index=1,
+		kind='element',
+		role='button',
+		name='Save',
+		states={'pressed': True},
+		context={'item_position': '1 of 2', 'nearby_text': 'Book A'},
+	)
+	questions = {
+		'operation': {'instructions': 'Choose', 'criteria': {'CLICK': {'current_targets': [control.element()]}}},
+		'click_target': {'instructions': 'Choose', 'criteria': {'1': control.criterion()}},
+	}
+	shared = {'page': {}, 'current_subgoal': {}}
+	wire = components.compact_questions(shared, questions, {})
+	shared['page']['covered_fields'] = ['name="Example" value="abc" actionable=false']
+	before = deepcopy((shared, wire))
+	trimmed = deepcopy(wire)
+	del trimmed['operation']['criteria']['CLICK']['item_states']
+	limit = decision.request_size({'page': {}, 'current_subgoal': {}}, trimmed, 'jev-latest')
+	state, request, size = components.fit_request(shared, wire, 'jev-latest', False, limit)
+	assert size == limit and request == trimmed and state['page'] == {}
+	assert (shared, wire) == before
+	assert components.fit_request(shared, wire, 'jev-latest', False, 10_000)[:2] == before
+
+
+def test_grid_axes_do_not_guess_on_spans():
+	def node(role, children=(), text=''):
+		nodes = list(children)
+		if text:
+			nodes.append(_make_node(node_id=8, tag_name='#text', node_type=NodeType.TEXT_NODE, node_value=text))
+		n = _make_node(node_id=3, tag_name='div', attributes={'role': role}, children=nodes)
+		for child in nodes:
+			child.parent_node = n
+		return n
+
+	header = node('row', [node('columnheader', text='Skill'), node('columnheader', text='Strong')])
+	control = node('radio')
+	row = node('row', [node('rowheader', text='Writing'), node('gridcell', [control])])
+	node('grid', [header, row])
+	assert components.relations({9: control})[9] == {'table_row': 'Writing', 'table_column': 'Strong'}
+	header.children[0].attributes['aria-colspan'] = '2'
+	assert 9 not in components.relations({9: control})
+
+
+def test_same_label_does_not_infer_menu_selection_or_expand_state():
+	box = _make_node(node_id=2, tag_name='span')
+	parent = _make_node(node_id=1, tag_name='li', attributes={'role': 'menuitem', 'aria-haspopup': 'true'}, children=[box])
+	box.parent_node = parent
+	nodes = {1: parent, 2: box}
+	clicks = [Candidate(key=str(i), index=i, kind='element', name='News', role=r) for i, r in [(1, 'menuitem'), (2, 'checkbox')]]
+	assert not components.relations(nodes, controls=clicks)
+	clicks[1].name = 'Other'
+	assert not components.relations(nodes, controls=clicks)
+
+
+def test_compact_dom_preserves_frame_boundaries_and_empty_fallback():
+	empty = SerializedDOMState(_root=None, selector_map={})
+	assert components.planner_dom(empty, None, False, {}) == empty.llm_representation()
+	field = _make_node(node_id=1, tag_name='input', attributes={'placeholder': 'Local'})
+	frame = _make_node(node_id=2, tag_name='iframe', children=[field])
+	field.parent_node = frame
+	frame.parent_node = _make_node(node_id=3, tag_name='form', attributes={'aria-label': 'Outer'}, children=[frame])
+	assert components.relations({1: field}) == {}
+	control = SimplifiedNode(original_node=field, children=[], is_interactive=True, selector_index=1, is_new=True)
+	root = SimplifiedNode(original_node=frame, children=[control])
+	dom = SerializedDOMState(_root=root, selector_map={1: field})
+	out = components.planner_dom(dom, None, False, {})
+	assert '|scroll element|<iframe /> (scroll)' in dom.llm_representation()
+	assert '|scroll element|<iframe> (scroll)' in out and '*<input' in out and 'placeholder=Local' in out
+	control.is_shadow_host = True
+	assert '|SHADOW(open)|' in components.planner_dom(dom, None, False, {})
+
+
+def test_compact_non_element_targets_retain_identity_and_destination():
+	choices = {
+		'click_target': Candidate(key='tab:4', role='tab', kind='tab', name='Doc', href='https://example.org/docs'),
+		'select_target': Candidate(key='21:2', index=21, role='option', kind='option', name='North', states={'selected': False}),
+		'scroll_down_target': Candidate(key='region:18', index=18, role='region', kind='scroll', name='Messages'),
+		'scroll_up_target': Candidate(key='page', role='page', kind='scroll', name=''),
+	}
+	questions = {'operation': {'instructions': 'Choose', 'criteria': {}}}
+	for name, c in choices.items():
+		questions[name] = {'instructions': 'Choose', 'criteria': {c.key: c.criterion()}}
+	wire = components.compact_questions({'page': {}, 'current_subgoal': {}}, questions, {})
+	assert 'https://example.org/docs' in wire['click_target']['criteria']['tab:4']
+	assert 'selected=false' in wire['select_target']['criteria']['21:2']
+	assert 'Messages' in wire['scroll_down_target']['criteria']['region:18']
+	assert 'whole page' in wire['scroll_up_target']['criteria']['page']
+	assert FakeJev.field('page', wire['scroll_up_target']['criteria']['page'], 'role') == 'page'
+
+
+async def test_covered_input_returns_to_targets_when_overlay_is_dismissed(jev_browser, httpserver, tmp_path, monkeypatch):
+	monkeypatch.delenv('BROWSER_USE_JEV_COMPONENT_VIEW', raising=False)
+	body = """
+	<input aria-label="City" value="Lisbon">
+	<div style="position:fixed;inset:0;background:white;z-index:10">
+	<button onclick="this.parentElement.remove()">Dismiss</button></div>"""
+	fake = FakeJev(httpserver, [{'operation': 'CLICK', 'target': 'Dismiss'}, {'operation': 'STEP_DONE'}])
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, body=body, goal='Dismiss the overlay')
+	try:
+		await routed(agent)
+		await routed(agent)
+		assert not fake.errors
+		covered, clear = fake.requests
+		assert covered['state']['page']['covered_fields'] == ['name="City" value="Lisbon" actionable=false']
+		assert 'Lisbon' not in str(covered['questions'])
+		assert 'covered_fields' not in clear['state']['page']
+		assert 'Lisbon' in str(clear['questions']['type_text_target']['criteria'])
+		assert not executor.covered_fields
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize('abstain', [False, True])
+async def test_wire_and_structured_click_review(jev_browser, httpserver, tmp_path, monkeypatch, abstain):
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'both')
+	fake = FakeJev(
+		httpserver,
+		[
+			{'operation': 'CLICK', 'target': 'Enable', 'target_p': 0.6},
+			{'operation': 'CLICK', 'target': 'None of these targets is supported' if abstain else 'Enable'},
+		],
+	)
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path)
+	try:
+		out = await routed(agent)
+		assert not fake.errors and len(fake.requests) == 2
+		first, review = (r['questions']['click_target']['criteria'] for r in fake.requests)
+		assert all(isinstance(v, str) for v in first.values())
+		assert '__no_grounded_target__' in review
+		assert any(isinstance(v, dict) and 'Enable' in v['element'] for v in review.values())
+		assert (out.model_output is None) == abstain
+		assert await browser_eval(jev_browser, 'document.querySelector("output").textContent') == (
+			'Default' if abstain else 'Enabled'
+		)
+		assert len(executor.task_actions) == (0 if abstain else 1)
+	finally:
+		await close_driver(agent)

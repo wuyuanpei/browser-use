@@ -185,7 +185,9 @@ def test_answer_prompt_preserves_supported_judgments_and_counts_nights():
 @pytest.mark.parametrize(
 	('variant', 'flash', 'thinking'), [('planner', False, True), ('no_thinking', False, False), ('flash', True, True)]
 )
-async def test_planner_screenshot_policy_schema_and_prompt(mode, variant, flash, thinking, pr5_planner, tmp_path):
+async def test_planner_screenshot_policy_schema_and_prompt(mode, variant, flash, thinking, pr5_planner, tmp_path, monkeypatch):
+	# PR5 snapshots include the indexed DOM instructions.
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'off')
 	expected = {'$defs': pr5_planner['definitions'][mode], **pr5_planner['output'][variant]}
 	for policy in ('off', 'always', 'smart'):
 		settings = JevSettings(

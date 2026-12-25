@@ -2266,7 +2266,8 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 	async def get_model_output(self, input_messages: list[BaseMessage]) -> AgentOutput:
 		"""Get next action from LLM based on current state"""
 
-		urls_replaced = self._process_messsages_and_replace_long_urls_shorter_ones(input_messages)
+		request_messages = [message.model_copy(deep=True) for message in input_messages]
+		urls_replaced = self._process_messsages_and_replace_long_urls_shorter_ones(request_messages)
 
 		# Build kwargs for ainvoke
 		# Note: ChatBrowserUse will automatically generate action descriptions from output_format schema
@@ -2274,9 +2275,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		try:
 			if self._jev is None:
-				response = await self.llm.ainvoke(input_messages, **kwargs)
+				response = await self.llm.ainvoke(request_messages, **kwargs)
 			else:
-				response = await self._jev.invoke_llm('planner', self.llm, input_messages, **kwargs)
+				response = await self._jev.invoke_llm('planner', self.llm, request_messages, **kwargs)
 			parsed: AgentOutput = response.completion  # type: ignore[assignment]
 
 			# Replace any shortened URLs in the LLM response back to original URLs

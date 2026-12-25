@@ -1902,7 +1902,7 @@ async def test_cancelled_fallback_is_archived_as_text(jev_browser, httpserver, t
 	('case', 'steps', 'limit', 'expected'),
 	[
 		('budget', [{'operation': 'CLICK', 'target': 'Enable'}], 1, 'action_budget'),
-		('wait', [{'operation': 'WAIT'}, {'operation': 'WAIT'}], 15, 'wait_limit'),
+		('wait', [{'operation': 'WAIT'}] * 3, 15, 'wait_limit'),
 		('stuck', [{'operation': 'CLICK', 'target': 'Plain'}] * 3, 15, 'no_effect'),
 		(
 			'repeat',
@@ -1940,6 +1940,8 @@ async def test_handbacks_use_actual_page_and_results(case, steps, limit, expecte
 		assert not fake.errors
 		if case == 'repeat':
 			assert len(e.runs[-1].executed_actions) == 4
+		elif case == 'wait':
+			assert [a.operation for a in e.runs[-1].executed_actions] == ['WAIT', 'WAIT']
 		elif case == 'confidence':
 			assert await browser_eval(jev_browser, 'document.querySelector("output").textContent') == 'Default'
 	finally:

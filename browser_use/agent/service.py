@@ -2324,10 +2324,11 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		# Check if error is retryable (rate limit, auth errors, or server errors)
 		# 401: API key invalid/expired - fallback to different provider
 		# 402: Insufficient credits/payment required - fallback to different provider
+		# 415: Unsupported media type (e.g. text-only primary rejecting image) - fallback may support it
 		# 429: Rate limit exceeded
 		# 500, 502, 503, 504: Server errors
 		# ModelOutputTruncatedError: not retryable on the same model, but a fallback may have a higher cap
-		retryable_status_codes = {401, 402, 429, 500, 502, 503, 504}
+		retryable_status_codes = {401, 402, 415, 429, 500, 502, 503, 504}
 		is_retryable = isinstance(error, (ModelRateLimitError, ModelOutputTruncatedError)) or (
 			hasattr(error, 'status_code') and error.status_code in retryable_status_codes
 		)

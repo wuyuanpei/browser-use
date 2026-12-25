@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from browser_use.agent.jev import state as jev_state
 from browser_use.agent.jev.views import JevSettings
 from browser_use.agent.service import Agent
@@ -407,8 +409,11 @@ def test_dedup_planner_viewport_skips_when_dom_present_and_keeps_on_error(tmp_pa
 	assert any('Current viewport from the same page observation' in m.text for m in routed_err.context_messages)
 
 
-async def test_trim_answer_dom_omits_duplicate_dom_when_evidence_present(tmp_path: Path):
+@pytest.mark.parametrize('context_mode', ['legacy', 'aligned'])
+async def test_trim_answer_dom_omits_duplicate_dom_when_evidence_present(tmp_path: Path, context_mode, monkeypatch):
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	settings = JevSettings(
+		context_mode=context_mode,
 		mode='isolated',
 		jev_api_key='test-key',
 		trim_answer_dom=True,
@@ -426,13 +431,15 @@ async def test_trim_answer_dom_omits_duplicate_dom_when_evidence_present(tmp_pat
 	executor._routed_observation = summary
 	executor._routed_target = (1, 'target-1')
 
+	if context_mode == 'aligned':
+		executor.captures.add(None, 1, {'url': summary.url, 'title': 'Form', 'text': 'Visible summary text'})
 	finish_output = agent.PlannerAgentOutput.model_validate(
 		{
 			'thinking': 'Done.',
 			'memory': 'All done.',
 			'evaluation_previous_goal': 'Ok.',
 			'next_goal': 'Finish.',
-			'action': [{'finish': {'success': True, 'reason': 'Verified visible text.'}}],
+			'action': [{'finish': {'success': True, 'reason': 'Verified visible text.', 'unverified_requirements': []}}],
 		}
 	)
 	finish_result = ActionResult(is_done=True, success=True, extracted_content='Verified visible text.')

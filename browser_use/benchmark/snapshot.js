@@ -109,7 +109,7 @@
   const regions = [...document.body.querySelectorAll('*')].filter(e => scrollable(e) && cache.scrollPoint(e)).slice(0, 12);
   // 图标字体的私用区字符没有通用文本含义，还会挤占候选的 token 前缀预算。
   // 只清理控件名称；输入值及用于独立验收的原始正文保持原样。
-  const cleanName = text => text.replace(/\p{Co}/gu, ' ').replace(/\s+/g, ' ').trim();
+  const cleanName = text => text.toWellFormed().replace(/\p{Co}/gu, ' ').replace(/\s+/g, ' ').trim();
   const textPrefix = (text, limit) => {
     // Keep the UTF-16 budget and end before a pair that crosses the cutoff.
     const last = text.charCodeAt(limit - 1), next = text.charCodeAt(limit);
@@ -813,12 +813,14 @@
       words.push(value); length += value.length;
     }
   }
-  const text = textPrefix(words.join('\n'), 6000), height = document.documentElement.scrollHeight;
+  // A page can already contain an unpaired UTF-16 surrogate before we apply the length limit.
+  const text = textPrefix(words.join('\n'), 6000).toWellFormed(), height = document.documentElement.scrollHeight;
   const page_key = cache.pageKey();
   // Compare meaning and identity. Geometry is always resolved and hit-tested just before input.
   const semantics = actions.map(({ rect, ...action }) => action);
+  const title = document.title.toWellFormed();
   const marker = [performance.timeOrigin, location.href, scrollX, scrollY, innerWidth, innerHeight,
-  document.title, text, semantics, page_key[6], page_key[7], links];
+  title, text, semantics, page_key[6], page_key[7], links];
   const omitted_actions = Math.max(0, actions.length - 250);
   actions.splice(250);
   actions.forEach((a, i) => a.id = 'e' + (i + 1));
@@ -904,7 +906,7 @@
       contentLength += part.length + 1;
     }
   }
-  const content = contentParts.filter(Boolean).join('\n');
+  const content = contentParts.filter(Boolean).join('\n').toWellFormed();
   // DOM 顺序也属于模型观察，页面重排后不得复用过期决策。
   marker.push(content);
   // 仅在视口下方仍有页面空间时提供下滑选项，向模型明确可探索的方向。
@@ -918,7 +920,7 @@
     actions.push({ id: 'scroll_up', kind: 'scroll', label: 'Scroll up', delta: -560 });
   actions.push({ id: 'wait', kind: 'wait', label: 'Wait for the page to update' });
   return {
-    url: location.href, title: document.title, w: innerWidth, h: innerHeight, text, content, links,
+    url: location.href, title, w: innerWidth, h: innerHeight, text, content, links,
     scroll: { y: scrollY, height }, actions, marker, page_key, omitted_actions,
     browser_state: {visibility: document.visibilityState, has_focus: document.hasFocus()}
   };

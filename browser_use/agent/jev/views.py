@@ -386,7 +386,7 @@ class TextBlock(JevModel):
 	spans: list[TextSpan] = Field(min_length=1, max_length=32)
 
 
-class FormattedDelegateParams(DelegateSubgoalParamsSmart):
+class FormattedDelegateParams(DelegateSubgoalParams):
 	formatted_body: list[TextBlock] | None = Field(
 		default=None,
 		min_length=1,
@@ -395,6 +395,10 @@ class FormattedDelegateParams(DelegateSubgoalParamsSmart):
 		'Each span has literal text and optional bold, italic, color (#RRGGBB), font_size_pt (points) '
 		'and font_family (one font name). Omit for ordinary fields.',
 	)
+
+
+class FormattedDelegateParamsSmart(FormattedDelegateParams, DelegateSubgoalParamsSmart):
+	pass
 
 
 class SourceBlock(JevModel):
@@ -419,7 +423,7 @@ class SourceBlock(JevModel):
 	)
 
 
-class RichSourceDelegateParams(DelegateSubgoalParamsSmart):
+class RichSourceDelegateParams(DelegateSubgoalParams):
 	inputs: str | None = Field(
 		default=None,
 		description='Omit when using source_body. Delegate ordinary fields separately using visible Label=value pairs.',
@@ -432,7 +436,11 @@ class RichSourceDelegateParams(DelegateSubgoalParamsSmart):
 	)
 
 
-class ResolvedBodyParams(FormattedDelegateParams):
+class RichSourceDelegateParamsSmart(RichSourceDelegateParams, DelegateSubgoalParamsSmart):
+	pass
+
+
+class ResolvedBodyParams(FormattedDelegateParamsSmart):
 	"""Internal reference for validating the rendered body independently of its styles."""
 
 	source_text: str
@@ -444,12 +452,16 @@ class PasteBodyParams(JevModel):
 	clear: Literal[False] = False
 
 
-class SourceDelegateParams(DelegateSubgoalParamsSmart):
+class SourceDelegateParams(DelegateSubgoalParams):
 	save_current: bool = Field(default=False, description='Save the current viewport as evidence before the next stage.')
 	read_across_scroll: bool = Field(
 		default=False,
 		description='Keep earlier views while scrolling to read one source. State the object, remaining items and conditions in completion.',
 	)
+
+
+class SourceDelegateParamsSmart(SourceDelegateParams, DelegateSubgoalParamsSmart):
+	pass
 
 
 class SourceProgressDelegateParams(SourceDelegateParams):
@@ -480,6 +492,10 @@ class SourceProgressDelegateParams(SourceDelegateParams):
 				{'actual_length': actual_length, 'max_length': max_length},
 			)
 		return requirements
+
+
+class SourceProgressDelegateParamsSmart(SourceProgressDelegateParams, SourceDelegateParamsSmart):
+	pass
 
 
 class SourceFinishParams(FinishParams):

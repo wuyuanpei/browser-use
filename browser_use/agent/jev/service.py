@@ -74,6 +74,7 @@ from browser_use.agent.jev.views import (
 	FinalBrowserObservation,
 	FinishParams,
 	FormattedDelegateParams,
+	FormattedDelegateParamsSmart,
 	Handback,
 	HandbackReason,
 	JevSettings,
@@ -82,12 +83,15 @@ from browser_use.agent.jev.views import (
 	PasteBodyParams,
 	ResolvedBodyParams,
 	RichSourceDelegateParams,
+	RichSourceDelegateParamsSmart,
 	ScrollEffect,
 	ScrollRegionParams,
 	SourceAnswerFinishParams,
 	SourceDelegateParams,
+	SourceDelegateParamsSmart,
 	SourceFinishParams,
 	SourceProgressDelegateParams,
+	SourceProgressDelegateParamsSmart,
 	SubgoalRun,
 	System1Reply,
 )
@@ -421,20 +425,17 @@ class JevExecutor:
 				self.planner_context.experiment == 'Rich'
 				or (self.planner_context.experiment == 'RichSource' and settings.mode == 'isolated')
 			)
-			and settings.screenshot_policy == 'smart'
 			and agent.settings.override_system_message is None
 		)
 		self.rich_source = bool(self.formatted_input and self.planner_context and self.planner_context.experiment == 'RichSource')
 		self.save_current = bool(
 			self.planner_context is not None
 			and self.planner_context.experiment == 'Source'
-			and settings.screenshot_policy == 'smart'
 			and agent.settings.override_system_message is None
 		)
 		self.execution_feedback = (
 			self.planner_context is not None
 			and settings.mode == 'isolated'
-			and settings.screenshot_policy == 'smart'
 			and agent.settings.override_system_message is None
 			and not agent.sensitive_data
 			and os.environ.get('JEV_EXECUTION_FEEDBACK') == '1'
@@ -527,6 +528,10 @@ class JevExecutor:
 		self.trace.write(
 			'run_config',
 			component_views=vars(self.input_views),
+			save_current=self.save_current,
+			formatted_input=self.formatted_input,
+			planner_context_experiment=self.planner_context.experiment if self.planner_context else None,
+			planner_max_tokens=settings.planner_max_tokens,
 			execution_feedback=self.execution_feedback,
 			finish_answer=self._finish_answer,
 			finish_recovery=self.finish_recovery,
@@ -680,11 +685,18 @@ class JevExecutor:
 
 	def register_actions(self):
 		registry = self.agent.tools.registry
-		delegate_model = DelegateSubgoalParamsSmart if self.settings.screenshot_policy == 'smart' else DelegateSubgoalParams
+		smart = self.settings.screenshot_policy == 'smart'
+		delegate_model = DelegateSubgoalParamsSmart if smart else DelegateSubgoalParams
 		if self.save_current:
-			delegate_model = SourceProgressDelegateParams if self.execution_feedback else SourceDelegateParams
+			if self.execution_feedback:
+				delegate_model = SourceProgressDelegateParamsSmart if smart else SourceProgressDelegateParams
+			else:
+				delegate_model = SourceDelegateParamsSmart if smart else SourceDelegateParams
 		if self.formatted_input and not self.skills:
-			delegate_model = RichSourceDelegateParams if self.rich_source else FormattedDelegateParams
+			if self.rich_source:
+				delegate_model = RichSourceDelegateParamsSmart if smart else RichSourceDelegateParams
+			else:
+				delegate_model = FormattedDelegateParamsSmart if smart else FormattedDelegateParams
 		if self.skills:
 			self._delegate_base = delegate_model
 			delegate_model = skill_runtime.with_refs(delegate_model)
@@ -1669,11 +1681,14 @@ class JevExecutor:
 		elif self._handback_message and self.planner_context and self.planner_context.reminders:
 			messages.append(UserMessage(content='\n'.join(self.planner_context.reminders)))
 		if self._no_progress_runs >= 3:
+			screenshot_hint = (
+				'set screenshot_required=true if layout is ambiguous, ' if self.settings.screenshot_policy == 'smart' else ''
+			)
 			messages.append(
 				UserMessage(
 					content=(
 						'<stagnation_decision_point>The last three delegated stages made no substantive progress. '
-						'Choose a different route or URL, set screenshot_required=true if layout is ambiguous, or finish '
+						f'Choose a different route or URL, {screenshot_hint}or finish '
 						'with the available evidence and any missing requirements.</stagnation_decision_point>'
 					)
 				)

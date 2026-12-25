@@ -3,8 +3,8 @@
 import json
 import os
 from collections import Counter
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from browser_use.agent.jev import state
@@ -40,14 +40,57 @@ def _json(value: Any) -> str:
 	return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
 
+@dataclass
+class _RawEntry:
+	text: str
+
+
+@dataclass
+class _ObservationEntry:
+	step: int
+	mode: Literal['full', 'compact', 'delta', 'reference']
+	url: str
+	text: str
+	compacted: bool = False
+
+
+@dataclass
+class _CaptureEntry:
+	capture_id: str
+	data: dict[str, Any]
+	raw_text: str
+	text_source_step: int | None
+	rendered: str
+
+
+_HistoryEntry = _RawEntry | _ObservationEntry | _CaptureEntry
+
+
+def _entry_text(entry: _HistoryEntry) -> str:
+	if isinstance(entry, _CaptureEntry):
+		return entry.rendered
+	return entry.text
+
+
+def _frame_url(frame: PageFrame) -> str:
+	if frame.document is not None and frame.document[2]:
+		return frame.document[2]
+	first_line = frame.viewport.split('\n', 1)[0]
+	if first_line.startswith('URL: '):
+		return first_line.removeprefix('URL: ').strip()
+	return ''
+
+
 @dataclass(frozen=True)
 class _Turn:
+	step: int
 	full_step: int | None
-	text: str
+	entries: tuple[_HistoryEntry, ...]
 	frame: PageFrame
 	agent_state: str
 	handback: str | None
 	summaries: dict[str, str | None]
+	trace: JevTrace
 
 
 def _reference_new_lines(message: str, original: list[str], fresh: set[str], viewport: str) -> str:
@@ -68,16 +111,38 @@ def _reference_new_lines(message: str, original: list[str], fresh: set[str], vie
 class PlannerContext:
 	"""Keep the immutable part of the BU user message ahead of every temporary reminder."""
 
-	def __init__(self) -> None:
+	def __init__(
+		self,
+		*,
+		max_uncompacted_observations: int | None = None,
+		max_prefix_chars: int | None = None,
+		compaction_min_growth_chars: int = 40_000,
+		keep_recent_observations: int = 2,
+	) -> None:
+		if max_uncompacted_observations is not None and max_uncompacted_observations < 1:
+			raise ValueError('max_uncompacted_observations must be >= 1')
+		if max_prefix_chars is not None and max_prefix_chars < 1:
+			raise ValueError('max_prefix_chars must be >= 1')
+		if compaction_min_growth_chars < 0:
+			raise ValueError('compaction_min_growth_chars must be >= 0')
+		if keep_recent_observations < 1:
+			raise ValueError('keep_recent_observations must be >= 1')
 		self.experiment = os.environ.get('JEV_COST_PILOT', 'D')
 		if self.experiment in {'ABC', 'Loaded', 'Read', 'RichBatch'}:
 			raise ValueError(f'Retired JEV_COST_PILOT={self.experiment!r}. Select a supported pilot explicitly.')
+		self.max_uncompacted_observations = max_uncompacted_observations
+		self.max_prefix_chars = max_prefix_chars
+		self.compaction_min_growth_chars = compaction_min_growth_chars
+		self.keep_recent_observations = keep_recent_observations
+		self.compaction_count: int = 0
 		self.latest_new_text: tuple[int, set[str]] | None = None
 		self.page: tuple[str, str] | None = None
 		self.reminders: list[str] = []
-		self._history: list[str] = []
+		self._history: list[_HistoryEntry] = []
 		self._previous: _Turn | None = None
 		self._pending: _Turn | None = None
+		self._last_compacted_prefix_chars: int | None = None
+		self._force_next_full: bool = False
 
 	def render(
 		self,
@@ -105,8 +170,11 @@ class PlannerContext:
 			and not run.no_effect_streak
 			and all(a.status == 'executed_ok' and a.verified is not False and not a.stalled_click for a in run.actions)
 		)
+		effective_force_full = force_full or self._force_next_full
 		snapshot = render_snapshot(
-			frame, previous.frame if previous else None, force_full=force_full or (previous is not None and not allow_delta)
+			frame,
+			previous.frame if previous else None,
+			force_full=effective_force_full or (previous is not None and not allow_delta),
 		)
 		if (
 			self.experiment in ('exact', 'AB')
@@ -119,27 +187,34 @@ class PlannerContext:
 			and not run.no_effect_streak
 			and (not run.actions or allow_delta)
 		):
-			if previous and previous.full_step is not None and not run.actions and not run.applied:
+			if not effective_force_full and previous and previous.full_step is not None and not run.actions and not run.applied:
 				snapshot = exact_reference(frame, previous.frame, previous.full_step) or snapshot
 			fresh = self.latest_new_text
 			if fresh and fresh[0] == step and snapshot.mode == 'full' and complete_frame(frame):
 				new_handback = _reference_new_lines(new_handback, stop.new_text, fresh[1], frame.viewport)
-		parts: list[str] = []
+		entries: list[_HistoryEntry] = []
 		if previous is None:
-			parts.extend([request, _GUIDE])
+			entries.extend([_RawEntry(request), _RawEntry(_GUIDE)])
 		if previous is None or previous.agent_state != agent_state:
-			parts.append(agent_state)
+			entries.append(_RawEntry(agent_state))
 		if new_handback:
-			parts.append(new_handback + '\n')
-		parts.append(f'<observation step="{step}">\n{snapshot.text}\n</observation>\n')
+			entries.append(_RawEntry(new_handback + '\n'))
+		entries.append(
+			_ObservationEntry(
+				step=step,
+				mode=snapshot.mode,
+				url=_frame_url(frame),
+				text=f'<observation step="{step}">\n{snapshot.text}\n</observation>\n',
+			)
+		)
 		seen = previous.summaries if previous else {}
 		for record in captures:
 			if record.id in seen:
 				if seen[record.id] != record.summary:
-					parts.append(f'Updated capture summary (untrusted): {_json([record.id, record.summary])}\n')
+					entries.append(_RawEntry(f'Updated capture summary (untrusted): {_json([record.id, record.summary])}\n'))
 				continue
 			if not seen and record is captures[0]:
-				parts.append(f'Saved capture evidence:\n{COLLECTION_EVIDENCE_PROMPT}\n')
+				entries.append(_RawEntry(f'Saved capture evidence:\n{COLLECTION_EVIDENCE_PROMPT}\n'))
 			data = record.model_dump(include={'id', 'url', 'title', 'summary'})
 			if record.scroll_start is not None:
 				data.update(run_id=record.run_id, scroll_start=record.scroll_start, step=record.step)
@@ -150,6 +225,7 @@ class PlannerContext:
 				if record.link_titles:
 					data['link_refs'] = record.link_titles
 			text = page_text(record.text)
+			text_source_step: int | None = None
 			if (
 				previous
 				and record.summary_status == 'skipped'
@@ -160,6 +236,7 @@ class PlannerContext:
 				and not previous.frame.unsafe
 			):
 				data['text_source'] = f'viewport of observation step {record.step}'
+				text_source_step = record.step
 			elif (
 				snapshot.mode in ('full', 'compact')
 				and frame.document
@@ -168,21 +245,32 @@ class PlannerContext:
 				and not frame.unsafe
 			):
 				data['text_source'] = f'viewport of observation step {step}'
+				text_source_step = step
 			else:
 				data['text'] = text
-			parts.append(_json(data) + '\n')
-		turn = ''.join(parts)
+			entries.append(
+				_CaptureEntry(
+					capture_id=record.id,
+					data=data,
+					raw_text=text,
+					text_source_step=text_source_step,
+					rendered=_json(data) + '\n',
+				)
+			)
+		turn = ''.join(_entry_text(entry) for entry in entries)
 		# An inspector stale retry or transport timeout can render a new prediction before dispatch.
 		# Never turn the discarded proposal into an action, or base a diff on an unsent observation.
 		self._pending = _Turn(
+			step,
 			step if snapshot.mode in ('full', 'compact') else None,
-			turn,
+			tuple(entries),
 			frame,
 			agent_state,
 			handback,
 			{r.id: r.summary for r in captures},
+			trace,
 		)
-		prefix = ''.join(self._history)
+		prefix = ''.join(_entry_text(entry) for entry in self._history)
 		trace.write(
 			'planner_context',
 			step,
@@ -205,7 +293,8 @@ class PlannerContext:
 		if self._pending is None:
 			return
 		self._previous, self._pending = self._pending, None
-		self._history.append(self._previous.text)
+		self._force_next_full = False
+		self._history.extend(self._previous.entries)
 		# Keep Planner's own memory, including constraints and verification. System1 operations
 		# will enter once in the handback, after the next observation has checked their effects.
 		memory = output.memory if output else None
@@ -216,7 +305,65 @@ class PlannerContext:
 			elif result.long_term_memory or result.extracted_content:
 				entry['result'] = result.long_term_memory or result.extracted_content
 		if entry:
-			self._history.append('<agent_history>' + _json(entry) + '</agent_history>\n')
+			self._history.append(_RawEntry('<agent_history>' + _json(entry) + '</agent_history>\n'))
+		self._maybe_compact()
+
+	def _maybe_compact(self) -> None:
+		if self.max_uncompacted_observations is None and self.max_prefix_chars is None:
+			return
+		if self._previous is None:
+			return
+		obs_entries = [entry for entry in self._history if isinstance(entry, _ObservationEntry)]
+		uncompacted_full = [obs for obs in obs_entries if not obs.compacted and obs.mode in ('full', 'compact')]
+		if len(uncompacted_full) <= self.keep_recent_observations:
+			return
+		cutoff_step = uncompacted_full[-self.keep_recent_observations].step
+		to_collapse = [obs for obs in obs_entries if not obs.compacted and obs.step < cutoff_step]
+		if not to_collapse:
+			return
+		before_chars = sum(len(_entry_text(entry)) for entry in self._history)
+		reason: Literal['observation_count', 'prefix_chars'] | None = None
+		if self.max_uncompacted_observations is not None and len(uncompacted_full) >= self.max_uncompacted_observations:
+			reason = 'observation_count'
+		elif (
+			self.max_prefix_chars is not None
+			and before_chars >= self.max_prefix_chars
+			and (
+				self._last_compacted_prefix_chars is None
+				or before_chars - self._last_compacted_prefix_chars >= self.compaction_min_growth_chars
+			)
+		):
+			reason = 'prefix_chars'
+		if reason is None:
+			return
+		for obs in to_collapse:
+			obs.text = f'<observation step="{obs.step}" omitted="epoch_compaction" url={_json(obs.url)} />\n'
+			obs.compacted = True
+		materialized_captures = 0
+		for entry in self._history:
+			if isinstance(entry, _CaptureEntry) and entry.text_source_step is not None and entry.text_source_step < cutoff_step:
+				entry.data.pop('text_source', None)
+				entry.data['text'] = entry.raw_text
+				entry.text_source_step = None
+				entry.rendered = _json(entry.data) + '\n'
+				materialized_captures += 1
+		if self._previous.full_step is not None and self._previous.full_step < cutoff_step:
+			self._previous = replace(self._previous, full_step=None)
+		self._force_next_full = True
+		after_chars = sum(len(_entry_text(entry)) for entry in self._history)
+		self._last_compacted_prefix_chars = after_chars
+		self.compaction_count += 1
+		self._previous.trace.write(
+			'planner_context_compacted',
+			self._previous.step,
+			reason=reason,
+			before_chars=before_chars,
+			after_chars=after_chars,
+			collapsed_observations=len(to_collapse),
+			kept_cutoff_step=cutoff_step,
+			materialized_captures=materialized_captures,
+			compaction_count=self.compaction_count,
+		)
 
 
 _Key = tuple[tuple[str, int], str, str, int]

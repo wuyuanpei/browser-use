@@ -562,14 +562,14 @@
       (source ? ' src="' + markupText(source) + '"' : '') + attributes(icon, ['alt', ...metadataKeys]) + '>';
   };
   const iconMarkup = (surface, owns, included) => {
-    const walker = document.createTreeWalker(surface, NodeFilter.SHOW_ELEMENT, {
-      acceptNode(element) {
-        if (!owns(element)) return NodeFilter.FILTER_REJECT;
-        return element.matches(iconSelector) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
-      },
-    });
+    // Avoid TreeWalker JS filter callbacks, which Blink rejects if the frame context tears down mid-walk.
     let markup = '';
-    for (let icon = surface; icon; icon = walker.nextNode()) {
+    const stack = [surface];
+    while (stack.length) {
+      const icon = stack.pop();
+      if (icon !== surface && !owns(icon)) continue;
+      const children = icon.children;
+      for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
       if (!icon.matches(iconSelector) || !rendered(icon) || (included && !included(icon))) continue;
       const description = iconDescription(icon, owns);
       if (description.length > maxIconMarkup) continue;
@@ -582,21 +582,23 @@
   const nearbyDescription = e => {
     const parent = e.parentElement;
     if (!parent || parent === document.body) return '';
-    const walker = document.createTreeWalker(parent, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        if (node.nodeType === 3) return NodeFilter.FILTER_ACCEPT;
-        if (node === e || independentControl(parent, node) ||
-            node.matches('script,style,noscript,template,[hidden],[aria-hidden="true"],[inert]') ||
-            (!rendered(node) && getComputedStyle(node).display !== 'contents')) return NodeFilter.FILTER_REJECT;
-        return NodeFilter.FILTER_SKIP;
-      },
-    });
+    const stack = [];
+    for (let child = parent.lastChild; child; child = child.previousSibling) stack.push(child);
     let nearby = '';
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const text = cleanName(node.textContent);
-      if (!text) continue;
-      nearby += (nearby ? ' ' : '') + text;
-      if (nearby.length > 80) return '';
+    while (stack.length) {
+      const node = stack.pop();
+      if (node.nodeType === 3) {
+        const text = cleanName(node.textContent);
+        if (!text) continue;
+        nearby += (nearby ? ' ' : '') + text;
+        if (nearby.length > 80) return '';
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      if (node === e || independentControl(parent, node) ||
+          node.matches('script,style,noscript,template,[hidden],[aria-hidden="true"],[inert]') ||
+          (!rendered(node) && getComputedStyle(node).display !== 'contents')) continue;
+      for (let child = node.lastChild; child; child = child.previousSibling) stack.push(child);
     }
     return nearby;
   };

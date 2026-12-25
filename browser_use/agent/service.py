@@ -931,7 +931,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		if self._jev is None:
 			return
 
-		self._jev.finish_only = False
+		self._jev.finish_only = self._jev._stagnation_stop_loss
 		if self._jev.settings.mode == 'isolated':
 			planner_actions = ['delegate_subgoal', 'edit_rich_text', 'finish']
 			if self._jev.skills:
@@ -1441,6 +1441,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		# Record executed actions for loop detection
 		self._update_loop_detector_actions()
+
+		# Pre-dispatch Jev staleness discards (e.g. click_name_drift) are bounded by Jev's own
+		# discard cap in _precheck; do not count them as execution failures that trigger step_error.
+		if self._jev is not None and self._jev.last_step_was_discarded():
+			if self.state.consecutive_failures > 0:
+				self.state.consecutive_failures = 0
+				self.logger.debug(
+					f'🔄 Step {self.state.n_steps}: Consecutive failures reset to: {self.state.consecutive_failures}'
+				)
+			return
 
 		# check for action errors - only count single-action steps toward consecutive failures;
 		# multi-action steps with errors are handled by loop detection and replan nudges instead

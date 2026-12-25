@@ -30,6 +30,7 @@ LOOP_REPEAT_TYPE = 3
 NEW_TEXT_MAX_LINES = 8
 NEW_TEXT_MAX_CHARS = 600
 NO_EFFECT_LIMIT = 2
+NO_PROGRESS_FINISH_LIMIT = 6
 NO_ACTION_HANDBACK_LIMIT = 2
 SCROLL_PAGES = 0.8
 WAIT_SECONDS = 2
@@ -594,6 +595,8 @@ class ActionRecord(JevModel):
 	run_id: str
 	operation: Operation
 	target_key: str | None = None
+	target_backend_node_id: int | None = Field(default=None, exclude=True)
+	target_node_scope: tuple[str, str, int] | None = Field(default=None, exclude=True)
 	target_label: str | None = None  # the candidate's "element" string, at most 120 characters
 	text: str | None = None  # TYPE_TEXT value
 	bu_action: dict[str, dict[str, Any]]  # e.g. {'click': {'index': 1530}}
@@ -603,6 +606,8 @@ class ActionRecord(JevModel):
 	state_after: str | None = None
 	progress_before: str | None = Field(default=None, exclude=True)
 	progress_after: str | None = Field(default=None, exclude=True)
+	subgoal_progress_before: str | None = Field(default=None, exclude=True)
+	subgoal_progress_after: str | None = Field(default=None, exclude=True)
 	target_signature: str | None = None
 	status: ActionStatus = 'predicted'
 	error: str | None = None
@@ -647,6 +652,9 @@ class SubgoalRun(JevModel):
 	actions: list[ActionRecord] = Field(default_factory=list)
 	start_lines: list[str] | None = Field(default=None, exclude=True)
 	start_editor_format: str | None = Field(default=None, exclude=True)
+	start_progress_state: str | None = Field(default=None, exclude=True)
+	start_subgoal_progress_state: str | None = Field(default=None, exclude=True)
+	ambient_numeric_drift: bool = Field(default=False, exclude=True)
 	new_text: list[str] = Field(default_factory=list)
 	applied: bool = False  # any applied action in this run
 	no_effect_streak: int = 0

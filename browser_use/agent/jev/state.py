@@ -544,6 +544,11 @@ async def capture_aligned_state(
 			return summary
 		comparison = _alignment_attempt(attempt, before, after, summary.url)
 		safe_counter = matches_url and after['url'] and _counter_only_text_drift(before, after, comparison)
+		if safe_counter and (
+			subgoal_progress_lines(before.get('text', '')) != subgoal_progress_lines(after.get('text', ''))
+			or _mask_live_title(str(before.get('title', ''))) != _mask_live_title(str(after.get('title', '')))
+		):
+			comparison['unmasked_numeric_drift'] = True
 		minor = alignment_mode != 'enforce' and _minor_alignment_drift(before, after, comparison)
 		if safe_counter or minor:
 			summary.jev_viewport = after
@@ -1540,6 +1545,9 @@ def _states(node: EnhancedDOMTreeNode) -> dict[str, bool]:
 	for attr in ('disabled', 'readonly', 'required'):
 		if attr in node.attributes:
 			states[attr] = True
+	aria_current = node.attributes.get('aria-current', '').strip().lower()
+	if aria_current and aria_current != 'false':
+		states['current'] = True
 	return states
 
 
@@ -3035,8 +3043,80 @@ def fingerprint(obs: Observation) -> str:
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
 
+_TITLE_BADGE_PREFIX_RE = re.compile(r'^\s*[(\[（【]\s*\d+\+?\s*[)\]）】]')
+_LIVE_NUMBER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+	# Clocks / timestamps / media durations / stopwatches: 12:00:01, 00:01 / 05:00, 3:05 PM, 2026-12-25T12:00:01Z
+	(re.compile(r'(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*(?:am|pm)(?![A-Za-z])|Z(?![A-Za-z]))?', re.IGNORECASE), '#'),
+	(re.compile(r'(?<!\d)\d{1,2}\s*时\s*\d{1,2}\s*分(?:\s*\d{1,2}\s*秒)?'), '#'),
+	# Relative times / durations / countdowns (English)
+	(
+		re.compile(
+			r'(?<!\d)\d+(?:\.\d+)?\s*(?:ms|msecs?|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)\s*(?:ago|left|remaining)(?![A-Za-z])',
+			re.IGNORECASE,
+		),
+		'#',
+	),
+	(
+		re.compile(
+			r'(?<!\d)\d+(?:\.\d+)?\s*(?:ms|msecs?|milliseconds?|secs?|seconds?|mins?|minutes?)(?![A-Za-z])', re.IGNORECASE
+		),
+		'#',
+	),
+	# Bare lowercase seconds like "5s" or "59s" (1-3 digits; keeps uppercase "100S" and decades "1990s" exact)
+	(re.compile(r'(?<!\d)\d{1,3}(?:\.\d+)?s(?![A-Za-z])'), '#'),
+	# Relative times / durations / countdowns (Chinese)
+	(re.compile(r'(?<!\d)\d+(?:\.\d+)?\s*(?:毫秒|秒钟?|分钟|小时|天)\s*(?:前|后|内|倒计时)'), '#'),
+	(re.compile(r'(?<!\d)\d+(?:\.\d+)?\s*(?:毫秒|秒钟?)'), '#'),
+	(re.compile(r'(剩余)\s*([:：\-]?)\s*\d+(?:\.\d+)?\s*(?:毫秒|秒钟?|分钟|小时|天)'), r'\1\2#'),
+	# Live / ambient telemetry counters (English & Chinese)
+	(
+		re.compile(
+			r'(?<![A-Za-z])(elapsed|countdown|timer|uptime|ticks?|heartbeat|counter|online|viewers?|visitors?|watching|users?\s+online)\s*([:：\-]?)\s*\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z])',
+			re.IGNORECASE,
+		),
+		r'\1\2#',
+	),
+	(
+		re.compile(
+			r'(?<!\d)\d+(?:,\d{3})*\s*(online|views?|viewers?|visitors?|watching|users?\s+online|ticks?)(?![A-Za-z])',
+			re.IGNORECASE,
+		),
+		r'# \1',
+	),
+	(
+		re.compile(r'(倒计时|已用时?|耗时|计时|计数|在线(?:人数)?|实时|心跳|围观)\s*([:：\-]?)\s*\d+(?:,\d{3})*(?:\.\d+)?'),
+		r'\1\2#',
+	),
+	(re.compile(r'(?<!\d)\d+(?:,\d{3})*\s*(人?在线|人?围观|次?心跳|条?评论)'), r'# \1'),
+)
+
+
+def _mask_live_numbers(text: str) -> str:
+	"""Mask clocks, timers, relative durations, and ambient live counters while keeping pagination/item numbers intact."""
+	masked = text
+	for pattern, replacement in _LIVE_NUMBER_PATTERNS:
+		masked = pattern.sub(replacement, masked)
+	return masked
+
+
+def _mask_live_title(title: str) -> str:
+	"""Mask leading title notification badges like '(3) Inbox' in addition to live clocks/counters."""
+	return _mask_live_numbers(_TITLE_BADGE_PREFIX_RE.sub('#', title))
+
+
 def progress_lines(text: str) -> list[str]:
 	return [re.sub(r'\d+', '#', line) for line in rules.content_lines(text)]
+
+
+def subgoal_progress_lines(text: str) -> list[str]:
+	return [_mask_live_numbers(line) for line in rules.content_lines(text)]
+
+
+def _background_tab_signature(obs: Observation) -> list[str]:
+	"""Track open background tabs by tab_id/count so background URL/title churn does not look like active-page progress."""
+	if obs.tabs:
+		return sorted(str(t.get('tab_id') or '') for t in obs.tabs)
+	return sorted(str(c.tab_id or '') for items in obs.candidates.values() for c in items if c.kind == 'tab')
 
 
 def normalize_editor_format(fmt: str) -> str:
@@ -3045,7 +3125,7 @@ def normalize_editor_format(fmt: str) -> str:
 
 
 def meaningful_fingerprint(obs: Observation) -> str:
-	"""Compare task progress without treating changing counters or DOM IDs as activity."""
+	"""Compare task progress without treating changing counters, DOM IDs, or background-tab URL churn as activity."""
 	controls = sorted(
 		json.dumps(
 			[
@@ -3060,12 +3140,13 @@ def meaningful_fingerprint(obs: Observation) -> str:
 		)
 		for items in obs.candidates.values()
 		for c in items
+		if c.kind != 'tab'
 	)
 	payload = [
 		rules.document_key(obs.url),
 		obs.title,
 		obs.scroll['y'] // 10,
-		sorted(t['url'] for t in obs.tabs),
+		_background_tab_signature(obs),
 		progress_lines(obs.visible_text),
 		controls,
 	]
@@ -3089,7 +3170,7 @@ def evidence_key(obs: Observation) -> str:
 
 
 def progress_state_key(obs: Observation) -> str:
-	"""Digit-normalized loop-progress key: masks ticking counters/timers while preserving exact URL, values, states, and scroll."""
+	"""Digit-normalized loop-progress key: masks ticking counters/timers and background-tab URL churn while preserving active URL, values, states, and scroll."""
 	controls = sorted(
 		json.dumps(
 			[
@@ -3106,6 +3187,7 @@ def progress_state_key(obs: Observation) -> str:
 		)
 		for items in obs.candidates.values()
 		for c in items
+		if c.kind != 'tab'
 	)
 	regions = [(r.key, r.scroll_top // 10) for r in obs.scroll_regions]
 	payload: list[Any] = [
@@ -3113,8 +3195,43 @@ def progress_state_key(obs: Observation) -> str:
 		re.sub(r'\d+', '#', obs.title),
 		obs.scroll.get('y', 0) // 10,
 		regions,
-		sorted(t['url'] for t in obs.tabs),
+		_background_tab_signature(obs),
 		progress_lines(obs.visible_text),
+		controls,
+	]
+	if obs.editor_format:
+		payload.append(normalize_editor_format(obs.editor_format))
+	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def subgoal_progress_key(obs: Observation) -> str:
+	"""Inter-subgoal progress key: preserves pagination/numeric content changes while masking live clocks/timers/counters and background-tab URL churn."""
+	controls = sorted(
+		json.dumps(
+			[
+				c.kind,
+				c.role,
+				_mask_live_numbers(c.name),
+				c.href,
+				c.value,
+				_result_states(c),
+				[c.context.get(k) for k in ('row', 'table_row', 'table_column', 'group', 'current_color')],
+				c.option_text,
+			],
+			sort_keys=True,
+		)
+		for items in obs.candidates.values()
+		for c in items
+		if c.kind != 'tab'
+	)
+	regions = [(r.key, r.scroll_top // 10) for r in obs.scroll_regions]
+	payload: list[Any] = [
+		obs.url,
+		_mask_live_title(obs.title),
+		obs.scroll.get('y', 0) // 10,
+		regions,
+		_background_tab_signature(obs),
+		subgoal_progress_lines(obs.visible_text),
 		controls,
 	]
 	if obs.editor_format:

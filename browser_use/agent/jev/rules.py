@@ -121,6 +121,80 @@ def select_match_text(options: list[tuple[str, str | None]], k: int) -> str | No
 	return None
 
 
+_FORBIDS_SAVE_RE = re.compile(
+	r'(?:不要|不用|切勿|请勿|无需|别|勿)\s*(?:点|点击|按)?\s*(?:保存|提交(?:或|和|/)?保存)|'
+	r"(?:do\s+not|don't|never)\s+(?:click|press|hit|tap)?\s*(?:the\s+)?save(?:\s+(?:button|changes|draft))?\b",
+	re.IGNORECASE,
+)
+_CONDITIONAL_SAVE_RE = re.compile(
+	r'先\s*(?:不要|别|勿)\s*(?:点|点击|按)?\s*保存.*?(?:再|后|完成后|确认后).{0,12}(?:点|点击|按)?\s*保存|'
+	r"(?:do\s+not|don't)\s+(?:click\s+)?save\s+(?:until|before)\b",
+	re.IGNORECASE,
+)
+_FORBIDS_SUBMIT_RE = re.compile(
+	r'(?:不要|不用|切勿|请勿|无需|别|勿)\s*(?:点|点击|按)?\s*(?:保存(?:或|和|/)?)?提交|'
+	r"(?:do\s+not|don't|never)\s+(?:click|press|hit|tap)?\s*(?:the\s+)?submit(?:\s+(?:button|form|application))?\b",
+	re.IGNORECASE,
+)
+_CONDITIONAL_SUBMIT_RE = re.compile(
+	r'先\s*(?:不要|别|勿)\s*(?:点|点击|按)?\s*提交.*?(?:再|后|完成后|确认后).{0,12}(?:点|点击|按)?\s*提交|'
+	r"(?:do\s+not|don't)\s+(?:click\s+)?submit\s+(?:until|before)\b",
+	re.IGNORECASE,
+)
+_SAVE_CONTROL_LABELS = frozenset(
+	{
+		'保存',
+		'保存修改',
+		'保存更改',
+		'保存草稿',
+		'确认保存',
+		'立即保存',
+		'保存并提交',
+		'save',
+		'save changes',
+		'save draft',
+		'save and submit',
+		'save & submit',
+	}
+)
+_SUBMIT_CONTROL_LABELS = frozenset(
+	{
+		'提交',
+		'确认提交',
+		'立即提交',
+		'提交申请',
+		'提交表单',
+		'提交订单',
+		'保存并提交',
+		'submit',
+		'submit form',
+		'submit application',
+		'save and submit',
+		'save & submit',
+	}
+)
+
+
+def forbids_save(goal: str) -> bool:
+	return bool(goal and _FORBIDS_SAVE_RE.search(goal) and not _CONDITIONAL_SAVE_RE.search(goal))
+
+
+def forbids_submit(goal: str) -> bool:
+	return bool(goal and _FORBIDS_SUBMIT_RE.search(goal) and not _CONDITIONAL_SUBMIT_RE.search(goal))
+
+
+def _norm_control_label(name: str) -> str:
+	return re.sub(r'^[\s+＋]+', '', strip_icon_glyphs(name)).strip().casefold()
+
+
+def is_save_control(role: str, name: str) -> bool:
+	return role in {'button', 'menuitem', 'switch'} and _norm_control_label(name) in _SAVE_CONTROL_LABELS
+
+
+def is_submit_control(role: str, name: str) -> bool:
+	return role in {'button', 'menuitem', 'switch'} and _norm_control_label(name) in _SUBMIT_CONTROL_LABELS
+
+
 def strip_icon_glyphs(name: str) -> str:
 	return ''.join(ch for ch in name if unicodedata.category(ch) != 'Co')
 

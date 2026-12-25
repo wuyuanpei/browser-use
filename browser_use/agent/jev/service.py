@@ -58,6 +58,7 @@ from browser_use.agent.jev.views import (
 	NEW_TEXT_MAX_LINES,
 	NO_ACTION_HANDBACK_LIMIT,
 	NO_EFFECT_LIMIT,
+	NO_PROGRESS_FINISH_LIMIT,
 	PAGE_TEXT_LIMIT,
 	REPEAT_LIMIT,
 	REPEAT_WINDOW,
@@ -116,6 +117,7 @@ _VISION_REQUEST_CHAR_BUDGET = 55_000
 _INCREMENT_CONTROL = re.compile(
 	r'^(?:[+−<>‹›«»-]|加|减)$|下一页|上一页|展开|更多|撤销|重做|\b(?:next|prev(?:ious)?|more|undo|redo)\b', re.I
 )
+_PAGE_NUMBER_CONTROL = re.compile(r'^(?:\d{1,4}|[pP]\d{1,4}|[←→])$|(?:go\s+to\s+)?\bpage\s*\d{1,4}\b|第\s*\d{1,4}\s*页', re.I)
 
 
 def _norm_click_name(label: str) -> str:
@@ -464,6 +466,7 @@ class JevExecutor:
 		self._confidence_rechecked: set[str] = set()
 		self._evidence_key: str | None = None
 		self._progress_state_key: str | None = None
+		self._subgoal_progress_key: str | None = None
 		self._last_candidate_audit: list[CandidateOmission] = []
 		self._last_candidate_limit_omitted: int = 0
 		self._last_rich_text_format: str | None = None
@@ -485,8 +488,14 @@ class JevExecutor:
 		self._task_start_step = 0
 		self._failed_finish_basis: _FinishSaveBasis | None = None
 		self._progress_urls: set[str] = set()
+		self._seen_progress_states: set[str] = set()
+		self._seen_subgoal_progress_states: set[str] = set()
+		self._last_handback_state: tuple[str, str | None, str | None] | None = None
 		self._stalled_pages: dict[str, tuple[int, str]] = {}
 		self._no_progress_runs = 0
+		self._stagnation_stop_loss = False
+		self._dead_click: tuple[str, str, tuple[str, str, int]] | None = None
+		self._dead_click_ttl = 0
 		self._planner_page_action = False
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state: BrowserStateSummary | None = None
@@ -626,8 +635,15 @@ class JevExecutor:
 		self._failed_finish_basis = None
 		self._planner_actions.clear()
 		self._progress_urls.clear()
+		self._seen_progress_states.clear()
+		self._seen_subgoal_progress_states.clear()
+		self._last_handback_state = None
 		self._stalled_pages.clear()
 		self._no_progress_runs = 0
+		self._stagnation_stop_loss = False
+		self._dead_click = None
+		self._dead_click_ttl = 0
+		self.finish_only = False
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state = None
 		self._date_inputs.clear()
@@ -651,6 +667,8 @@ class JevExecutor:
 		self._seen_evidence.clear()
 		self._confidence_rechecked.clear()
 		self._evidence_key = None
+		self._progress_state_key = None
+		self._subgoal_progress_key = None
 		self._last_candidate_audit.clear()
 		self._diagnostic_omissions.clear()
 		self._planner_page_action = False
@@ -1217,6 +1235,10 @@ class JevExecutor:
 		)
 		self.runs.append(run)
 		self._effects.clear()
+		if self._last_delegate_navigated or params.start_tab is not None:
+			self._dead_click = None
+			self._dead_click_ttl = 0
+			self._last_handback_state = None
 		self._last_candidate_limit_omitted = 0
 		self._selected_field = None
 		if selected_rt_node is not None:
@@ -1687,13 +1709,32 @@ class JevExecutor:
 			messages.append(UserMessage(content=self._handback_message))
 		elif self._handback_message and self.planner_context and self.planner_context.reminders:
 			messages.append(UserMessage(content='\n'.join(self.planner_context.reminders)))
-		if self._no_progress_runs >= 3:
+		if self._no_progress_runs >= NO_PROGRESS_FINISH_LIMIT:
+			terminal_action = 'finish' if self.settings.mode == 'isolated' else 'done'
+			first_stop_loss = not self._stagnation_stop_loss
+			self._stagnation_stop_loss = True
+			self.finish_only = True
+			if first_stop_loss:
+				self.trace.write('stagnation_stop_loss', self.step, no_progress_runs=self._no_progress_runs)
 			messages.append(
 				UserMessage(
 					content=(
-						'<stagnation_decision_point>The last three delegated stages made no substantive progress. '
-						'Choose a different route or URL, set screenshot_required=true if layout is ambiguous, or finish '
-						'with the available evidence and any missing requirements.</stagnation_decision_point>'
+						f'<stagnation_stop_loss>The last {self._no_progress_runs} delegated stages made no substantive progress. '
+						f'Call {terminal_action} now with verified progress and set success=false naming the unresolved blocker '
+						'if any requirement remains unmet.</stagnation_stop_loss>'
+					)
+				)
+			)
+		elif self._no_progress_runs >= 3:
+			screenshot_hint = (
+				'set screenshot_required=true if layout is ambiguous, ' if self.settings.screenshot_policy == 'smart' else ''
+			)
+			messages.append(
+				UserMessage(
+					content=(
+						f'<stagnation_decision_point>The last {self._no_progress_runs} delegated stages made no substantive progress. '
+						f'Choose a different route or URL, {screenshot_hint}or finish with the available evidence and any missing '
+						'requirements.</stagnation_decision_point>'
 					)
 				)
 			)
@@ -1738,26 +1779,70 @@ class JevExecutor:
 		)
 		run.status = 'handed_back'
 		run.handback = result
+		progress: bool | None = None
+		progress_reason: str | None = None
 		if obs is not None and obs.url and not obs.state_error:
 			url = rules.document_key(obs.url)
 			new_lines = set(state.progress_lines('\n'.join(run.new_text))) - set(
 				state.progress_lines('\n'.join(run.start_lines or []))
 			)
-			progress = (
-				url not in self._progress_urls
-				or len(new_lines) >= 2
-				or (
-					run.start_editor_format is not None
-					and state.normalize_editor_format(obs.editor_format or '')
-					!= state.normalize_editor_format(run.start_editor_format)
-				)
-				or any(
-					a.status == 'executed_ok'
-					and ((a.operation == 'COLLECT' and a.capture_saved) or a.field_value_changed is True)
-					for a in run.executed_actions
-				)
+			final_state = self._progress_state_key if obs is self.last_observation else state.progress_state_key(obs)
+			final_subgoal_state = self._subgoal_progress_key if obs is self.last_observation else state.subgoal_progress_key(obs)
+			has_executed_ok = any(a.status == 'executed_ok' for a in run.executed_actions)
+			has_interactive_ok = any(
+				a.status == 'executed_ok' and a.operation not in ('WAIT', 'COLLECT') and not a.stalled_click
+				for a in run.executed_actions
 			)
+			if url not in self._progress_urls:
+				progress_reason = 'url_new'
+			elif len(new_lines) >= 2:
+				progress_reason = 'new_text'
+			elif run.start_editor_format is not None and state.normalize_editor_format(
+				obs.editor_format or ''
+			) != state.normalize_editor_format(run.start_editor_format):
+				progress_reason = 'editor_format'
+			elif any(a.status == 'executed_ok' and a.operation == 'COLLECT' and a.capture_saved for a in run.executed_actions):
+				progress_reason = 'collect_saved'
+			elif any(a.status == 'executed_ok' and a.field_value_changed is True for a in run.executed_actions):
+				progress_reason = 'field_value_changed'
+			elif (
+				final_state is not None
+				and run.start_progress_state is not None
+				and final_state != run.start_progress_state
+				and final_state not in self._seen_progress_states
+				and has_executed_ok
+			):
+				progress_reason = 'state_progress'
+			elif (
+				reason != 'no_effect'
+				and not run.ambient_numeric_drift
+				and final_subgoal_state is not None
+				and run.start_subgoal_progress_state is not None
+				and final_subgoal_state != run.start_subgoal_progress_state
+				and final_subgoal_state not in self._seen_subgoal_progress_states
+				and has_interactive_ok
+			):
+				progress_reason = 'state_progress'
+			progress = progress_reason is not None
 			self._progress_urls.add(url)
+			if run.start_progress_state is not None:
+				self._seen_progress_states.add(run.start_progress_state)
+			if final_state is not None:
+				self._seen_progress_states.add(final_state)
+			if run.start_subgoal_progress_state is not None:
+				self._seen_subgoal_progress_states.add(run.start_subgoal_progress_state)
+			if final_subgoal_state is not None:
+				self._seen_subgoal_progress_states.add(final_subgoal_state)
+			for action in run.executed_actions:
+				if action.progress_before is not None:
+					self._seen_progress_states.add(action.progress_before)
+				if action.progress_after is not None:
+					self._seen_progress_states.add(action.progress_after)
+				if action.subgoal_progress_before is not None:
+					self._seen_subgoal_progress_states.add(action.subgoal_progress_before)
+				if action.subgoal_progress_after is not None:
+					self._seen_subgoal_progress_states.add(action.subgoal_progress_after)
+			self._last_handback_state = (url, final_state, final_subgoal_state)
 			if progress:
 				self._no_progress_runs = 0
 				self._stalled_pages.pop(url, None)
@@ -1765,11 +1850,44 @@ class JevExecutor:
 				self._no_progress_runs += 1
 				visits, _ = self._stalled_pages.get(url, (0, ''))
 				self._stalled_pages[url] = (visits + 1, detail[:240])
+			recent = run.executed_actions[-NO_EFFECT_LIMIT:]
+			if (
+				reason == 'no_effect'
+				and final_state is not None
+				and obs.editor_format_node is None
+				and not (self._routed_observation and self._routed_observation.jev_alignment_drift)
+				and len(recent) == NO_EFFECT_LIMIT
+				and not any(a.capture_saved for a in run.executed_actions)
+				and all(
+					a.operation == 'CLICK'
+					and a.status == 'executed_ok'
+					and a.target_node_scope is not None
+					and a.page_changed is False
+					and a.field_value_changed is not True
+					and a.progress_before is not None
+					and a.progress_before == a.progress_after == final_state
+					for a in recent
+				)
+				and len({a.target_node_scope for a in recent}) == 1
+			):
+				dead_scope = recent[-1].target_node_scope
+				assert dead_scope is not None
+				self._dead_click = (url, final_state, dead_scope)
+				self._dead_click_ttl = 1
+			elif self._dead_click is not None:
+				self._dead_click = None
+				self._dead_click_ttl = 0
+		else:
+			self._last_handback_state = None
+			if self._dead_click is not None:
+				self._dead_click = None
+				self._dead_click_ttl = 0
 		self.trace.write(
 			'handback',
 			self.step,
 			run_id=run.id,
 			**result.model_dump(exclude={'step', 'reverted_inputs'}),
+			**({'progress': progress, 'progress_reason': progress_reason} if progress is not None else {}),
 			**({'reverted_inputs': reverted_inputs} if reverted_inputs else {}),
 			**({'observed_navigation': navigation} if navigation else {}),
 			actions_used=len(run.executed_actions),
@@ -2105,12 +2223,50 @@ class JevExecutor:
 			or re.search(r'搜索|查找|search|query', search_label, re.IGNORECASE) is not None
 		)
 
+	def _forbidden_save_or_submit(self, obs: Observation, choice: decision.Decision) -> tuple[str, str] | None:
+		target = choice.target
+		if target is None:
+			return None
+		forbid_save = rules.forbids_save(self.agent.task)
+		forbid_submit = rules.forbids_submit(self.agent.task)
+		if not forbid_save and not forbid_submit:
+			return None
+		if choice.operation == 'CLICK':
+			if forbid_save and rules.is_save_control(target.role, target.name):
+				return 'saving', target.element()
+			if forbid_submit and rules.is_submit_control(target.role, target.name):
+				return 'submitting', target.element()
+			return None
+		if choice.operation == 'PRESS_ENTER':
+			clicks = obs.candidates.get('CLICK', [])
+			inherited = rules.enter_effect(target, clicks)
+			controls: list[Candidate] = [inherited[1]] if inherited else []
+			multiline = target.rich_text or target.tag == 'textarea'
+			if not multiline and target.form_key is not None:
+				controls.extend(
+					c
+					for c in clicks
+					if c.form_key == target.form_key and rules.same_document_candidate(target, c) and c.is_submit
+				)
+			for control in controls:
+				if forbid_save and rules.is_save_control(control.role, control.name):
+					return 'saving', f'Press Enter in {target.element()} (via {control.element()})'
+				if forbid_submit and (rules.is_submit_control(control.role, control.name) or control.is_submit):
+					return 'submitting', f'Press Enter in {target.element()} (via {control.element()})'
+		return None
+
 	async def _risky_action(self, run: SubgoalRun, obs: Observation, choice: decision.Decision) -> Stop | None:
+		if forbidden := self._forbidden_save_or_submit(obs, choice):
+			forbidden_kind, forbidden_label = forbidden
+			detail = f'forbidden_{forbidden_kind}: {forbidden_label}'
+			if not self.gate.is_off('risky_action'):
+				self.gate.evaluate('risky_action', True, detail, self.step)
+			return 'risk_denied', f'The original task explicitly forbids {forbidden_kind}; do not trigger {forbidden_label}.'
 		if self.gate.is_off('risky_action'):
 			return None
 		target = choice.target
-		effect = target.risky_effect if target and choice.operation == 'CLICK' else None
 		label = target.element() if target else ''
+		effect = target.risky_effect if target and choice.operation == 'CLICK' else None
 		via = None
 		if choice.operation == 'PRESS_ENTER' and target is not None:
 			inherited = rules.enter_effect(target, obs.candidates.get('CLICK', []))
@@ -2606,6 +2762,7 @@ class JevExecutor:
 			self.last_observation = self.observations[-1] = current
 			self._evidence_key = state.evidence_key(current)
 			self._progress_state_key = state.progress_state_key(current) if not current.state_error else None
+			self._subgoal_progress_key = state.subgoal_progress_key(current) if not current.state_error else None
 			retry_stop = (
 				'observation_changed',
 				'The page changed during the confidence recheck. Observe it again before acting.',
@@ -2807,6 +2964,9 @@ class JevExecutor:
 		self.observations = [*self.observations[-11:], obs]
 		key = self._evidence_key = state.evidence_key(obs)
 		self._progress_state_key = state.progress_state_key(obs) if not obs.state_error else None
+		self._subgoal_progress_key = state.subgoal_progress_key(obs) if not obs.state_error else None
+		if browser_state_summary.jev_alignment_drift and browser_state_summary.jev_alignment_drift.get('unmasked_numeric_drift'):
+			run.ambient_numeric_drift = True
 		if not obs.state_error:
 			sensitive = collect_sensitive_data_values(self.agent.sensitive_data or {})
 			context = self.planner_context
@@ -2816,6 +2976,19 @@ class JevExecutor:
 				context.latest_new_text = (self.step, set(run.new_text) - before)
 			if run.start_editor_format is None and not run.executed_actions:
 				run.start_editor_format = obs.editor_format or ''
+			if run.start_progress_state is None and not run.executed_actions:
+				run.start_progress_state = self._progress_state_key
+			if run.start_subgoal_progress_state is None and not run.executed_actions:
+				run.start_subgoal_progress_state = self._subgoal_progress_key
+				if self._last_handback_state is not None and obs.url:
+					prev_url, prev_progress, prev_subgoal = self._last_handback_state
+					if (
+						rules.document_key(obs.url) == prev_url
+						and self._progress_state_key == prev_progress
+						and self._subgoal_progress_key != prev_subgoal
+					):
+						run.ambient_numeric_drift = True
+					self._last_handback_state = None
 		if not obs.state_error and key not in self._seen_evidence:
 			self._seen_evidence.add(key)
 			run.new_evidence = True
@@ -2887,6 +3060,38 @@ class JevExecutor:
 		)
 		# Pruning narrows offered choices. Scope and action-risk checks still need the whole observed form.
 		clicks = clicks + decision.matching_offscreen_clicks(obs, run)
+		if self._dead_click is not None:
+			dead_doc, dead_prog, dead_scope = self._dead_click
+			if (
+				self._dead_click_ttl > 0
+				and obs.url
+				and not obs.state_error
+				and obs.editor_format_node is None
+				and rules.document_key(obs.url) == dead_doc
+				and self._progress_state_key == dead_prog
+			):
+				self._dead_click_ttl -= 1
+				filtered = [
+					c
+					for c in clicks
+					if c.index is None
+					or (node := browser_state_summary.dom_state.selector_map.get(c.index)) is None
+					or (str(node.target_id), str(node.frame_id), node.backend_node_id) != dead_scope
+				]
+				if 0 < len(filtered) < len(clicks):
+					self.trace.write(
+						'dead_control_suppressed',
+						self.step,
+						run_id=run.id,
+						backend_node_id=dead_scope[2],
+						clicks_before=len(clicks),
+						clicks_after=len(filtered),
+					)
+					clicks = filtered
+			else:
+				self._dead_click_ttl = 0
+			if self._dead_click_ttl <= 0:
+				self._dead_click = None
 		candidate_obs = obs.model_copy(update={'candidates': {**obs.candidates, 'CLICK': clicks}})
 		offered = decision.offered_operations(
 			candidate_obs,
@@ -3106,6 +3311,11 @@ class JevExecutor:
 			),
 			action=[action],
 		)
+		target_node = (
+			browser_state_summary.dom_state.selector_map.get(target.index)
+			if target and target.kind == 'element' and target.index is not None
+			else None
+		)
 		record = ActionRecord(
 			n=len(run.actions) + 1,
 			step=self.step,
@@ -3113,12 +3323,19 @@ class JevExecutor:
 			operation=choice.operation,
 			bu_action=bu_action,
 			target_key=target.key if target else None,
+			target_backend_node_id=target_node.backend_node_id if target_node is not None else None,
+			target_node_scope=(
+				(str(target_node.target_id), str(target_node.frame_id), target_node.backend_node_id)
+				if target_node is not None
+				else None
+			),
 			target_label=target.element()[:120] if target else None,
 			text=text,
 			fingerprint_before=obs.fingerprint,
 			url_before=obs.url,
 			state_before=self._evidence_key,
 			progress_before=self._progress_state_key,
+			subgoal_progress_before=self._subgoal_progress_key,
 			target_signature=_intent_target(target),
 		)
 		run.actions.append(record)
@@ -3155,6 +3372,12 @@ class JevExecutor:
 			jpeg.write_bytes(base64.b64decode(request.image.jpeg_b64, validate=True))
 			record['request_images'] = {'page-screenshot': jpeg.name}
 		path.write_text(json.dumps(record, ensure_ascii=False, allow_nan=False, default=str), encoding='utf-8')
+
+	def last_step_was_discarded(self) -> bool:
+		if self._source != 'system1' or self.active_run is None or not self.active_run.actions:
+			return False
+		last = self.active_run.actions[-1]
+		return last.step == self.step and last.status == 'discarded'
 
 	async def on_dispatch(self, agent: 'Agent') -> ActionResult | None:
 		record = self.pending_record
@@ -3265,6 +3488,7 @@ class JevExecutor:
 						self._planner_page_action = True
 						self._typed_field = None
 						self._selected_field = None
+						self._last_handback_state = None
 			if (
 				self.settings.reuse_state_after_delegate
 				and executed_names == ['delegate_subgoal']
@@ -3429,6 +3653,7 @@ class JevExecutor:
 		record.url_after = obs.url
 		record.state_after = self._evidence_key if not obs.state_error else None
 		record.progress_after = self._progress_state_key if not obs.state_error else None
+		record.subgoal_progress_after = self._subgoal_progress_key if not obs.state_error else None
 		if record.operation in ('SCROLL_UP', 'SCROLL_DOWN'):
 			effect = state.scroll_effect(previous, obs, target)
 			record.scroll_effect = effect
@@ -3573,14 +3798,25 @@ class JevExecutor:
 					else not (target and _INCREMENT_CONTROL.search(target.name))
 				)
 			):
-				unchanged = state.meaningful_fingerprint(previous) == state.meaningful_fingerprint(obs)
+				page_number_changed = bool(
+					target
+					and _PAGE_NUMBER_CONTROL.search(target.name.strip())
+					and record.subgoal_progress_before is not None
+					and record.subgoal_progress_after is not None
+					and record.subgoal_progress_before != record.subgoal_progress_after
+				)
+				unchanged = not page_number_changed and (
+					state.meaningful_fingerprint(previous) == state.meaningful_fingerprint(obs)
+				)
 				if unchanged and record.status == 'executed_ok':
 					await asyncio.sleep(0.25)
 					fresh = await self._read_viewport_text(self.agent.browser_session)
 					if fresh.get('url'):
-						unchanged = fresh['url'] == obs.url and state.progress_lines(
-							fresh.get('text', '')
-						) == state.progress_lines((summary.jev_viewport or {}).get('text', obs.visible_text))
+						obs_text = (summary.jev_viewport or {}).get('text', obs.visible_text)
+						fresh_text = fresh.get('text', '')
+						unchanged = fresh['url'] == obs.url and state.progress_lines(fresh_text) == state.progress_lines(obs_text)
+						if unchanged and state.subgoal_progress_lines(fresh_text) != state.subgoal_progress_lines(obs_text):
+							run.ambient_numeric_drift = True
 					elif record.scroll_effect is not None:
 						unchanged = False
 				if unchanged and record.scroll_effect is not None:
@@ -3597,6 +3833,17 @@ class JevExecutor:
 			run.no_effect_streak = run.no_effect_streak + 1 if unchanged else 0
 		if self.planner_context is not None and record.executed:
 			self._effects[record.n] = observed_effect(record, self._effect_basis, obs, summary, readback)
+		if record.executed and (
+			record.page_changed is True
+			or (
+				record.progress_before is not None
+				and record.progress_after is not None
+				and record.progress_before != record.progress_after
+			)
+			or record.operation in ('WAIT', 'SCROLL_UP', 'SCROLL_DOWN', 'TYPE_TEXT', 'SELECT')
+		):
+			self._dead_click = None
+			self._dead_click_ttl = 0
 		self._emit_result()
 
 	def _emit_result(self):

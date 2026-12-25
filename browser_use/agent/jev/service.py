@@ -849,7 +849,11 @@ class JevExecutor:
 		):
 			return None
 		record = self.captures.add(
-			None, self.step, {'url': url, 'title': summary.title, 'text': text, 'links': links}, summarize=False
+			None,
+			self.step,
+			{'url': url, 'title': summary.title, 'text': text, 'links': links},
+			summarize=False,
+			observation=self.last_observation,
 		)
 		self.trace.write(
 			'capture',
@@ -1142,7 +1146,7 @@ class JevExecutor:
 			media_stub = self._detect_media_stub(self._routed_observation, page['text'])
 		except Exception as exc:
 			logger.debug('Could not inspect media stub during collect: %s', exc)
-		record = self.captures.add(run.id if run else None, capture_step, page)
+		record = self.captures.add(run.id if run else None, capture_step, page, observation=obs if self.save_current else None)
 		if action is not None and action.operation == 'COLLECT' and action.status == 'dispatched' and action.step == capture_step:
 			action.capture_saved = True
 		if run is not None:

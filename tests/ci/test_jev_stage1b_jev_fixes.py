@@ -381,6 +381,18 @@ def test_iframe_body_field_info_and_literal_resolution_with_auxiliary_iframe():
 	main_body = Candidate(
 		key='101', kind='element', index=101, role='textbox', tag='body', name='iframe body', editable=True, rich_text=True
 	)
+	main_with_aux_content = Candidate(
+		key='108',
+		kind='element',
+		index=108,
+		role='textbox',
+		tag='body',
+		name='iframe body',
+		value='Discuss AI assistant sidebar changes',
+		context={'editor_format': 'plain="AI assistant sidebar"'},
+		editable=True,
+		rich_text=True,
+	)
 	aux_body = Candidate(
 		key='102',
 		kind='element',
@@ -401,6 +413,47 @@ def test_iframe_body_field_info_and_literal_resolution_with_auxiliary_iframe():
 		editable=True,
 		rich_text=True,
 	)
+	aux_cn_body_helper = Candidate(
+		key='106',
+		kind='element',
+		index=106,
+		role='textbox',
+		tag='div',
+		name='AI 正文助手',
+		editable=True,
+		rich_text=True,
+	)
+	aux_sidebar = Candidate(
+		key='107',
+		kind='element',
+		index=107,
+		role='textbox',
+		tag='div',
+		name='sidebar editor',
+		editable=True,
+		rich_text=True,
+	)
+	aux_context_only = Candidate(
+		key='109',
+		kind='element',
+		index=109,
+		role='textbox',
+		tag='div',
+		name='',
+		context={'dialog': '智能写作助手'},
+		editable=True,
+		rich_text=True,
+	)
+	chat_box = Candidate(
+		key='110',
+		kind='element',
+		index=110,
+		role='textbox',
+		tag='div',
+		name='消息',
+		editable=True,
+		rich_text=True,
+	)
 	second_main = Candidate(
 		key='105',
 		kind='element',
@@ -413,11 +466,28 @@ def test_iframe_body_field_info_and_literal_resolution_with_auxiliary_iframe():
 	)
 	plain_subj = Candidate(key='103', kind='element', index=103, role='textbox', tag='input', name='主题', editable=True)
 
-	assert helpers.field_info(main_body).get('rich_text') is True
-	assert 'rich_text' not in helpers.field_info(plain_subj)
+	# 1) TEXT_PROMPT treats rich_text=true as capability (NOT main body identity) and warns against auxiliary/chat widgets
 	assert 'rich_text=true' in prompts.TEXT_PROMPT
+	assert 'is the main email or document body editor' not in prompts.TEXT_PROMPT
+	assert 'auxiliary_editor=true' in prompts.TEXT_PROMPT
+	assert 'chat box' in prompts.TEXT_PROMPT
+	assert 'sidebar' in prompts.TEXT_PROMPT
 
-	# Single primary + auxiliary webai or ai_assistant resolves body to main only
+	# 2) field_info() distinguishes capability (rich_text) from auxiliary_editor without content false positives
+	main_info = helpers.field_info(main_body)
+	assert main_info.get('rich_text') is True and 'auxiliary_editor' not in main_info
+	content_info = helpers.field_info(main_with_aux_content)
+	assert content_info.get('rich_text') is True and 'auxiliary_editor' not in content_info
+	for aux in (aux_body, aux_underscore, aux_cn_body_helper, aux_sidebar, aux_context_only):
+		aux_info = helpers.field_info(aux)
+		assert aux_info.get('rich_text') is True
+		assert aux_info.get('auxiliary_editor') is True
+	chat_info = helpers.field_info(chat_box)
+	assert chat_info.get('rich_text') is True and 'auxiliary_editor' not in chat_info
+	plain_info = helpers.field_info(plain_subj)
+	assert 'rich_text' not in plain_info and 'auxiliary_editor' not in plain_info
+
+	# 3) Single primary + auxiliary (webai, ai_assistant, AI 正文助手, sidebar) resolves body to main only
 	val = decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', main_body, [plain_subj, main_body, aux_body])
 	assert val == '明早九点开会'
 	assert decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', aux_body, [plain_subj, main_body, aux_body]) is None
@@ -425,10 +495,111 @@ def test_iframe_body_field_info_and_literal_resolution_with_auxiliary_iframe():
 		decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', main_body, [plain_subj, main_body, aux_underscore])
 		== '明早九点开会'
 	)
-	# Solo auxiliary editor must NOT receive body auto-fill
+	assert (
+		decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', main_body, [plain_subj, main_body, aux_cn_body_helper])
+		== '明早九点开会'
+	)
+	assert (
+		decision.resolve_input_literal(
+			'主题=会议通知; 正文=明早九点开会', aux_cn_body_helper, [plain_subj, main_body, aux_cn_body_helper]
+		)
+		is None
+	)
+	assert (
+		decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', main_body, [plain_subj, main_body, aux_sidebar])
+		== '明早九点开会'
+	)
+	assert (
+		decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', aux_sidebar, [plain_subj, main_body, aux_sidebar])
+		is None
+	)
+	# Solo auxiliary editor (even when name contains "正文") must NOT receive body auto-fill
 	assert decision.resolve_input_literal('正文=明早九点开会', aux_body, [plain_subj, aux_body]) is None
+	assert decision.resolve_input_literal('正文=明早九点开会', aux_cn_body_helper, [plain_subj, aux_cn_body_helper]) is None
+	assert decision.resolve_input_literal('明早九点开会', aux_body, [aux_body]) is None
+	# Chat box explicitly named "消息" must NOT accept synthetic body auto-fill, while direct "消息=" still resolves
+	assert decision.resolve_input_literal('正文=明早九点开会', chat_box, [chat_box]) is None
+	assert decision.resolve_input_literal('消息=你好', chat_box, [chat_box]) == '你好'
 	# Two primary rich-text editors are ambiguous and must NOT auto-fill body
 	assert decision.resolve_input_literal('正文=明早九点开会', main_body, [plain_subj, main_body, second_main]) is None
+
+
+async def test_text_helper_payload_exposes_auxiliary_editor_and_capability_prompt():
+	import json
+
+	from tests.ci.conftest import create_mock_llm
+
+	main_body = Candidate(
+		key='101', kind='element', index=101, role='textbox', tag='body', name='iframe body', editable=True, rich_text=True
+	)
+	aux_webai = Candidate(
+		key='102',
+		kind='element',
+		index=102,
+		role='textbox',
+		tag='body',
+		name='webaiIframe (iframe body)',
+		editable=True,
+		rich_text=True,
+	)
+	aux_cn = Candidate(
+		key='106',
+		kind='element',
+		index=106,
+		role='textbox',
+		tag='div',
+		name='AI 正文助手',
+		editable=True,
+		rich_text=True,
+	)
+	plain_subj = Candidate(key='103', kind='element', index=103, role='textbox', tag='input', name='主题', editable=True)
+	obs = Observation(
+		step=1,
+		url='https://mail.example.test/compose',
+		title='写信',
+		visible_text='主题 正文 AI 正文助手',
+		fingerprint='fp-mail',
+		scroll={'x': 0, 'y': 0},
+		links=[],
+		tabs=[],
+		can_go_back=False,
+		is_pdf=False,
+		state_error=None,
+		candidates={'TYPE_TEXT': [plain_subj, main_body, aux_webai, aux_cn]},
+	)
+	run = _run('Write email body', 'Body filled')
+	captured: list[tuple[str, str, dict[str, Any]]] = []
+	mock_llm = create_mock_llm(['{"text": null}', '{"text": "明早九点开会"}'])
+
+	async def fake_invoke(role, llm, messages, **kwargs):
+		captured.append((role, str(messages[0].content), json.loads(str(messages[1].content))))
+		return await llm.ainvoke(messages, **kwargs)
+
+	model_helpers = helpers.ModelHelpers(JevSettings(), mock_llm, fake_invoke, 5.0)
+
+	# 1) Auxiliary webaiIframe receives auxiliary_editor=True and honest capability prompt; returns None
+	aux_result = await model_helpers.text('给同事发邮件，正文写：明早九点开会', run, obs, aux_webai, [])
+	assert aux_result is None
+	role1, sys_prompt1, payload1 = captured[0]
+	assert role1 == 'text'
+	assert 'is the main email or document body editor' not in sys_prompt1
+	assert 'auxiliary_editor=true' in sys_prompt1
+	assert payload1['field']['key'] == '102'
+	assert payload1['field']['rich_text'] is True
+	assert payload1['field']['auxiliary_editor'] is True
+	fields_by_key = {f['key']: f for f in payload1['page']['fields']}
+	assert fields_by_key['101'].get('rich_text') is True and 'auxiliary_editor' not in fields_by_key['101']
+	assert fields_by_key['102'].get('rich_text') is True and fields_by_key['102'].get('auxiliary_editor') is True
+	assert fields_by_key['106'].get('rich_text') is True and fields_by_key['106'].get('auxiliary_editor') is True
+	assert 'rich_text' not in fields_by_key['103'] and 'auxiliary_editor' not in fields_by_key['103']
+
+	# 2) Primary iframe body receives rich_text=True with NO auxiliary_editor flag and returns body text
+	main_result = await model_helpers.text('给同事发邮件，正文写：明早九点开会', run, obs, main_body, [])
+	assert main_result == '明早九点开会'
+	_, _, payload2 = captured[1]
+	assert payload2['field']['key'] == '101'
+	assert payload2['field']['rich_text'] is True
+	assert 'auxiliary_editor' not in payload2['field']
 
 
 def test_placeholder_name_source_excluded_from_observed_values():

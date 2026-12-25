@@ -73,6 +73,8 @@ def field_info(field: Candidate) -> dict:
 	info = field.model_dump(include={'key', 'role', 'name', 'value', 'placeholder', 'context'})
 	if field.rich_text:
 		info['rich_text'] = True
+		if decision.is_auxiliary_rich_text_candidate(field):
+			info['auxiliary_editor'] = True
 	return info
 
 

@@ -805,6 +805,73 @@ def _unique_nearby_label(candidate: Candidate, fields: list[Candidate]) -> str |
 	return norm
 
 
+AUX_EDITOR_TOKENS: tuple[str, ...] = (
+	'webai',
+	'aiassistant',
+	'assistant',
+	'copilot',
+	'chatbot',
+	'aichat',
+	'sidebar',
+	'侧边栏',
+	'ai助手',
+	'智能助手',
+	'写作助手',
+	'正文助手',
+	'ai写作',
+)
+_AUX_EDITOR_IGNORED_CONTEXT_KEYS = frozenset({'editor_format', 'offscreen', 'item_position', 'unlabeled'})
+_NON_BODY_RICH_TEXT_TOKENS: tuple[str, ...] = (
+	'消息',
+	'聊天',
+	'私信',
+	'chat',
+	'签名',
+	'signature',
+	'search',
+	'query',
+	'搜索',
+	'检索',
+	'标题',
+	'主题',
+	'title',
+	'subject',
+	'recipient',
+	'收件人',
+)
+
+
+def is_auxiliary_editor_label(text: str | None) -> bool:
+	"""Return True when a normalized editor label, iframe id, or context string marks an auxiliary widget."""
+	if not text:
+		return False
+	norm = re.sub(r'[\s_-]+', '', unicodedata.normalize('NFKC', text).casefold())
+	return any(tok in norm for tok in AUX_EDITOR_TOKENS)
+
+
+def is_auxiliary_rich_text_candidate(candidate: Candidate) -> bool:
+	"""Return True when a rich-text candidate's identity cues mark an auxiliary/sidebar/AI editor."""
+	if not candidate.rich_text:
+		return False
+	cues = (
+		candidate.name,
+		candidate.aria_label,
+		candidate.placeholder,
+		*(val for key, val in candidate.context.items() if key not in _AUX_EDITOR_IGNORED_CONTEXT_KEYS),
+	)
+	return any(is_auxiliary_editor_label(value) for value in cues)
+
+
+def _has_non_body_rich_text_label(raw_name: str, candidate: Candidate) -> bool:
+	for value in (raw_name, candidate.aria_label):
+		if not value:
+			continue
+		norm = _field_label(value)
+		if any(tok in norm for tok in _NON_BODY_RICH_TEXT_TOKENS):
+			return True
+	return False
+
+
 def _candidate_field_labels(candidate: Candidate, fields: list[Candidate]) -> tuple[set[str], set[str]]:
 	"""Return (explicit_labels, hint_labels) so synonyms only inspect field_hint on unambiguous single-field pages."""
 	raw_name = candidate.name
@@ -825,15 +892,13 @@ def _candidate_field_labels(candidate: Candidate, fields: list[Candidate]) -> tu
 	}
 	if nearby := _unique_nearby_label(candidate, fields):
 		explicit.add(nearby)
-	if candidate.rich_text:
-		aux_tokens = ('webai', 'aiassistant', 'copilot', 'chatbot', 'sidebar', 'aichat', 'ai助手')
-
-		def _is_aux_rich_text(field: Candidate) -> bool:
-			norm_id = re.sub(r'[\s_-]+', '', (field.name or '').casefold())
-			return any(tok in norm_id for tok in aux_tokens)
-
-		primary_rich = [f for f in fields if f.rich_text and not _is_aux_rich_text(f)]
-		if len(primary_rich) == 1 and primary_rich[0].key == candidate.key:
+	if candidate.rich_text and not is_auxiliary_rich_text_candidate(candidate):
+		primary_rich = [f for f in fields if f.rich_text and not is_auxiliary_rich_text_candidate(f)]
+		if (
+			len(primary_rich) == 1
+			and primary_rich[0].key == candidate.key
+			and not _has_non_body_rich_text_label(raw_name, candidate)
+		):
 			explicit.add('body')
 	hint_val = candidate.context.get('field_hint')
 	hints = {label} if hint_val and (label := _field_label(hint_val)) else set()
@@ -863,6 +928,8 @@ def resolve_input_literal(
 	skills_enabled: bool = False,
 ) -> str | None:
 	if not inputs or not inputs.strip():
+		return None
+	if is_auxiliary_rich_text_candidate(target):
 		return None
 	# A query parameter is not a field assignment.
 	raw = inputs.strip()

@@ -520,6 +520,14 @@ class ScrollBinding(JevModel):
 	direction: Literal['up', 'down']
 
 
+class ValueBinding(JevModel):
+	field: str
+	value: str | None = None
+	source: Literal['user', 'observed', 'native_control', 'unresolved']
+	evidence_id: str | None = None
+	reason: str | None = None
+
+
 class ScrollObservation(JevModel):
 	target_id: str
 	document: float

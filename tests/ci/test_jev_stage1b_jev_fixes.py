@@ -363,8 +363,8 @@ async def test_focus_click_review_handles_offscreen_candidate_without_keyerror(t
 	}
 	reply = System1Reply(
 		answers={
-			'operation': {'answer': 'CLICK', 'confidence': 0.9, 'probabilities': {'CLICK': 0.9}},
-			'click_target': {'answer': '2', 'confidence': 0.6, 'probabilities': {'2': 0.6, '1': 0.4}},
+			'operation': {'choice': 'CLICK', 'confidence': 0.9, 'probabilities': {'CLICK': 0.9}},
+			'click_target': {'choice': '2', 'confidence': 0.6, 'probabilities': {'2': 0.6, '1': 0.4}},
 		},
 		latency_ms=10,
 		attempts=[],
@@ -391,12 +391,106 @@ def test_iframe_body_field_info_and_literal_resolution_with_auxiliary_iframe():
 		editable=True,
 		rich_text=True,
 	)
+	aux_underscore = Candidate(
+		key='104',
+		kind='element',
+		index=104,
+		role='textbox',
+		tag='body',
+		name='ai_assistant (iframe body)',
+		editable=True,
+		rich_text=True,
+	)
+	second_main = Candidate(
+		key='105',
+		kind='element',
+		index=105,
+		role='textbox',
+		tag='body',
+		name='iframe body',
+		editable=True,
+		rich_text=True,
+	)
 	plain_subj = Candidate(key='103', kind='element', index=103, role='textbox', tag='input', name='主题', editable=True)
 
 	assert helpers.field_info(main_body).get('rich_text') is True
 	assert 'rich_text' not in helpers.field_info(plain_subj)
 	assert 'rich_text=true' in prompts.TEXT_PROMPT
 
+	# Single primary + auxiliary webai or ai_assistant resolves body to main only
 	val = decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', main_body, [plain_subj, main_body, aux_body])
 	assert val == '明早九点开会'
 	assert decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', aux_body, [plain_subj, main_body, aux_body]) is None
+	assert (
+		decision.resolve_input_literal('主题=会议通知; 正文=明早九点开会', main_body, [plain_subj, main_body, aux_underscore])
+		== '明早九点开会'
+	)
+	# Solo auxiliary editor must NOT receive body auto-fill
+	assert decision.resolve_input_literal('正文=明早九点开会', aux_body, [plain_subj, aux_body]) is None
+	# Two primary rich-text editors are ambiguous and must NOT auto-fill body
+	assert decision.resolve_input_literal('正文=明早九点开会', main_body, [plain_subj, main_body, second_main]) is None
+
+
+def test_placeholder_name_source_excluded_from_observed_values():
+	field = Candidate(
+		key='10',
+		kind='element',
+		index=10,
+		role='textbox',
+		tag='input',
+		name='请输入邮箱',
+		placeholder='请输入邮箱',
+		name_source='placeholder',
+		value='draft@example.test',
+		editable=True,
+	)
+	obs = Observation(
+		step=1,
+		url='https://example.test/form',
+		title='Form',
+		viewport_width=1280,
+		viewport_height=720,
+		scroll={},
+		visible_text='',
+		links=[],
+		tabs=[],
+		can_go_back=False,
+		is_pdf=False,
+		state_error=None,
+		fingerprint='fp-ph',
+		candidates={'TYPE_TEXT': [field]},
+	)
+	shared = {'current_subgoal': {'objective': 'Fill'}, 'page': {'scroll': {}}}
+	original = {
+		'operation': {'instructions': '', 'criteria': {'TYPE_TEXT': {'current_targets': ['[10] textbox "请输入邮箱"']}}},
+		'type_text_target': {'instructions': '', 'criteria': {'10': field.criterion()}},
+	}
+	components.compact_questions(shared, original, {}, obs=obs)
+	assert 'observed_values' not in shared['page']
+
+
+def test_foreign_label_aborts_earlier_heading_and_explicit_label_isolates_text():
+	row1 = _make_node('div', node_id=1)
+	heading = _make_node('h3', node_id=2, text='无关大标题')
+	foreign_lbl = _make_node('label', node_id=3, attrs={'for': 'other_input'}, text='别人标签')
+	inp = _make_node('input', node_id=4, attrs={'id': 'my_input', 'type': 'text'})
+	row1.children_nodes = [heading, foreign_lbl, inp]
+	for ch in row1.children_nodes:
+		ch.parent_node = row1
+	label, explicit = state._exclusive_field_label(inp)
+	assert label == '' and explicit is False
+
+	# Sibling container with both matching <label for="x"> and extra non-label hint text isolates only <label> text
+	row2 = _make_node('div', node_id=10)
+	wrap = _make_node('div', node_id=11)
+	match_lbl = _make_node('label', node_id=12, attrs={'for': 'nick'}, text='昵称')
+	extra_span = _make_node('span', node_id=13, text='每月仅可修改一次')
+	wrap.children_nodes = [match_lbl, extra_span]
+	for ch in wrap.children_nodes:
+		ch.parent_node = wrap
+	nick_inp = _make_node('input', node_id=14, attrs={'id': 'nick', 'type': 'text'})
+	row2.children_nodes = [wrap, nick_inp]
+	for ch in row2.children_nodes:
+		ch.parent_node = row2
+	label2, explicit2 = state._exclusive_field_label(nick_inp)
+	assert label2 == '昵称' and explicit2 is True

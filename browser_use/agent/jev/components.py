@@ -372,12 +372,12 @@ def _align_scroll_containers(
 	px_above = int(page_scroll.get('pixels_above') or 0)
 	center_below = int(page_scroll.get('center_pixels_below') or 0)
 	center_above = int(page_scroll.get('center_pixels_above') or 0)
-	multi_containers = len(down_crit) > 1 or len(up_crit) > 1
+	all_keys = list(dict.fromkeys([*down_crit.keys(), *up_crit.keys()]))
+	multi_containers = len(all_keys) > 1
 	center_mismatch = (px_below == 0 and center_below > 0) or (px_above == 0 and center_above > 0)
 	if not (multi_containers or failed_scroll is not None or center_mismatch):
 		return
 	regions_by_key = {r.key: r for r in obs.scroll_regions}
-	all_keys = list(dict.fromkeys([*down_crit.keys(), *up_crit.keys()]))
 	targets_summary: list[dict[str, Any]] = []
 	for key in all_keys:
 		info: dict[str, Any] = {'key': key}
@@ -490,7 +490,11 @@ def compact_questions(
 	items = []
 	seen = set()
 	fields = original.get('type_text_target', {}).get('criteria', {})
-	field_names = {c.key: (c.name or '').strip() for c in obs.candidates.get('TYPE_TEXT', [])} if obs is not None else {}
+	field_names = (
+		{c.key: '' if c.name_source == 'placeholder' else (c.name or '').strip() for c in obs.candidates.get('TYPE_TEXT', [])}
+		if obs is not None
+		else {}
+	)
 	for name, q in questions.items():
 		if not name.endswith('_target'):
 			continue

@@ -1808,9 +1808,9 @@ def _container_control_counts(scope: EnhancedDOMTreeNode) -> tuple[int, int, boo
 	return controls, buttons, not stack
 
 
-def _inspect_label_for_binding(scope: EnhancedDOMTreeNode, target_id: str) -> tuple[bool, bool, bool]:
-	"""Return (has_matching_for, has_foreign_for, complete) for <label for=...> descendants in scope."""
-	has_matching = False
+def _inspect_label_for_binding(scope: EnhancedDOMTreeNode, target_id: str) -> tuple[list[EnhancedDOMTreeNode], bool, bool]:
+	"""Return (matching_labels, has_foreign_for, complete) for <label for=...> descendants in scope."""
+	matching: list[EnhancedDOMTreeNode] = []
 	has_foreign = False
 	stack = [scope]
 	visited = 0
@@ -1824,14 +1824,14 @@ def _inspect_label_for_binding(scope: EnhancedDOMTreeNode, target_id: str) -> tu
 			for_id = (cur.attributes.get('for') or '').strip()
 			if for_id:
 				if target_id and for_id == target_id:
-					has_matching = True
+					matching.append(cur)
 				else:
 					has_foreign = True
 		if cur.children:
 			if len(cur.children) > 40:
-				return has_matching, has_foreign, False
+				return matching, has_foreign, False
 			stack.extend(cur.children)
-	return has_matching, has_foreign, not stack
+	return matching, has_foreign, not stack
 
 
 def _exclusive_field_label(node: EnhancedDOMTreeNode, *, exclude_name: str = '') -> tuple[str, bool]:
@@ -1855,15 +1855,21 @@ def _exclusive_field_label(node: EnhancedDOMTreeNode, *, exclude_name: str = '')
 		for sib in reversed(parent.children[:branch_idx]):
 			if sib.tag_name.lower() not in _FIELD_LABEL_SIBLING_TAGS or sib.has_js_click_listener:
 				continue
-			has_matching_for, has_foreign_for, binding_complete = _inspect_label_for_binding(sib, node_id)
+			matching_labels, has_foreign_for, binding_complete = _inspect_label_for_binding(sib, node_id)
 			if not binding_complete:
-				continue
-			if has_foreign_for and not has_matching_for:
-				continue
-			text = _short(
-				_scope_text(sib, exclude=node, skip_controls=True, skip_foreign_label_for=node_id),
-				80,
-			)
+				return '', False
+			if has_foreign_for and not matching_labels:
+				return '', False
+			if matching_labels:
+				explicit_parts = [
+					part for lbl in matching_labels if (part := _short(_scope_text(lbl, exclude=node, skip_controls=True), 80))
+				]
+				text = _short(' '.join(explicit_parts), 80)
+			else:
+				text = _short(
+					_scope_text(sib, exclude=node, skip_controls=True, skip_foreign_label_for=node_id),
+					80,
+				)
 			if not text:
 				continue
 			cleaned = text.strip(' *:：•·\t\r\n')
@@ -1873,7 +1879,7 @@ def _exclusive_field_label(node: EnhancedDOMTreeNode, *, exclude_name: str = '')
 				continue
 			if norm_exclude and cleaned.casefold() == norm_exclude:
 				continue
-			return text, has_matching_for
+			return text, bool(matching_labels)
 		cur = parent
 	return '', False
 
@@ -2405,6 +2411,7 @@ def _describe_repeated_controls(
 					break
 			if fallback:
 				field.context['nearby_text'] = fallback
+				field.nearby_text_inferred = True
 
 
 def _covers_click(surface: EnhancedDOMTreeNode, clicked: EnhancedDOMTreeNode) -> bool:

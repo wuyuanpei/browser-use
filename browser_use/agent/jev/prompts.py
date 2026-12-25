@@ -2,6 +2,7 @@ import json
 from typing import Any, Literal
 
 from browser_use.agent.jev.decision import input_readback
+from browser_use.agent.jev.planner_options import REVIEW_RULE
 from browser_use.agent.jev.views import DEFAULT_SCREENSHOT_REASON, SubgoalRun
 
 COLLABORATIVE_EXTENSION = """<system1_delegation>
@@ -20,7 +21,7 @@ You can also hand a stage to System1 with delegate_subgoal. System1 is a fast ch
 </system1_delegation>"""
 
 COMPACT_OUTPUT_EXTENSION = """<compact_output>
-Return ONLY the three keys: "thinking", "memory", and "action". Do NOT emit "evaluation_previous_goal" or "next_goal".
+Return ONLY the three keys: "thinking", "memory", and "action". Do NOT emit "evaluation_previous_goal" or "next_goal". Keep "thinking" to 1-2 brief sentences and "reason" to 1 brief sentence without duplicating each other.
 </compact_output>"""
 
 SYSTEM1_VISION_EXTENSION = """<system1_vision>
@@ -182,6 +183,13 @@ def new_text_block(lines: list[str]) -> str:
 	)
 
 
+def handback_header(run: SubgoalRun, *, reference: bool = False) -> str:
+	handback = run.handback
+	assert handback is not None
+	objective = f'see {run.id} in agent_history.' if reference else run.params.objective
+	return f'<system1_handback>\nSubgoal {run.id} stopped: {handback.reason} - {handback.detail}\nObjective: {objective}\n'
+
+
 def render_handback(
 	run: SubgoalRun,
 	repeated_empty: bool,
@@ -192,17 +200,16 @@ def render_handback(
 	candidate_limit_omitted: int = 0,
 	rich_text_format: str | None = None,
 	effects: dict[int, dict[str, Any]] | None = None,
+	include_new_text_on_done: bool | None = None,
 	reminders: list[str] | None = None,
 	execution_feedback: bool = False,
+	review_in_prompt: bool = False,
 ) -> str:
 	handback = run.handback
 	assert handback is not None
 	actions = run.executed_actions
 	lines = [
-		'<system1_handback>',
-		f'Subgoal {run.id} stopped: {handback.reason} - {handback.detail}',
-		f'Objective: {run.params.objective}',
-		f'Completion: {run.params.completion}',
+		handback_header(run) + f'Completion: {run.params.completion}',
 		f'Actions executed in this subgoal ({len(actions)} of {run.max_actions}):' + ('' if actions else ' none.'),
 	]
 	for i, action in enumerate(actions, 1):
@@ -221,8 +228,21 @@ def render_handback(
 				result += f', verified={action.verified}'
 			if action.operation == 'COLLECT':
 				result += f', saved_new={action.capture_saved}'
-			if detail := effects.get(action.n):
-				result += ' observed=' + json.dumps(detail, ensure_ascii=False, separators=(',', ':'))
+			if raw_detail := effects.get(action.n):
+				detail = dict(raw_detail)
+				if action.operation in ('SCROLL_DOWN', 'SCROLL_UP') and i < len(actions):
+					detail.pop('appeared', None)
+				focus = detail.get('focus')
+				if (
+					isinstance(focus, (list, tuple))
+					and len(focus) == 2
+					and focus[0] is None
+					and action.target_label
+					and focus[1] == action.target_label
+				):
+					detail.pop('focus', None)
+				if detail:
+					result += ' observed=' + json.dumps(detail, ensure_ascii=False, separators=(',', ':'))
 		lines.append(f'{i}. {action.operation}{label}{value} -> {result}')
 	if execution_feedback:
 		writes = [(i, action) for i, action in enumerate(actions, 1) if action.operation == 'TYPE_TEXT']
@@ -269,7 +289,8 @@ def render_handback(
 			target_prob = 'n/a' if handback.target_probability is None else f'{handback.target_probability:.2f}'
 			probabilities += f', target p={target_prob}'
 		lines.append(f'Last System1 answer: {handback.operation}{target} ({probabilities}).')
-	if (handback.reason != 'step_done' or effects is not None) and handback.new_text:
+	show_new_text_on_done = (effects is not None) if include_new_text_on_done is None else include_new_text_on_done
+	if (handback.reason != 'step_done' or show_new_text_on_done) and handback.new_text:
 		lines.append(new_text_block(handback.new_text))
 	if candidate_limit_omitted > 0:
 		lines.append(f'Candidate limit omitted {candidate_limit_omitted} visible clickable control(s) on this page.')
@@ -292,27 +313,39 @@ def render_handback(
 			'The last two stages used no actions and returned the same uncertainty on the same page. '
 			'Choose a different observable route or finish with the evidence you have. Changing only the wording cannot change the controls.'
 		)
-	tail.append(
-		'STEP_DONE is only a request. Verify the completion condition against the current browser_state, then write your verification first in the reason of your next action.'
-	)
+	if not review_in_prompt:
+		tail.append(REVIEW_RULE)
 	lines.append('</system1_handback>')
 	return '\n'.join(lines)
 
 
-def finish_answer_prompt(template: str) -> str:
+def finish_answer_prompt(template: str, *, save_current: bool = True) -> str:
 	"""Keep the Planner's completion policy and replace only the response-writing instruction."""
-	return (
-		template.replace(' After you call finish, an answer helper writes the final answer from all saved originals.', '')
-		.replace(
-			'The reason of finish lists the concrete observations. Do not write the final answer yourself; '
-			'the answer helper writes it from the saved pages and the history.',
-			'In finish, keep reason to one short verification. Put the complete response in answer in the user’s language. '
-			'For actions confirm only verified outcomes. For reading, use original observations, deduplicate, preserve '
-			'requested order and exact text for quotations. Copy original URLs or use [[p1.2]] from link_refs. '
-			'If you need separate synthesis, omit answer.',
-		)
-		.replace(
+	url_guidance = (
+		'Copy original URLs or use [[p1.2]] from link_refs.'
+		if save_current
+		else 'Copy original URLs verbatim from observed pages.'
+	)
+	updated = template.replace(
+		' After you call finish, an answer helper writes the final answer from all saved originals.', ''
+	).replace(
+		'The reason of finish lists the concrete observations. Do not write the final answer yourself; '
+		'the answer helper writes it from the saved pages and the history.',
+		'In finish, keep reason to one short verification. Put the complete response in answer in the user’s language. '
+		'For actions confirm only verified outcomes. For reading, use original observations, deduplicate, preserve '
+		f'requested order and exact text for quotations. {url_guidance} '
+		'If you need separate synthesis, omit answer.',
+	)
+	if save_current:
+		return updated.replace(
 			'"reason":"...","unverified_requirements"',
 			'"reason":"...","answer":"...","save_current":true,"unverified_requirements"',
 		)
-	)
+	if '"reason":"...","answer":"..."' not in updated:
+		finish_shape = ' Finish shape: {"action":[{"finish":{"success":true,"reason":"...","answer":"..."}}]}.'
+		base_line = 'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.'
+		if base_line in updated:
+			updated = updated.replace(base_line, base_line + finish_shape, 1)
+		elif 'Output exactly one action.' in updated:
+			updated = updated.replace('Output exactly one action.', 'Output exactly one action.' + finish_shape, 1)
+	return updated

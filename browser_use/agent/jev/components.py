@@ -13,11 +13,15 @@ from browser_use.agent.jev.views import Candidate, Observation, SubgoalRun
 from browser_use.dom.serializer.serializer import ComponentRendering, DOMTreeSerializer
 from browser_use.dom.views import DEFAULT_INCLUDE_ATTRIBUTES, EnhancedDOMTreeNode, SerializedDOMState, SimplifiedNode
 
+_AUTO_ELEMENT_ID_RE = re.compile(r'^el-id-\d+(?:-\d+)*$')
+
 
 @dataclass(frozen=True)
 class InputViews:
 	planner: bool = False
 	jev: bool = False
+	compact_rows: bool = False
+	purify_planner_dom: bool = False
 
 	@classmethod
 	def configured(cls, isolated: bool) -> 'InputViews':
@@ -26,7 +30,19 @@ class InputViews:
 		mode = os.getenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'both')
 		if mode not in ('off', 'planner', 'jev', 'both'):
 			raise ValueError('Invalid BROWSER_USE_JEV_COMPONENT_VIEW')
-		return cls(planner=mode in ('planner', 'both'), jev=mode in ('jev', 'both'))
+		planner = mode in ('planner', 'both')
+		rows = os.getenv('BROWSER_USE_JEV_PLANNER_ROWS', 'on')
+		if rows not in ('off', 'on'):
+			raise ValueError('Invalid BROWSER_USE_JEV_PLANNER_ROWS')
+		purify = os.getenv('BROWSER_USE_JEV_PLANNER_DOM_PURIFY', 'on').strip().lower()
+		if purify not in ('off', 'on'):
+			raise ValueError('Invalid BROWSER_USE_JEV_PLANNER_DOM_PURIFY')
+		return cls(
+			planner=planner,
+			jev=mode in ('jev', 'both'),
+			compact_rows=planner and rows == 'on',
+			purify_planner_dom=planner and purify == 'on',
+		)
 
 
 def _role(node: EnhancedDOMTreeNode) -> str:
@@ -268,6 +284,74 @@ def fit_request(shared: dict, questions: dict, model: str | None, image: bool, l
 	return shared, questions, decision.request_size(shared, questions, model, with_image=image)
 
 
+# Match only complete cell renderings after visibility, attribute filtering and hints.
+# Extra evidence (disabled, new nodes, nested controls, etc.) keeps the ordinary tree.
+_GRID_CELL = re.compile(
+	r'(?P<indent>\t*)<td(?P<role> role=gridcell)? selected=(?P<state>true|false)>\n'
+	r'(?P=indent)\t<div(?: table_row="(?P<div_row>[^"\\\n]+)")? table_column="(?P<column>[^"\\\n]+)">\n'
+	r'(?P=indent)\t\t<span(?: table_row="(?P<span_row>[^"\\\n]+)")? table_column="(?P=column)">'
+	r'(?:\n(?P=indent)\t\t\t(?P<value>[^\t\n<>]+))?'
+)
+_CHOICE_CELL = re.compile(
+	r'(?P<indent>\t*)<td>\n'
+	r'(?P=indent)\t<span table_row="(?P<row>[^"\\\n]+)" table_column="(?P<column>[^"\\\n]+)">\n'
+	r'(?P=indent)\t\t<input type=(?P<kind>radio|checkbox) name=(?P<name>[^\s<>"]+) '
+	r'(?:checked=(?P<first>true|false) value=(?P<value1>[^\s<>"]+)|value=(?P<value2>[^\s<>"]+) checked=(?P<last>true|false)) '
+	r'table_row="(?P=row)" table_column="(?P=column)">'
+)
+
+
+def _compact_row(row: SimplifiedNode, blocks: list[str]) -> str | None:
+	"""Only share the row structure; every column retains its value and explicit state."""
+	if len(blocks) < 3 or len(blocks) != len(row.children):
+		return None
+	grid = _GRID_CELL.fullmatch(blocks[0])
+	offset = 0 if grid else 1
+	if len(blocks) - offset < 3:
+		return None
+	pattern = _GRID_CELL if grid else _CHOICE_CELL
+	columns: dict[str, tuple[str, bool]] = {}
+	header = ''
+	grid_row_label: str | None = None
+	for pos, (node, block) in enumerate(zip(row.children[offset:], blocks[offset:], strict=True)):
+		if node.original_node.tag_name != 'td' or not (cell := pattern.fullmatch(block)):
+			return None
+		attrs = node.original_node.attributes
+		if any(attrs.get(k, '1') != '1' for k in ('rowspan', 'colspan', 'aria-rowspan', 'aria-colspan')):
+			return None
+		column = cell['column']
+		if column in columns:
+			return None
+		if grid:
+			div_row, span_row = cell['div_row'], cell['span_row']
+			if div_row != span_row:
+				return None
+			if div_row is not None:
+				if grid_row_label is None:
+					grid_row_label = div_row
+				elif grid_row_label != div_row:
+					return None
+			elif pos > 0 and grid_row_label is not None:
+				return None
+			current = f'{cell["indent"]}<grid-cells{cell["role"] or ""} fields=[column,text,selected]>'
+			columns[column] = (cell['value'] or '', cell['state'] == 'true')
+		else:
+			current = (
+				f'{cell["indent"]}<choices type={cell["kind"]} name={_quote(cell["name"])} '
+				f'table_row={_quote(cell["row"])} fields=[column,value,checked]>'
+			)
+			columns[column] = (cell['value1'] or cell['value2'], (cell['first'] or cell['last']) == 'true')
+		if header and current != header:
+			return None
+		header = current
+	if grid and grid_row_label is not None:
+		header = header.replace(
+			' fields=[column,text,selected]>', f' table_row={_quote(grid_row_label)} fields=[column,text,selected]>', 1
+		)
+	data = _quote([[column, value, flag] for column, (value, flag) in columns.items()])
+	return '\n'.join([*blocks[:offset], f'{header} {data}'])
+
+
 def planner_dom(
 	dom: SerializedDOMState, attrs: list[str] | None, image_src: bool, hints: ComponentRendering | dict[int, str]
 ) -> str:
@@ -276,15 +360,44 @@ def planner_dom(
 	attributes = DEFAULT_INCLUDE_ATTRIBUTES if attrs is None else attrs
 	rendering = hints if isinstance(hints, ComponentRendering) else ComponentRendering(hints, {})
 	if rendering.covered and 'value' not in attributes:
-		rendering = ComponentRendering(rendering.hints, {}, keep_indices=rendering.keep_indices)
+		rendering = ComponentRendering(
+			rendering.hints,
+			{},
+			keep_indices=rendering.keep_indices,
+			render_row=rendering.render_row,
+			preserve_href=rendering.preserve_href,
+			purify=rendering.purify,
+		)
 	return DOMTreeSerializer.serialize_tree(dom._root, attributes, include_image_src=image_src, component_hints=rendering)
 
 
 def planner_hints(
-	facts: dict[int, dict[str, str]], covered: dict[int, str] | None = None, *, keep_indices: bool = False
+	facts: dict[int, dict[str, str]],
+	covered: dict[int, str] | None = None,
+	*,
+	compact_rows: bool = False,
+	keep_indices: bool = False,
+	preserve_href: bool = False,
+	purify: bool = False,
 ) -> ComponentRendering:
-	hints = {i: ' '.join(f'{name}={_quote(value)}' for name, value in fields.items()) for i, fields in facts.items()}
-	return ComponentRendering(hints, covered or {}, keep_indices=keep_indices)
+	effective_purify = purify and not keep_indices
+	hints: dict[int, str] = {}
+	for i, fields in facts.items():
+		parts = [
+			f'{name}={_quote(value)}'
+			for name, value in fields.items()
+			if not (effective_purify and name == 'field_hint' and _AUTO_ELEMENT_ID_RE.fullmatch(value))
+		]
+		if parts:
+			hints[i] = ' '.join(parts)
+	return ComponentRendering(
+		hints,
+		covered or {},
+		keep_indices=keep_indices,
+		render_row=_compact_row if compact_rows and not keep_indices else None,
+		preserve_href=preserve_href,
+		purify=effective_purify,
+	)
 
 
 def _detail(key: str, detail: dict, ctx: dict, section: str | None) -> str:

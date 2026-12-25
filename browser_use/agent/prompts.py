@@ -47,6 +47,8 @@ class SystemPrompt:
 		jev_execution_feedback: bool = False,
 		jev_formatted_input: bool = False,
 		jev_rich_source: bool = False,
+		jev_skills: bool = False,
+		jev_finish_answer: bool = False,
 	):
 		self.max_actions_per_step = max_actions_per_step
 		self.use_thinking = use_thinking
@@ -121,6 +123,50 @@ class SystemPrompt:
 
 		if override_system_message is None and jev_component_view:
 			prompt = prompt.replace('interactive elements with indices', 'an indented tree of page components')
+		if (
+			override_system_message is None
+			and jev_mode == 'isolated'
+			and use_thinking
+			and not flash_mode
+			and jev_component_view
+			and not jev_compact_output
+		):
+			# Full 7-key AgentOutput (e.g. non-thinking DeepSeek): apply role-distinct in-place
+			# brevity inside <output> and anti-waste rules inside <subgoal_rules> without appending a tail block.
+			prompt = (
+				prompt.replace(
+					'</subgoal_rules>',
+					'- When <browser_state> is untruncated with no error, alignment drift, loading, or conflict, do not delegate a read-only pre-scan or scroll-back re-check solely to verify control states already readable in <browser_state> or tracked in memory.\n'
+					'- System1 cannot write or report prose: never delegate a zero-action "read/summarize/report" stage when the needed text is already visible in <browser_state>, viewport, or saved captures—read directly or call finish.\n'
+					'</subgoal_rules>',
+					1,
+				)
+				.replace(
+					'"thinking": "Your reasoning: what the handback and the page show, which requirements are supported, contradicted or unknown, and what the next stage is."',
+					'"thinking": "<=50 words: decisive routing rationale (handback verdict + why next stage). Never copy lists or page text."',
+					1,
+				)
+				.replace(
+					'"evaluation_previous_goal": "One sentence: did the previous stage succeed, fail, or is it uncertain."',
+					'"evaluation_previous_goal": "<=12 words: succeeded, failed, or uncertain."',
+					1,
+				)
+				.replace(
+					'"memory": "1-3 sentences of progress to remember: stages done, facts found, pages saved."',
+					'"memory": "New delta facts only (<=2 sentences: newly confirmed items, constraints, or saved IDs); do not repeat earlier history."',
+					1,
+				)
+				.replace(
+					'"next_goal": "The next stage in one sentence."',
+					'"next_goal": "<=12 words: the next stage."',
+					1,
+				)
+				.replace(
+					'</output>',
+					'Leave "current_plan_item" and "plan_update" null; keep action "reason" to 1 brief sentence (<=25 words) without repeating "thinking".\n</output>',
+					1,
+				)
+			)
 		if extend_system_message:
 			prompt += f'\n{extend_system_message}'
 		if override_system_message is None and jev_mode is not None and jev_screenshot_policy == 'smart':
@@ -131,6 +177,14 @@ class SystemPrompt:
 			from browser_use.agent.jev.prompts import COMPACT_OUTPUT_EXTENSION
 
 			prompt += f'\n{COMPACT_OUTPUT_EXTENSION}'
+		if override_system_message is None and jev_mode == 'isolated' and jev_finish_answer:
+			from browser_use.agent.jev.prompts import finish_answer_prompt
+
+			prompt = finish_answer_prompt(prompt, save_current=jev_save_current)
+		if override_system_message is None and jev_mode == 'isolated' and jev_skills:
+			from browser_use.agent.jev.skill_runtime import planner_prompt
+
+			prompt = planner_prompt(prompt)
 
 		self.system_message = SystemMessage(content=prompt, cache=True)
 
@@ -217,6 +271,7 @@ class AgentMessagePrompt:
 		plan_description: str | None = None,
 		include_image_src: bool = True,
 		component_hints: 'ComponentRendering | None' = None,
+		calendar_first: bool = False,
 	):
 		self.browser_state: BrowserStateSummary = browser_state_summary
 		self.file_system: FileSystem | None = file_system
@@ -226,6 +281,7 @@ class AgentMessagePrompt:
 		self.include_attributes = include_attributes
 		self.include_image_src = include_image_src
 		self.component_hints = component_hints
+		self.calendar_first = calendar_first
 		self.step_info = step_info
 		self.page_filtered_actions: str | None = page_filtered_actions
 		self.max_clickable_elements_length: int = max_clickable_elements_length
@@ -465,21 +521,28 @@ Available tabs:
 	def _get_user_request_description(self) -> str:
 		return f'<user_request>\n{self.task}\n</user_request>\n\n'
 
-	def _get_step_meta_description(self) -> str:
-		# Per-step varying metadata (step counter, wall-clock date). Kept out of <agent_state> so it
-		# lives at the tail of the user message — anything before this block can in principle be
-		# treated as the cacheable prefix.
-		if self.step_info:
-			step_info_description = f'Step{self.step_info.step_number + 1} maximum:{self.step_info.max_steps}\n'
-		else:
-			step_info_description = ''
+	def _calendar_description(self) -> str:
 		today = datetime.now().date()
 		weekdays = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
 		calendar = [f'today {today.isoformat()} {weekdays[today.weekday()]}']
 		for offset in range(1, 8):
 			day = today + timedelta(days=offset)
 			calendar.append(f'+{offset}d {day.isoformat()} {weekdays[day.weekday()]}')
-		step_info_description += f'Today:{today.isoformat()}\nCalendar: {"; ".join(calendar)}'
+		return f'Today:{today.isoformat()}\nCalendar: {"; ".join(calendar)}'
+
+	def _get_step_meta_description(self, *, include_calendar: bool = True) -> str:
+		# Per-step varying metadata (step counter, wall-clock date). Kept out of <agent_state> so it
+		# lives at the tail of the user message — anything before this block can in principle be
+		# treated as the cacheable prefix.
+		if not include_calendar:
+			if not self.step_info:
+				return ''
+			return f'<step_info>Step{self.step_info.step_number + 1} maximum:{self.step_info.max_steps}</step_info>\n'
+		if self.step_info:
+			step_info_description = f'Step{self.step_info.step_number + 1} maximum:{self.step_info.max_steps}\n'
+		else:
+			step_info_description = ''
+		step_info_description += self._calendar_description()
 		return f'<step_info>{step_info_description}</step_info>\n'
 
 	def _resize_screenshot(self, screenshot_b64: str) -> str:
@@ -521,6 +584,9 @@ Available tabs:
 
 		# Build complete state description
 		request = self._get_user_request_description()
+		move_calendar = self.calendar_first or render_state is not None
+		if move_calendar:
+			request += self._calendar_description() + '\n'
 		agent_state = '<agent_state>\n' + self._get_agent_state_description().strip('\n') + '\n</agent_state>\n'
 		browser_state = '<browser_state>\n' + self._get_browser_state_description().strip('\n') + '\n</browser_state>\n'
 		if render_state is not None:
@@ -544,7 +610,7 @@ Available tabs:
 
 		# Per-step varying metadata (step counter, date) lives at the tail of the message so that
 		# everything above can in principle be treated as a cacheable prefix.
-		state_description += self._get_step_meta_description()
+		state_description += self._get_step_meta_description(include_calendar=not move_calendar)
 
 		# Sanitize surrogates from all text content
 		state_description = sanitize_surrogates(state_description)

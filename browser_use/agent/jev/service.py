@@ -629,14 +629,18 @@ class JevExecutor:
 		self._no_progress_runs = 0
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state = None
+		self._date_inputs.clear()
+		self._vision_disabled = None
+		self._vision_succeeded_once = False
+		self.finish_only = False
+		if self.active_run:
+			self.active_run.status = 'handed_back'
 		for task in self._summary_tasks:
 			if not task.done():
 				task.cancel()
 		self._summary_tasks.clear()
 		if not self._closed:
 			return
-		if self.active_run:
-			self.active_run.status = 'handed_back'
 		self._handback_message = None
 		self.last_observation = None
 		self._routed_observation = None
@@ -762,7 +766,7 @@ class JevExecutor:
 			save_error = self._retain_viewport() if save_requested else None
 			if save_error and not self.finish_recovery:
 				return ActionResult(error=save_error)
-			capture_count = len(self.captures.records) - self._capture_start()
+			capture_count = len(self.captures.records) - self._first_capture
 			prior_failure = self._failed_finish_basis
 			reviewing = self.finish_recovery and (save_error is not None or prior_failure is not None)
 			success = params.success
@@ -803,7 +807,7 @@ class JevExecutor:
 				reason += '\nUnverified requirements: ' + '; '.join(params.unverified_requirements)
 			elif (
 				success
-				and len(self.captures.records) > self._capture_start()
+				and len(self.captures.records) > self._first_capture
 				and params.unverified_requirements is None
 				and self.gate.evaluate('completion', True, 'Planner omitted the unverified requirements list.', self.step)
 			):
@@ -2035,7 +2039,7 @@ class JevExecutor:
 			if text is None:
 				try:
 					text = await self.helpers.text(
-						self.agent.task, run, obs, target, [a for a in self.task_actions if a.executed]
+						self.agent.task, run, obs, target, [a for a in self._task_scoped_actions() if a.executed]
 					)
 				except Exception:
 					text = None
@@ -2127,7 +2131,7 @@ class JevExecutor:
 		error = None
 		try:
 			review = await self.helpers.authorize(
-				self.agent.task, run, obs, proposed, [a for a in self.task_actions if a.executed]
+				self.agent.task, run, obs, proposed, [a for a in self._task_scoped_actions() if a.executed]
 			)
 			allowed, reason = review.authorized, review.reason
 		except Exception as exc:
@@ -2211,7 +2215,7 @@ class JevExecutor:
 			obs,
 			run,
 			task,
-			self.task_actions,
+			self._task_scoped_actions(),
 			research,
 			vision=(str(uuid4()), image) if image else None,
 			execution_effects=self._effects if self.execution_feedback else None,

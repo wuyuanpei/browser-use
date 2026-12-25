@@ -36,6 +36,7 @@ async def test_skills_with_outline_experiment_preserves_numeric_indices(monkeypa
 	ex = agent._jev
 	assert ex is not None and ex.skills is not None and ex.planner_context is not None
 	node = _make_node('button', node_id=1)
+	nodes: Any = {i: SimpleNamespace(tag_name='button', ax_node=None) for i in range(1, 16)}
 	summary = cast(
 		Any,
 		SimpleNamespace(
@@ -43,24 +44,28 @@ async def test_skills_with_outline_experiment_preserves_numeric_indices(monkeypa
 			state_error=None,
 			jev_alignment_drift=None,
 			jev_viewport={'target_id': 'target-1', 'document': 1000.0, 'url': 'https://example.test/page', 'links': []},
-			dom_state=SerializedDOMState(None, {1: node}),
+			dom_state=SerializedDOMState(None, nodes),
 		),
 	)
 	ex._routed_observation = summary
 	ex._routed_target = (ex.step, 'target-1')
 	ex.planner_context.page = ('https://example.test/page', 'Submit')
-	browser_state = (
-		'<browser_state>\n'
-		'Interactive elements:\n'
-		'[1]<button type="button" class="primary-action-button-with-extra-attrs">Submit</button>\n'
-		'</browser_state>\n'
+	rows = '\n'.join(f'[{i}]<button type="button" />' for i in range(1, 16))
+	browser_state = f'<browser_state>\nInteractive elements:\n{rows}\n</browser_state>\n'
+	# Confirm planner_outline would otherwise rewrite these valid BU self-closing rows when skills are off.
+	from browser_use.agent.jev.snapshot import PageFrame, planner_outline
+
+	outlined = planner_outline(
+		PageFrame(browser_state, 'Submit', ('target-1', 1000.0, 'https://example.test/page')),
+		nodes,
 	)
+	assert 'Interactive outline' in outlined.browser_state
 	body = ex.render_planner_state(
 		request='Click the button',
 		agent_state='',
 		browser_state=browser_state,
 	)
-	assert '[1]<button' in body
+	assert '[1]button' in body or '[1]<button' in body
 	assert 'Interactive outline' not in body
 	await ex.aclose()
 
@@ -69,14 +74,24 @@ def test_parse_skill_picks_and_opening_do_not_widen_invalid_sections_to_whole_sk
 	store = create_builtin_skill_store()
 	first = next((s for s in store.catalog() if s.sections), None)
 	assert first is not None
-	# Invalid out-of-range section number must not silently drop sections=[] and load the whole skill.
+	# Invalid out-of-range list AND non-list scalar sections must never silently widen to whole-skill [].
 	assert parse_skill_picks([{'name': first.name, 'sections': [999]}], store) == []
-	# Opening model validator must keep non-empty invalid sections non-empty ([0]).
+	assert parse_skill_picks([{'name': first.name, 'sections': 999}], store) == []
+	assert parse_skill_picks([{'name': first.name, 'sections': '999'}], store) == []
+	# Opening model validator must keep invalid list or scalar sections non-empty ([0]).
 	parsed = Opening.model_validate({'decision': True, 'skills': [{'name': first.name, 'sections': ['bogus']}]})
 	assert parsed.skills is not None and parsed.skills[0].sections == [0]
-	# SkillSession.opening must NOT trigger keyword fallback when a known skill had all-invalid sections.
+	parsed_scalar = Opening.model_validate({'decision': True, 'skills': [{'name': first.name, 'sections': 999}]})
+	assert parsed_scalar.skills is not None and parsed_scalar.skills[0].sections == [0]
+	# SkillSession.opening must NOT trigger keyword fallback even when the known skill is past index 3.
 	session = SkillSession(store)
-	body = session.opening('write a rich text article', 'https://example.test/', [{'name': first.name, 'sections': [999]}])
+	picks_past_limit = [
+		{'name': 'unknown_a', 'sections': [1]},
+		{'name': 'unknown_b', 'sections': [1]},
+		{'name': 'unknown_c', 'sections': [1]},
+		{'name': first.name, 'sections': [999]},
+	]
+	body = session.opening('write a rich text article', 'https://example.test/', picks_past_limit)
 	assert body == ''
 	assert session.last_opening_used_fallback is False
 
@@ -108,6 +123,75 @@ async def test_on_new_task_aligned_resets_capture_deduplication_consistently(tmp
 	obs = observation(page['url'], page['text'])
 	research = ex.captures.research_state(obs, 'sg2', first_capture=ex._first_capture)
 	assert research is not None and research['collect_available'] is True
+	# Vision disable & date inputs reset on new task even when backend was not closed.
+	ex._vision_disabled = {'reason': 'rejected'}
+	ex._vision_succeeded_once = True
+	ex._date_inputs[(None, 1)] = cast(Any, object())
+	ex.on_new_task()
+	assert ex._vision_disabled is None
+	assert ex._vision_succeeded_once is False
+	assert ex._date_inputs == {}
+	await ex.aclose()
+
+
+async def test_legacy_new_task_completion_gate_ignores_previous_task_captures(tmp_path):
+	from browser_use.agent.jev.views import JevChecks
+
+	agent = make_agent(
+		'Task A',
+		[],
+		JevSettings(
+			jev_api_key='test',
+			context_mode='legacy',
+			checks=JevChecks(completion='enforce'),
+			trace_path=tmp_path / 'trace.jsonl',
+		),
+	)
+	ex = agent._jev
+	assert ex is not None
+	ex.captures.add('sg1', 1, {'url': 'https://example.test/a', 'title': 'A', 'text': 'Saved in Task A', 'links': []})
+	ex.on_new_task()
+	# Task B captures nothing; finish(success=True) without unverified_requirements must still pass completion gate.
+	result = await agent.tools.registry.execute_action('finish', {'success': True, 'reason': 'Task B verified'})
+	assert result.success is True
+	await ex.aclose()
+
+
+async def test_aligned_new_task_scopes_task_actions_for_system1_state(tmp_path):
+	from browser_use.agent.jev.views import ActionRecord, DelegateSubgoalParams, SubgoalRun
+
+	agent = make_agent('Task A', [], JevSettings(jev_api_key='test', context_mode='aligned', trace_path=tmp_path / 'trace.jsonl'))
+	ex = agent._jev
+	assert ex is not None
+	ex.task_actions.append(
+		ActionRecord(
+			n=1,
+			step=1,
+			run_id='sg1',
+			operation='TYPE_TEXT',
+			target_label='input "Old"',
+			text='old-secret-task-a',
+			bu_action={'input': {'index': 1, 'text': 'old-secret-task-a'}},
+			fingerprint_before='fp-1',
+			url_before='https://example.test/a',
+			status='executed_ok',
+		)
+	)
+	ex.on_new_task()
+	assert ex._task_scoped_actions() == []
+	obs = observation('https://example.test/b', 'Task B body')
+	run = SubgoalRun(
+		id='sg2',
+		params=DelegateSubgoalParams(objective='Do B', completion='Done B', reason='r'),
+		identity='id-sg2',
+		max_actions=10,
+		started_step=2,
+		start_url='https://example.test/b',
+		start_site='example.test',
+	)
+	req = ex._system1_request(run, obs, 'Task B', {'click'}, ['STEP_DONE'], None, None, {}, {'before': 0}, None)
+	assert req.state.get('task_actions', []) == []
+	assert 'old-secret-task-a' not in str(req.state)
 	await ex.aclose()
 
 

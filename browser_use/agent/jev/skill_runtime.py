@@ -49,12 +49,15 @@ class Opening(BaseModel):
 			obj = item if isinstance(item, dict) else {'name': item}
 			name = obj.get('name')
 			parts = obj.get('sections')
-			if isinstance(parts, list):
+			if parts is None:
+				sections = []
+			elif isinstance(parts, list):
 				cleaned_parts = [int(n) for n in parts if str(n).isascii() and str(n).isdigit() and len(str(n)) < 6]
 				# Keep non-empty invalid section requests non-empty ([0]) so they never silently widen to whole-skill [].
 				sections = cleaned_parts if cleaned_parts or not parts else [0]
 			else:
-				sections = []
+				# Non-list scalar/object sections are invalid; keep [0] so they never silently widen to whole-skill [].
+				sections = [0]
 			items.append(
 				{
 					'name': name if isinstance(name, str) else '',

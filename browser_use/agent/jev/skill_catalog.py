@@ -694,6 +694,8 @@ def parse_skill_picks(raw: object, store: SkillStore) -> list[SkillPick] | None:
 		pick = SkillPick(name=skill.name)
 		count = sum(1 for section in skill.sections if section.title)
 		wanted = record.get('sections')
+		if wanted is not None and not isinstance(wanted, list):
+			continue
 		if isinstance(wanted, list):
 			for raw_sec in wanted:
 				index = _to_section_index(raw_sec)
@@ -807,7 +809,7 @@ class SkillSession:
 	def _has_known_skill_pick(self, picks: object) -> bool:
 		if not isinstance(picks, list):
 			return False
-		for item in picks[:MAX_SKILL_PICKS]:
+		for item in picks:
 			if isinstance(item, SkillPick):
 				raw_name: object = item.name
 			elif isinstance(item, str):

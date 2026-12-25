@@ -64,11 +64,47 @@ def _candidate_name(label: str) -> str:
 	return label
 
 
+# Compact details store the element name and string context as JSON strings.
+# Match whole quoted values so text inside a label cannot become another field.
+_QUOTED = re.compile(r'(?:^| )(?:(\w+)=)?("(?:[^"\\]|\\.)*")(?= |$)')
+
+
+def _compact_candidate(key: str, text: str, section: str | None) -> dict[str, Any]:
+	if key == 'page' or key.startswith('tab:'):
+		return {'element': text, 'role': 'page' if key == 'page' else 'tab'}
+	if key.startswith('__'):
+		return {'element': text}
+	role, _, fields = text.partition(' ')
+	name = '""'
+	context = {}
+	for match in _QUOTED.finditer(fields):
+		field, quoted = match.groups()
+		if not field:
+			if match.start() == 0:
+				name = quoted
+			continue
+		if field in ('placeholder', 'hint', 'value'):
+			continue
+		try:
+			value = json.loads(quoted)
+		except ValueError:
+			continue
+		if field == 'col' and 'row' in context:
+			context['table_row'] = context.pop('row')
+			field = 'table_column'
+		if field == 'section' and value == '@' and section:
+			value = section
+		context[field] = value
+	return {'element': f'[{key}] {role} {name}', 'role': role, 'context': context}
+
+
 def _candidate(
-	key: str, criteria: dict[str, Any], probability: float | None, details: dict[str, dict[str, Any]]
+	key: str, criteria: dict[str, Any], probability: float | None, details: dict[str, dict[str, Any]], section: str | None = None
 ) -> dict[str, Any]:
 	criterion = criteria.get(key, {})
-	if not isinstance(criterion, dict):
+	if isinstance(criterion, str):
+		criterion = _compact_candidate(key, criterion, section)
+	elif not isinstance(criterion, dict):
 		criterion = {'element': str(criterion)}
 	label = criterion.get('element') or ''
 	detail = details.get(key, {})
@@ -150,7 +186,9 @@ def decision_rows(folder: Path) -> list[DecisionRow]:
 		call_id = call_ids.get(line)
 		call = calls.get(call_id, {}) if call_id is not None else {}
 		reply = event.get('answers') or (call.get('response') or {}).get('answers') or {}
-		questions = (call.get('request') or {}).get('questions') or {}
+		request = call.get('request') or {}
+		questions = request.get('questions') or {}
+		section = ((request.get('state') or {}).get('page') or {}).get('section=@')
 		op_answer = reply.get('operation') or {}
 		operation = event.get('operation') or op_answer.get('choice')
 		target_question = operation.lower() + '_target' if isinstance(operation, str) else ''
@@ -160,14 +198,16 @@ def decision_rows(folder: Path) -> list[DecisionRow]:
 		snapshot = details.get((subgoal, step, event.get('decision_attempt'), event.get('observation_fingerprint')), {})
 		by_question = {
 			name: [
-				_candidate(key, (questions.get(name) or {}).get('criteria') or {}, score, snapshot)
+				_candidate(key, (questions.get(name) or {}).get('criteria') or {}, score, snapshot, section)
 				for key, score in sorted(answer['probabilities'].items(), key=lambda item: -item[1])[:5]
 			]
 			for name, answer in reply.items()
 			if name.endswith('_target') and isinstance(answer, dict) and isinstance(answer.get('probabilities'), dict)
 		}
 		target_key = event.get('target_key') or target_answer.get('choice')
-		target = _candidate(target_key, criteria, probabilities.get(target_key), snapshot) if target_key is not None else None
+		target = (
+			_candidate(target_key, criteria, probabilities.get(target_key), snapshot, section) if target_key is not None else None
+		)
 		if target is not None and not target['name'] and event.get('target_label'):
 			target['name'] = _candidate_name(event['target_label'])
 		action_line, action = actions.get((subgoal, step), (None, {})) if event.get('outcome') == 'execute' else (None, {})

@@ -617,6 +617,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				model_name=self.llm.model,
 				jev_mode=active_jev.mode if active_jev is not None and active_jev.mode != 'off' else None,
 				jev_screenshot_policy=active_jev.screenshot_policy if active_jev is not None else 'off',
+				jev_component_view=self._jev is not None and self._jev.input_views.planner,
 				jev_save_current=self._jev is not None and self._jev.save_current,
 				jev_execution_feedback=self._jev is not None and self._jev.execution_feedback,
 				jev_formatted_input=self._jev is not None and self._jev.formatted_input,
@@ -1359,6 +1360,10 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				self._message_manager._add_context_message(message)
 		if pending_state_kwargs := getattr(self, '_pending_state_message_kwargs', None):
 			self._pending_state_message_kwargs = None
+			if self._jev is not None and self._jev.input_views.planner:
+				from browser_use.agent.jev.components import planner_hints
+
+				pending_state_kwargs['component_hints'] = planner_hints(self._jev.component_facts, self._jev.covered_fields)
 			if self._jev is not None and self._jev.planner_context is not None:
 				pending_state_kwargs['render_state'] = self._jev.render_planner_state
 			self._message_manager.create_state_messages(**pending_state_kwargs)

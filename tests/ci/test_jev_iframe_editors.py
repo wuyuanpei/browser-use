@@ -333,10 +333,8 @@ async def test_candidate_audit_reports_visible_labels_once(jev_browser, httpserv
 		[omitted] = events[0]['omitted']
 		assert omitted['operation'] == 'CLICK' and omitted['reason'] == 'candidate_limit'
 		assert omitted['label'] in {'Ordinary button', 'Another button'}
-		assert all(
-			omitted['label'] not in choice['element']
-			for choice in fake.requests[0]['questions']['click_target']['criteria'].values()
-		)
+		choices = fake.requests[0]['questions']['click_target']['criteria']
+		assert all(omitted['label'] not in FakeJev.field(k, v, 'element') for k, v in choices.items())
 	else:
 		assert events == []
 

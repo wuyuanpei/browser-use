@@ -13,6 +13,7 @@ from browser_use.utils import is_new_tab_page, sanitize_surrogates
 if TYPE_CHECKING:
 	from browser_use.agent.views import AgentStepInfo
 	from browser_use.browser.views import BrowserStateSummary
+	from browser_use.dom.serializer.serializer import ComponentRendering
 	from browser_use.filesystem.file_system import FileSystem
 
 
@@ -41,6 +42,7 @@ class SystemPrompt:
 		jev_mode: Literal['isolated', 'collaborative'] | None = None,
 		jev_screenshot_policy: Literal['off', 'always', 'smart'] = 'off',
 		jev_compact_output: bool = False,
+		jev_component_view: bool = False,
 		jev_save_current: bool = False,
 		jev_execution_feedback: bool = False,
 		jev_formatted_input: bool = False,
@@ -117,6 +119,8 @@ class SystemPrompt:
 
 				prompt += f'\n{COLLABORATIVE_EXTENSION}'
 
+		if override_system_message is None and jev_component_view:
+			prompt = prompt.replace('interactive elements with indices', 'an indented tree of page components')
 		if extend_system_message:
 			prompt += f'\n{extend_system_message}'
 		if override_system_message is None and jev_mode is not None and jev_screenshot_policy == 'smart':
@@ -212,6 +216,7 @@ class AgentMessagePrompt:
 		unavailable_skills_info: str | None = None,
 		plan_description: str | None = None,
 		include_image_src: bool = True,
+		component_hints: 'ComponentRendering | None' = None,
 	):
 		self.browser_state: BrowserStateSummary = browser_state_summary
 		self.file_system: FileSystem | None = file_system
@@ -220,6 +225,7 @@ class AgentMessagePrompt:
 		self.task: str | None = task
 		self.include_attributes = include_attributes
 		self.include_image_src = include_image_src
+		self.component_hints = component_hints
 		self.step_info = step_info
 		self.page_filtered_actions: str | None = page_filtered_actions
 		self.max_clickable_elements_length: int = max_clickable_elements_length
@@ -337,10 +343,17 @@ class AgentMessagePrompt:
 		stats_text += f', {page_stats["total_elements"]} total elements'
 		stats_text += '</page_stats>\n'
 
-		elements_text = self.browser_state.dom_state.llm_representation(
-			include_attributes=self.include_attributes,
-			include_image_src=self.include_image_src,
-		)
+		if self.component_hints is not None:
+			from browser_use.agent.jev.components import planner_dom
+
+			elements_text = planner_dom(
+				self.browser_state.dom_state, self.include_attributes, self.include_image_src, self.component_hints
+			)
+		else:
+			elements_text = self.browser_state.dom_state.llm_representation(
+				include_attributes=self.include_attributes,
+				include_image_src=self.include_image_src,
+			)
 
 		if len(elements_text) > self.max_clickable_elements_length:
 			elements_text = elements_text[: self.max_clickable_elements_length]

@@ -47,6 +47,9 @@ def test_compact_rows_preserve_offscreen_and_viewport_evidence():
 	rows = result.text.split('<browser_state>\n')[1].split('\n</browser_state>')[0]
 	assert re.sub(r'^(\t*\*?\[\d+\])([a-zA-Z].*)$', r'\1<\2 />', rows, flags=re.MULTILINE) == BROWSER
 	assert render_snapshot(replace(PAGE, browser_state=f'<browser_state>\n{BROWSER}\n</browser_state>'), None) == result
+	trailing = render_snapshot(replace(PAGE, browser_state=f'<browser_state>\n{BROWSER}\n</browser_state>\n'), None)
+	assert trailing == result
+	assert trailing.text.count('<browser_state>') == 1 and trailing.text.count('</browser_state>') == 1
 
 
 def test_ambiguous_page_text_is_not_rewritten():

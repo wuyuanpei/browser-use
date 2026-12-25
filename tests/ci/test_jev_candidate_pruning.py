@@ -101,6 +101,7 @@ async def test_pruning_verifies_shadow_identity_and_all_five_points(jev_browser,
 
 
 async def test_dense_policy_preserves_pr5_off_wire_and_prunes_visual_policies(jev_browser, httpserver, tmp_path, monkeypatch):
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'off')
 	fixture = Path(__file__).resolve().parents[2] / 'browser_use/benchmark/static/fixture.html'
 	httpserver.expect_request('/fixture.html').respond_with_data(fixture.read_bytes(), content_type='text/html; charset=utf-8')
 	await jev_browser.navigate_to(httpserver.url_for('/fixture.html') + '?scenario=dense')

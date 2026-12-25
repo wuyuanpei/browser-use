@@ -145,10 +145,16 @@ def _safe_href(raw: str | None) -> str | None:
 		return None
 	try:
 		parsed = urlsplit(cleaned)
+		port = parsed.port
 	except ValueError:
 		return None
-	if parsed.scheme.lower() in {'http', 'https', 'mailto'}:
-		return cleaned
+	if port is not None and port == 0:
+		return None
+	scheme = parsed.scheme.lower()
+	if scheme in {'http', 'https'}:
+		return cleaned if parsed.hostname else None
+	if scheme == 'mailto':
+		return cleaned if parsed.path.strip() else None
 	return None
 
 
@@ -237,10 +243,16 @@ class SanitizedHtml:
 	plain_text: str
 	is_plain_text: bool
 	has_block_markup: bool
+	starts_with_block: bool = False
+	block_lines: list[str] = field(default_factory=list)
 	runs: list[ExpectedRun] = field(default_factory=list)
 	ul_items: list[str] = field(default_factory=list)
 	ol_items: list[str] = field(default_factory=list)
+	ul_lists: list[list[str]] = field(default_factory=list)
+	ol_lists: list[list[str]] = field(default_factory=list)
 	table_cells: list[str] = field(default_factory=list)
+	table_rows: list[list[str]] = field(default_factory=list)
+	tables: list[list[list[str]]] = field(default_factory=list)
 
 
 class _WhitelistSanitizer(HTMLParser):
@@ -253,13 +265,35 @@ class _WhitelistSanitizer(HTMLParser):
 		self.runs: list[ExpectedRun] = []
 		self.ul_items: list[str] = []
 		self.ol_items: list[str] = []
+		self.ul_lists: list[list[str]] = []
+		self.ol_lists: list[list[str]] = []
 		self.table_cells: list[str] = []
+		self.table_rows: list[list[str]] = []
+		self.tables: list[list[list[str]]] = []
 		self._li_stack: list[tuple[str, list[str]]] = []
+		self._list_stack: list[tuple[str, list[str]]] = []
 		self._cell_stack: list[list[str]] = []
+		self._row_stack: list[list[str]] = []
+		self._table_stack: list[list[list[str]]] = []
 		self.has_block_markup: bool = False
+		self.starts_with_block: bool = False
+		self._saw_leading_token: bool = False
+		self.block_lines: list[str] = []
+		self._cur_block_parts: list[str] = []
 		self.saw_allowed_tag: bool = False
 		self._last_ended_space: bool = False
 		self._run_break: bool = False
+
+	def _flush_block_line(self) -> None:
+		if not self._cur_block_parts:
+			return
+		line = ' '.join(''.join(self._cur_block_parts).split())
+		self._cur_block_parts.clear()
+		if line:
+			self.block_lines.append(line)
+
+	def _in_pre(self) -> bool:
+		return any(tag == 'pre' for tag, _ in self.tag_stack)
 
 	def _active_style(self) -> dict[str, Any]:
 		acc: dict[str, Any] = {
@@ -275,7 +309,7 @@ class _WhitelistSanitizer(HTMLParser):
 		}
 		for _, delta in self.tag_stack:
 			for k, v in delta.items():
-				if v is not None and v is not False:
+				if v is not None:
 					acc[k] = v
 		return acc
 
@@ -299,8 +333,16 @@ class _WhitelistSanitizer(HTMLParser):
 		if tag not in VOID_TAGS and len(self.tag_stack) >= 64:
 			return
 		self.saw_allowed_tag = True
+		if not self._saw_leading_token and tag in (BLOCK_TAGS | {'br'}):
+			self.starts_with_block = True
+			self._saw_leading_token = True
 		if tag in BLOCK_TAGS:
 			self.has_block_markup = True
+			self._flush_block_line()
+		elif tag == 'br':
+			self._flush_block_line()
+		elif tag in {'td', 'th'} and self._cur_block_parts:
+			self._cur_block_parts.append(' ')
 		if tag in (BLOCK_TAGS | {'td', 'th', 'br'}):
 			self._run_break = True
 		attr_map = {k.lower(): v for k, v in attrs if k}
@@ -347,14 +389,21 @@ class _WhitelistSanitizer(HTMLParser):
 			fw = styles.get('font-weight', '').lower()
 			if fw in {'bold', 'bolder'} or (fw.isdigit() and int(fw) >= 600):
 				delta['bold'] = True
+			elif fw in {'normal', 'lighter'} or (fw.isdigit() and int(fw) < 600):
+				delta['bold'] = False
 			fs = styles.get('font-style', '').lower()
 			if fs in {'italic', 'oblique'}:
 				delta['italic'] = True
+			elif fs == 'normal':
+				delta['italic'] = False
 			td = styles.get('text-decoration', '').lower()
 			if 'underline' in td:
 				delta['underline'] = True
 			if 'line-through' in td:
 				delta['strike'] = True
+			if td == 'none':
+				delta['underline'] = False
+				delta['strike'] = False
 
 		attr_suffix = (' ' + ' '.join(clean_attrs)) if clean_attrs else ''
 		self.out.append(f'<{tag}{attr_suffix}>')
@@ -362,11 +411,55 @@ class _WhitelistSanitizer(HTMLParser):
 			self.plain_parts.append('\n')
 			return
 		self.tag_stack.append((tag, delta))
-		if tag == 'li':
+		if tag in {'ul', 'ol'}:
+			self._list_stack.append((tag, []))
+		elif tag == 'li':
 			kind = self._current_list_kind() or 'ul'
 			self._li_stack.append((kind, []))
+		elif tag == 'table':
+			self._table_stack.append([])
+		elif tag == 'tr':
+			self._row_stack.append([])
 		elif tag in {'td', 'th'}:
 			self._cell_stack.append([])
+
+	def _close_popped_tag(self, popped: str) -> None:
+		self.out.append(f'</{popped}>')
+		if popped in (BLOCK_TAGS | {'td', 'th'}) and self.plain_parts and not self.plain_parts[-1].endswith('\n'):
+			self.plain_parts.append('\n')
+		if popped in BLOCK_TAGS:
+			self._flush_block_line()
+		if popped in (BLOCK_TAGS | {'td', 'th'}):
+			self._run_break = True
+		if popped == 'li' and self._li_stack:
+			kind, parts = self._li_stack.pop()
+			item_text = ' '.join(''.join(parts).split())
+			if item_text:
+				(self.ol_items if kind == 'ol' else self.ul_items).append(item_text)
+				for list_kind, list_items in reversed(self._list_stack):
+					if list_kind == kind:
+						list_items.append(item_text)
+						break
+		elif popped in {'ul', 'ol'} and self._list_stack:
+			list_kind, list_items = self._list_stack.pop()
+			if list_items:
+				(self.ol_lists if list_kind == 'ol' else self.ul_lists).append(list_items)
+		elif popped in {'td', 'th'} and self._cell_stack:
+			cell_text = ' '.join(''.join(self._cell_stack.pop()).split())
+			if cell_text:
+				self.table_cells.append(cell_text)
+			if self._row_stack:
+				self._row_stack[-1].append(cell_text)
+		elif popped == 'tr' and self._row_stack:
+			row = self._row_stack.pop()
+			if any(row):
+				self.table_rows.append(row)
+				if self._table_stack:
+					self._table_stack[-1].append(row)
+		elif popped == 'table' and self._table_stack:
+			tbl = self._table_stack.pop()
+			if tbl:
+				self.tables.append(tbl)
 
 	def handle_endtag(self, tag: str) -> None:
 		tag = tag.lower()
@@ -382,26 +475,24 @@ class _WhitelistSanitizer(HTMLParser):
 			return
 		while len(self.tag_stack) > match_idx:
 			popped, _ = self.tag_stack.pop()
-			self.out.append(f'</{popped}>')
-			if popped in (BLOCK_TAGS | {'td', 'th'}) and self.plain_parts and not self.plain_parts[-1].endswith('\n'):
-				self.plain_parts.append('\n')
-			if popped in (BLOCK_TAGS | {'td', 'th'}):
-				self._run_break = True
-			if popped == 'li' and self._li_stack:
-				kind, parts = self._li_stack.pop()
-				item_text = ' '.join(''.join(parts).split())
-				if item_text:
-					(self.ol_items if kind == 'ol' else self.ul_items).append(item_text)
-			elif popped in {'td', 'th'} and self._cell_stack:
-				cell_text = ' '.join(''.join(self._cell_stack.pop()).split())
-				if cell_text:
-					self.table_cells.append(cell_text)
+			self._close_popped_tag(popped)
 
 	def handle_data(self, data: str) -> None:
 		if self.drop_depth > 0 or not data:
 			return
+		if not self._saw_leading_token and data.strip():
+			self._saw_leading_token = True
 		self.out.append(html.escape(data, quote=False))
 		self.plain_parts.append(data)
+		if self._in_pre() and '\n' in data:
+			parts = data.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+			for idx, part in enumerate(parts):
+				if idx > 0:
+					self._flush_block_line()
+				if part:
+					self._cur_block_parts.append(part)
+		else:
+			self._cur_block_parts.append(data)
 		if self._li_stack:
 			self._li_stack[-1][1].append(data)
 		if self._cell_stack:
@@ -458,16 +549,8 @@ class _WhitelistSanitizer(HTMLParser):
 	def finalize(self) -> None:
 		while self.tag_stack:
 			popped, _ = self.tag_stack.pop()
-			self.out.append(f'</{popped}>')
-			if popped == 'li' and self._li_stack:
-				kind, parts = self._li_stack.pop()
-				item_text = ' '.join(''.join(parts).split())
-				if item_text:
-					(self.ol_items if kind == 'ol' else self.ul_items).append(item_text)
-			elif popped in {'td', 'th'} and self._cell_stack:
-				cell_text = ' '.join(''.join(self._cell_stack.pop()).split())
-				if cell_text:
-					self.table_cells.append(cell_text)
+			self._close_popped_tag(popped)
+		self._flush_block_line()
 
 
 MAX_RICH_HTML_CHARS = 100_000
@@ -482,11 +565,14 @@ def sanitize_rich_html(raw: str) -> SanitizedHtml:
 		rendered = escaped.replace('\n', '<br>')
 		plain = raw.replace('\r\n', '\n').replace('\r', '\n')
 		runs = [ExpectedRun(text=' '.join(plain.split()))] if plain.strip() else []
+		block_lines = [' '.join(line.split()) for line in plain.split('\n') if line.strip()]
 		return SanitizedHtml(
 			html=rendered,
 			plain_text=plain,
 			is_plain_text=True,
 			has_block_markup=False,
+			starts_with_block=bool(re.match(r'^[ \t]*\n', plain)),
+			block_lines=block_lines[:60],
 			runs=runs,
 		)
 	parser = _WhitelistSanitizer()
@@ -502,10 +588,16 @@ def sanitize_rich_html(raw: str) -> SanitizedHtml:
 		plain_text=plain,
 		is_plain_text=is_plain,
 		has_block_markup=parser.has_block_markup,
+		starts_with_block=parser.starts_with_block,
+		block_lines=parser.block_lines[:60],
 		runs=parser.runs[:40],
 		ul_items=parser.ul_items[:24],
 		ol_items=parser.ol_items[:24],
+		ul_lists=[lst[:24] for lst in parser.ul_lists[:12]],
+		ol_lists=[lst[:24] for lst in parser.ol_lists[:12]],
 		table_cells=parser.table_cells[:36],
+		table_rows=[row[:16] for row in parser.table_rows[:24]],
+		tables=[[row[:16] for row in tbl[:24]] for tbl in parser.tables[:8]],
 	)
 
 
@@ -642,27 +734,50 @@ def _iframe_body_candidates(dom_tree: EnhancedDOMTreeNode | None) -> list[tuple[
 
 
 _GENERIC_EDITOR_LABELS = frozenset({'div', 'body', 'html', 'p', 'section', 'article', 'editor', 'iframe body'})
+_AUXILIARY_EDITOR_TOKENS = (
+	'webai',
+	'copilot',
+	'assistant',
+	'chatbot',
+	'aiassistant',
+	'aichat',
+	'ai助手',
+	'智能助手',
+	'写作助手',
+	'正文助手',
+	'sidebar',
+)
 _GENERIC_EDITOR_HINTS = frozenset(
 	{
 		'正文',
 		'邮件正文',
 		'文章正文',
+		'文档正文',
 		'内容',
 		'正文内容',
+		'文本',
 		'编辑器',
 		'富文本',
 		'富文本编辑器',
 		'body',
 		'content',
 		'editor',
+		'text',
+		'rich text',
+		'rich-text',
+		'richtext',
+		'rich text editor',
 		'main',
+		'main editor',
 		'message',
 		'compose',
 		'article',
 		'email body',
 		'mail body',
+		'document body',
 	}
 )
+_GENERIC_EDITOR_HINTS_COMPACT = frozenset(re.sub(r'[\s_-]+', '', h) for h in _GENERIC_EDITOR_HINTS)
 
 
 def resolve_rich_text_editor(
@@ -809,34 +924,83 @@ def resolve_rich_text_editor(
 	if not editors:
 		editors = raw_editors
 
+	def _editor_attr_blob(ed: ResolvedEditor) -> str:
+		blob = ' '.join(
+			(ed.node.attributes or {}).get(k, '') for k in ('aria-label', 'placeholder', 'title', 'name', 'id', 'class')
+		)
+		if ed.iframe_node is not None:
+			blob += ' ' + ' '.join(
+				(ed.iframe_node.attributes or {}).get(k, '') for k in ('aria-label', 'title', 'name', 'id', 'class')
+			)
+		return blob
+
+	def _is_auxiliary_editor(ed: ResolvedEditor) -> bool:
+		haystack = re.sub(r'[\s_-]+', '', f'{ed.label} {_editor_attr_blob(ed)}'.casefold())
+		return any(tok in haystack for tok in _AUXILIARY_EDITOR_TOKENS) or bool(re.search(r'ai.{0,4}助手', haystack))
+
 	if field_hint and field_hint.strip():
 		hint = ' '.join(field_hint.casefold().split())
-		matched = []
-		for ed in editors:
-			attr_blob = ' '.join(
-				(ed.node.attributes or {}).get(k, '') for k in ('aria-label', 'placeholder', 'title', 'id', 'class')
-			)
-			if ed.iframe_node is not None:
-				attr_blob += ' ' + ' '.join(
-					(ed.iframe_node.attributes or {}).get(k, '') for k in ('aria-label', 'title', 'name', 'id', 'class')
+		compact_hint = re.sub(r'[\s_-]+', '', hint)
+		if hint in _GENERIC_EDITOR_HINTS or compact_hint in _GENERIC_EDITOR_HINTS_COMPACT:
+			# Generic body/editor hint (e.g. "正文", "body", "editor"): exclude auxiliary AI/chat/sidebar
+			# editors FIRST and NEVER fall back to them when no primary editor remains.
+			non_aux = [ed for ed in editors if not _is_auxiliary_editor(ed)]
+			if not non_aux:
+				labels = ', '.join(f'"{ed.label}"' for ed in editors[:6])
+				return (
+					None,
+					f'Only auxiliary rich-text editor(s) are visible ({labels}); pass an explicit field_hint to target one.',
 				)
-			if hint in ed.label.casefold() or hint in attr_blob.casefold():
-				matched.append(ed)
-		if len(matched) == 1:
-			return matched[0], None
-		if len(matched) > 1:
-			editors = matched
-		elif len(editors) == 1 and (
-			editors[0].label.casefold() in _GENERIC_EDITOR_LABELS
-			or editors[0].label.casefold().endswith('(iframe body)')
-			or hint in _GENERIC_EDITOR_HINTS
-		):
-			# Single visible rich-text editor without matching DOM label (e.g. Draft.js <div contenteditable="true">
-			# whose placeholder lives in a sibling overlay, or unlabeled iframe body): accept generic hints directly.
-			return editors[0], None
+			editors = non_aux
+			if len(editors) == 1:
+				return editors[0], None
+			matched = [ed for ed in editors if hint in ed.label.casefold() or hint in _editor_attr_blob(ed).casefold()]
+			if len(matched) == 1:
+				return matched[0], None
+			if len(matched) > 1:
+				editors = matched
 		else:
+			matched = []
+			for ed in editors:
+				attr_blob = _editor_attr_blob(ed)
+				if hint in ed.label.casefold() or hint in attr_blob.casefold():
+					matched.append(ed)
+			if not matched and len(compact_hint) >= 2:
+				for ed in editors:
+					compact_hay = re.sub(r'[\s_-]+', '', f'{ed.label} {_editor_attr_blob(ed)}'.casefold())
+					if compact_hint in compact_hay:
+						matched.append(ed)
+			if len(matched) == 1:
+				return matched[0], None
+			if len(matched) > 1:
+				editors = matched
+			elif (
+				len(editors) == 1
+				and not _is_auxiliary_editor(editors[0])
+				and (
+					editors[0].label.casefold() in _GENERIC_EDITOR_LABELS or editors[0].label.casefold().endswith('(iframe body)')
+				)
+			):
+				return editors[0], None
+			else:
+				labels = ', '.join(f'"{ed.label}"' for ed in editors[:6])
+				return None, f'No rich-text editor matched field_hint="{field_hint}". Visible editors: {labels}.'
+	else:
+		# No explicit hint: honor an explicit preferred_node binding first (e.g. follow-up select_text on the
+		# exact editor just edited), before filtering auxiliary editors out of automatic selection.
+		if preferred_node is not None:
+			pref_key = (preferred_node.target_id, preferred_node.backend_node_id)
+			for ed in editors:
+				if (ed.node.target_id, ed.node.backend_node_id) == pref_key:
+					return ed, None
+		non_aux = [ed for ed in editors if not _is_auxiliary_editor(ed)]
+		if not non_aux:
 			labels = ', '.join(f'"{ed.label}"' for ed in editors[:6])
-			return None, f'No rich-text editor matched field_hint="{field_hint}". Visible editors: {labels}.'
+			return (
+				None,
+				f'Only auxiliary rich-text editor(s) are visible ({labels}); pass an explicit field_hint to target one.',
+			)
+		editors = non_aux
 
 	if len(editors) == 1:
 		return editors[0], None
@@ -1061,8 +1225,8 @@ const locateTargetRange = (host, targetText, occurrence) => {
 		matches = findAllMatches(flatHay, needle.replace(/\n/g, ' '));
 	}
 	if (!matches.length) {
-		const preview = (host.innerText || '').trim().slice(0, 180);
-		return { ok: false, error: `Target text "${targetText.slice(0, 60)}" not found in editor. Current text preview: "${preview}"` };
+		const bodyLen = (host.innerText || '').trim().length;
+		return { ok: false, error: `Target text not found in editor (editor_chars=${bodyLen}).` };
 	}
 	if (occurrence === 0 || (typeof occurrence === 'number' && occurrence < -1)) {
 		return { ok: false, error: `occurrence=${occurrence} is invalid; pass >= 1 or -1 for last.` };
@@ -1093,7 +1257,16 @@ const locateTargetRange = (host, targetText, occurrence) => {
 	const range = doc.createRange();
 	range.setStart(startLoc[0], startLoc[1]);
 	range.setEnd(endLoc[0], Math.min(endLoc[0].nodeValue.length, endLoc[1] + 1));
-	return { ok: true, range, startLoc, endLoc, matchCount: matches.length, chosenOccurrence: chosenIdx + 1 };
+	return {
+		ok: true,
+		range,
+		startLoc,
+		endLoc,
+		matchCount: matches.length,
+		chosenOccurrence: chosenIdx + 1,
+		beforePrefix: idx.text.slice(0, startPos),
+		beforeSuffix: idx.text.slice(endPos),
+	};
 };
 
 const checkPlaceholderVisible = (host) => {
@@ -1118,7 +1291,7 @@ const checkPlaceholderVisible = (host) => {
 """
 
 _WRITE_HTML_JS = (
-	'async function(mode, sanitizedHtml, plainText, isPlainText) {'
+	'async function(mode, sanitizedHtml, plainText, isPlainText, startsWithBlock) {'
 	+ _JS_SHARED_HELPERS
 	+ r"""
 	const host = resolveHost(this);
@@ -1251,9 +1424,26 @@ _WRITE_HTML_JS = (
 			moveCaretEnd();
 		}
 		let inserted = false;
-		try {
-			inserted = Boolean(doc.execCommand('insertHTML', false, sanitizedHtml));
-		} catch (_) {}
+		if (mode === 'append' && startsWithBlock && beforeText) {
+			// Blink's execCommand('insertHTML', '<p>...') merges a single block into the trailing <p>.
+			// Insert block markup cleanly as sibling nodes at the end of host to preserve paragraph boundaries.
+			try {
+				const r = doc.createRange();
+				r.selectNodeContents(host);
+				r.collapse(false);
+				const frag = r.createContextualFragment(sanitizedHtml);
+				r.insertNode(frag);
+				moveCaretEnd();
+				inserted = true;
+			} catch (_) {
+				try { host.innerHTML = beforeHtml; } catch (__) {}
+			}
+		}
+		if (!inserted) {
+			try {
+				inserted = Boolean(doc.execCommand('insertHTML', false, sanitizedHtml));
+			} catch (_) {}
+		}
 		if (!inserted) {
 			try {
 				const sel = win.getSelection();
@@ -1401,10 +1591,91 @@ _PREP_LOCAL_RANGE_JS = (
 	} else if (mode === 'insert_after') {
 		range.collapse(false);
 	}
+	const expectedRange = range.cloneRange();
 	sel.removeAllRanges();
 	sel.addRange(range);
 	try { doc.dispatchEvent(new win.Event('selectionchange')); } catch (_) {}
 	await waitFrames(win, 2);
+
+	const getDeepActiveElement = (root) => {
+		let cur = root && root.activeElement;
+		while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) {
+			cur = cur.shadowRoot.activeElement;
+		}
+		return cur || null;
+	};
+	const rootNode = typeof host.getRootNode === 'function' ? host.getRootNode() : doc;
+	const localActive = (rootNode && rootNode.activeElement) || null;
+	const deepActive = getDeepActiveElement(doc);
+	const hasFocus =
+		localActive === host || (Boolean(localActive) && host.contains(localActive)) ||
+		deepActive === host || (Boolean(deepActive) && host.contains(deepActive));
+
+	const postSel = (rootNode && typeof rootNode.getSelection === 'function' ? rootNode.getSelection() : null) || win.getSelection();
+	let selectionValid = false;
+	if (postSel && postSel.rangeCount > 0) {
+		const postRange = postSel.getRangeAt(0);
+		const inHost = host.contains(postRange.startContainer) && host.contains(postRange.endContainer);
+		if (inHost) {
+			if (mode === 'insert_before' || mode === 'insert_after') {
+				if (postRange.collapsed) {
+					let exactBoundary = false;
+					try {
+						if (expectedRange.startContainer.isConnected) {
+							exactBoundary = postRange.compareBoundaryPoints(win.Range.START_TO_START, expectedRange) === 0;
+						}
+					} catch (_) {}
+					if (exactBoundary) {
+						selectionValid = true;
+					} else {
+						const wantNorm = normalizeSearchStr(targetText || '').trim();
+						if (wantNorm) {
+							try {
+								const prefixRange = doc.createRange();
+								prefixRange.selectNodeContents(host);
+								prefixRange.setEnd(postRange.startContainer, postRange.startOffset);
+								const prefixNorm = normalizeSearchStr(prefixRange.toString());
+								const priorCount = findAllMatches(prefixNorm, wantNorm).length;
+								if (mode === 'insert_before') {
+									selectionValid = priorCount === (loc.chosenOccurrence - 1);
+								} else {
+									selectionValid = priorCount === loc.chosenOccurrence && prefixNorm.trimEnd().endsWith(wantNorm);
+								}
+							} catch (_) {
+								selectionValid = false;
+							}
+						}
+					}
+				}
+			} else if (!postRange.collapsed) {
+				let exactBoundaries = false;
+				try {
+					if (expectedRange.startContainer.isConnected && expectedRange.endContainer.isConnected) {
+						exactBoundaries =
+							postRange.compareBoundaryPoints(win.Range.START_TO_START, expectedRange) === 0 &&
+							postRange.compareBoundaryPoints(win.Range.END_TO_END, expectedRange) === 0;
+					}
+				} catch (_) {}
+				if (exactBoundaries) {
+					selectionValid = true;
+				} else {
+					const wantNorm = normalizeSearchStr(targetText || '').trim();
+					const gotNorm = normalizeSearchStr(postRange.toString()).trim();
+					if (wantNorm && gotNorm === wantNorm) {
+						try {
+							const prefixRange = doc.createRange();
+							prefixRange.selectNodeContents(host);
+							prefixRange.setEnd(postRange.startContainer, postRange.startOffset);
+							const priorCount = findAllMatches(normalizeSearchStr(prefixRange.toString()), wantNorm).length;
+							selectionValid = priorCount === (loc.chosenOccurrence - 1);
+						} catch (_) {
+							selectionValid = false;
+						}
+					}
+				}
+			}
+		}
+	}
 
 	const rootStyle = win.getComputedStyle(host);
 	return JSON.stringify({
@@ -1413,6 +1684,8 @@ _PREP_LOCAL_RANGE_JS = (
 		isFramework: isFw,
 		matchCount: loc.matchCount,
 		chosenOccurrence: loc.chosenOccurrence,
+		beforePrefix: loc.beforePrefix,
+		beforeSuffix: loc.beforeSuffix,
 		spansFullLi,
 		touchesStyledInline,
 		beforeNormText: normalizeSearchStr(host.innerText || ''),
@@ -1422,7 +1695,8 @@ _PREP_LOCAL_RANGE_JS = (
 			fontSize: rootStyle.fontSize || '',
 			fontFamily: rootStyle.fontFamily || '',
 		},
-		hasFocus: doc.activeElement === host || host.contains(doc.activeElement),
+		hasFocus,
+		selectionValid,
 	});
 }"""
 )
@@ -1659,12 +1933,31 @@ _VERIFY_RICH_TEXT_JS = (
 		}
 		return first;
 	};
-	const normUrl = (u) => (u || '').trim().replace(/\/+$/, '').toLowerCase();
+	const normUrl = (u) => {
+		const raw = (u || '').trim();
+		if (!raw) return '';
+		try {
+			const baseHref = (win && win.location && /^https?:\/\//i.test(win.location.href || ''))
+				? win.location.href
+				: 'https://placeholder.local/';
+			const parsed = new URL(raw, baseHref);
+			const proto = parsed.protocol.toLowerCase();
+			if (proto === 'http:' || proto === 'https:') {
+				const hostPart = parsed.hostname.toLowerCase() + (parsed.port ? ':' + parsed.port : '');
+				const pathPart = parsed.pathname === '/' ? '' : parsed.pathname;
+				return `${proto}//${hostPart}${pathPart}${parsed.search}${parsed.hash}`;
+			}
+			return proto + raw.slice(parsed.protocol.length);
+		} catch (_) {
+			return raw;
+		}
+	};
 
-	// Collect all live text nodes + computed styles (no 320-char truncation, no rootStyle filtering).
+	// Collect all live text nodes + computed styles with exact compact character offsets.
 	const liveNodes = [];
 	const walker = doc.createTreeWalker(host, NodeFilter.SHOW_TEXT);
 	let tn;
+	let compactCursor = 0;
 	while ((tn = walker.nextNode())) {
 		if (isVoidOrReadOnly(tn, host)) continue;
 		const txt = normalizeSearchStr(tn.nodeValue || '').trim();
@@ -1675,10 +1968,18 @@ _VERIFY_RICH_TEXT_JS = (
 		const fw = parseInt(cs.fontWeight, 10);
 		const td = (cs.textDecorationLine || cs.textDecoration || '').toLowerCase();
 		const anchor = el.closest('a[href]');
+		const compactPiece = txt.replace(/\s+/g, '');
+		const cStart = compactCursor;
+		const cEnd = cStart + compactPiece.length;
+		compactCursor = cEnd;
 		liveNodes.push({
+			idx: liveNodes.length,
 			text: txt,
-			bold: (!isNaN(fw) && fw >= 600) || cs.fontWeight === 'bold' || Boolean(el.closest('b, strong')),
-			italic: /^(italic|oblique)/i.test(cs.fontStyle || '') || Boolean(el.closest('i, em')),
+			compact: compactPiece,
+			cStart,
+			cEnd,
+			bold: !isNaN(fw) ? fw >= 600 : (cs.fontWeight === 'bold' || (cs.fontWeight !== 'normal' && Boolean(el.closest('b, strong')))),
+			italic: cs.fontStyle ? /^(italic|oblique)/i.test(cs.fontStyle) : Boolean(el.closest('i, em')),
 			underline: td.includes('underline') || Boolean(el.closest('u')),
 			strike: td.includes('line-through') || Boolean(el.closest('s, strike, del')),
 			color: parseRgb(cs.color),
@@ -1686,8 +1987,10 @@ _VERIFY_RICH_TEXT_JS = (
 			fontSize: parseFloat(cs.fontSize) || null,
 			fontFamily: cs.fontFamily || '',
 			href: anchor ? (anchor.getAttribute('href') || '') : '',
+			anchorEl: anchor || null,
 		});
 	}
+	const docCompact = liveNodes.map(ln => ln.compact).join('');
 
 	const fullLiveText = normalizeSearchStr(host.innerText || '');
 	const flatLiveText = fullLiveText.replace(/\n/g, ' ').replace(/\s+/g, ' ').trim();
@@ -1696,25 +1999,7 @@ _VERIFY_RICH_TEXT_JS = (
 	const stripped = [];
 	let textVerified = true;
 
-	const findCoveringNodes = (needle) => {
-		const exact = liveNodes.filter(ln => ln.text.includes(needle) || (needle.length >= 2 && needle.includes(ln.text) && ln.text.length >= Math.min(needle.length, 4)));
-		if (exact.some(ln => ln.text.includes(needle))) return exact.filter(ln => ln.text.includes(needle));
-		// Handle runs split across multiple adjacent text nodes (e.g. long paragraph or soft-wrapped nodes).
-		const flatNeedle = needle.replace(/\s+/g, ' ').trim();
-		for (let i = 0; i < liveNodes.length; i++) {
-			let acc = '';
-			const span = [];
-			for (let j = i; j < Math.min(liveNodes.length, i + 12); j++) {
-				acc = acc ? `${acc} ${liveNodes[j].text}` : liveNodes[j].text;
-				span.push(liveNodes[j]);
-				const accTight = span.map(s => s.text).join('');
-				if (acc.includes(flatNeedle) || accTight.includes(flatNeedle.replace(/\s+/g, ''))) {
-					return span;
-				}
-			}
-		}
-		return exact;
-	};
+	const nodesOverlappingSpan = (start, end) => liveNodes.filter(ln => ln.cEnd > start && ln.cStart < end);
 
 	const containsFull = (needle) => {
 		const norm = normalizeSearchStr(needle).trim();
@@ -1739,8 +2024,51 @@ _VERIFY_RICH_TEXT_JS = (
 	// Verify mode-specific full-text relationships (prevents leftover old text on replace, or wrong-position local edits).
 	const mode = exp.mode || '';
 	const beforeNormText = typeof exp.beforeNormText === 'string' ? exp.beforeNormText : null;
+	const beforeCompact = beforeNormText !== null ? compactStr(beforeNormText) : '';
 	const expectedCompact = compactStr(exp.plainText || '');
 	const targetCompact = compactStr(exp.targetText || '');
+	const chosenOcc = typeof exp.chosenOccurrence === 'number' && exp.chosenOccurrence >= 1 ? exp.chosenOccurrence : 1;
+	const toCompactLines = (s) => normalizeSearchStr(s || '').split('\n').map(l => compactStr(l)).filter(Boolean);
+
+	const resolveLocalSplice = () => {
+		if (typeof exp.beforePrefix === 'string' && typeof exp.beforeSuffix === 'string') {
+			return {
+				pfx: compactStr(exp.beforePrefix),
+				sfx: compactStr(exp.beforeSuffix),
+				actual: docCompact,
+			};
+		}
+		if (beforeNormText !== null && targetCompact) {
+			const normBefore = normalizeSearchStr(beforeNormText);
+			const normTgt = normalizeSearchStr(exp.targetText || '').trim();
+			let matches = normTgt ? findAllMatches(normBefore, normTgt) : [];
+			if (!matches.length && normTgt && normTgt.includes(' ')) {
+				matches = findAllMatches(normBefore.replace(/\n/g, ' '), normTgt.replace(/\n/g, ' '));
+			}
+			if (matches.length >= chosenOcc) {
+				const [mStart, mEnd] = matches[chosenOcc - 1];
+				return {
+					pfx: compactStr(normBefore.slice(0, mStart)),
+					sfx: compactStr(normBefore.slice(mEnd)),
+					actual: compactLive,
+				};
+			}
+			const compactMatches = findAllMatches(beforeCompact, targetCompact);
+			if (compactMatches.length >= chosenOcc) {
+				const [mStart, mEnd] = compactMatches[chosenOcc - 1];
+				return {
+					pfx: beforeCompact.slice(0, mStart),
+					sfx: beforeCompact.slice(mEnd),
+					actual: compactLive,
+				};
+			}
+		}
+		return null;
+	};
+	const localSplice = (mode === 'insert_before' || mode === 'insert_after' || mode === 'replace_text' || mode === 'delete_text')
+		? resolveLocalSplice()
+		: null;
+
 	if (textVerified && mode === 'replace' && expectedCompact) {
 		if (compactLive !== expectedCompact) {
 			textVerified = false;
@@ -1749,11 +2077,75 @@ _VERIFY_RICH_TEXT_JS = (
 	} else if (textVerified && mode === 'append' && beforeNormText !== null) {
 		const expectedNorm = normalizeSearchStr(exp.plainText || '').trim();
 		if (expectedNorm) {
-			const beforeCount = findAllMatches(beforeNormText, expectedNorm).length;
-			const afterCount = findAllMatches(fullLiveText, expectedNorm).length;
-			if (fullLiveText === beforeNormText && afterCount <= beforeCount && !exp.htmlChanged) {
-				textVerified = false;
-				stripped.push('editor text unchanged after append (write may have been ignored)');
+			const beforeLines = toCompactLines(beforeNormText);
+			const liveLines = toCompactLines(fullLiveText);
+			const expBlockLines = Array.isArray(exp.expectedBlocks) && exp.expectedBlocks.length > 0
+				? exp.expectedBlocks.map(compactStr).filter(Boolean)
+				: toCompactLines(exp.plainText || '');
+			const hasStructuralBlocks = Boolean(
+				exp.hasBlockMarkup
+				|| (exp.ulLists || []).length > 0
+				|| (exp.olLists || []).length > 0
+				|| (exp.ulItems || []).length > 0
+				|| (exp.olItems || []).length > 0
+				|| (exp.tables || []).length > 0
+				|| (exp.tableRows || []).length > 0
+				|| (exp.tableCells || []).length > 0
+			);
+			const requiresLeadingBreak = typeof exp.startsWithBlock === 'boolean'
+				? exp.startsWithBlock
+				: Boolean(hasStructuralBlocks || /^[ \t]*\n/.test(normalizeSearchStr(exp.plainText || '')));
+			const arraysEqual = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+			if (beforeCompact) {
+				if (!compactLive.startsWith(beforeCompact)) {
+					textVerified = false;
+					stripped.push('append overwrote or dropped existing editor content');
+				} else {
+					const appendedTail = compactLive.slice(beforeCompact.length);
+					if (expectedCompact && appendedTail !== expectedCompact) {
+						textVerified = false;
+						stripped.push('appended text did not match expected content at the end after existing content');
+					} else if (beforeLines.length > 0 && expBlockLines.length > 0) {
+						if (requiresLeadingBreak) {
+							const separateOk =
+								liveLines.length === beforeLines.length + expBlockLines.length
+								&& arraysEqual(liveLines.slice(0, beforeLines.length), beforeLines)
+								&& arraysEqual(liveLines.slice(beforeLines.length), expBlockLines);
+							if (!separateOk) {
+								textVerified = false;
+								stripped.push('append lost paragraph/block boundary (new block merged into existing line or blocks collapsed)');
+							}
+						} else if (expBlockLines.length > 1) {
+							const separateOk =
+								liveLines.length === beforeLines.length + expBlockLines.length
+								&& arraysEqual(liveLines.slice(0, beforeLines.length), beforeLines)
+								&& arraysEqual(liveLines.slice(beforeLines.length), expBlockLines);
+							const inlineJoinedOk =
+								liveLines.length === beforeLines.length + expBlockLines.length - 1
+								&& arraysEqual(liveLines.slice(0, beforeLines.length - 1), beforeLines.slice(0, -1))
+								&& liveLines[beforeLines.length - 1] === (beforeLines[beforeLines.length - 1] + expBlockLines[0])
+								&& arraysEqual(liveLines.slice(beforeLines.length), expBlockLines.slice(1));
+							if (!separateOk && !inlineJoinedOk) {
+								textVerified = false;
+								stripped.push('append lost line/paragraph boundary within appended content');
+							}
+						}
+					}
+				}
+			} else {
+				const beforeCount = findAllMatches(beforeNormText, expectedNorm).length;
+				const afterCount = findAllMatches(fullLiveText, expectedNorm).length;
+				if (fullLiveText === beforeNormText && afterCount <= beforeCount && !exp.htmlChanged) {
+					textVerified = false;
+					stripped.push('editor text unchanged after append (write may have been ignored)');
+				} else if (expectedCompact && !compactLive.endsWith(expectedCompact)) {
+					textVerified = false;
+					stripped.push('appended text was not placed at the end of the editor');
+				} else if (expBlockLines.length > 1 && !arraysEqual(liveLines, expBlockLines)) {
+					textVerified = false;
+					stripped.push('append lost paragraph/block boundaries across appended paragraphs');
+				}
 			}
 		}
 	} else if (textVerified && (mode === 'insert_before' || mode === 'insert_after')) {
@@ -1769,10 +2161,24 @@ _VERIFY_RICH_TEXT_JS = (
 			}
 		}
 		if (textVerified && targetCompact && expectedCompact) {
-			const orderedPair = mode === 'insert_before' ? (expectedCompact + targetCompact) : (targetCompact + expectedCompact);
-			if (!compactLive.includes(orderedPair)) {
-				textVerified = false;
-				stripped.push(`inserted text was not placed immediately ${mode === 'insert_before' ? 'before' : 'after'} target_text`);
+			let placedAtOccurrence = false;
+			if (localSplice) {
+				const spliced = mode === 'insert_before'
+					? (localSplice.pfx + expectedCompact + targetCompact + localSplice.sfx)
+					: (localSplice.pfx + targetCompact + expectedCompact + localSplice.sfx);
+				placedAtOccurrence = localSplice.actual === spliced;
+			}
+			if (!placedAtOccurrence) {
+				if (localSplice || beforeCompact) {
+					textVerified = false;
+					stripped.push(`inserted text was not placed at occurrence #${chosenOcc} ${mode === 'insert_before' ? 'before' : 'after'} target_text`);
+				} else {
+					const orderedPair = mode === 'insert_before' ? (expectedCompact + targetCompact) : (targetCompact + expectedCompact);
+					if (!compactLive.includes(orderedPair)) {
+						textVerified = false;
+						stripped.push(`inserted text was not placed immediately ${mode === 'insert_before' ? 'before' : 'after'} target_text`);
+					}
+				}
 			}
 		}
 	} else if (textVerified && mode === 'replace_text') {
@@ -1782,15 +2188,67 @@ _VERIFY_RICH_TEXT_JS = (
 			textVerified = false;
 			stripped.push('editor text unchanged after replace_text (write may have been ignored)');
 		}
-		if (textVerified && typeof exp.beforeTargetCount === 'number' && exp.beforeTargetCount > 0 && targetCompact && expectedCompact && !expectedCompact.includes(targetCompact)) {
+		if (textVerified && localSplice && expectedCompact) {
+			const spliced = localSplice.pfx + expectedCompact + localSplice.sfx;
+			if (localSplice.actual !== spliced) {
+				textVerified = false;
+				stripped.push(`replace_text did not replace occurrence #${chosenOcc} of target_text with expected text`);
+			}
+		} else if (textVerified && beforeCompact && targetCompact && !localSplice) {
+			textVerified = false;
+			stripped.push(`replace_text could not verify occurrence #${chosenOcc} of target_text against pre-edit content`);
+		} else if (textVerified && typeof exp.beforeTargetCount === 'number' && exp.beforeTargetCount > 0 && targetCompact && expectedCompact && !expectedCompact.includes(targetCompact)) {
 			const afterTargetMatches = findAllMatches(fullLiveText, tgtNorm).length || findAllMatches(compactLive, targetCompact).length;
 			if (afterTargetMatches >= exp.beforeTargetCount) {
 				textVerified = false;
 				stripped.push('replace_text left target_text unreplaced (target match count did not decrease)');
 			}
 		}
+	} else if (textVerified && mode === 'delete_text') {
+		if (localSplice) {
+			const spliced = localSplice.pfx + localSplice.sfx;
+			if (localSplice.actual !== spliced) {
+				textVerified = false;
+				stripped.push(`delete_text did not remove occurrence #${chosenOcc} of target_text`);
+			}
+		}
 	}
 
+	// Anchor sequential run matching at the written block's start offset in docCompact.
+	let blockStart = 0;
+	if (mode === 'append' && beforeCompact && docCompact.startsWith(beforeCompact)) {
+		blockStart = beforeCompact.length;
+	} else if ((mode === 'insert_before' || mode === 'insert_after') && targetCompact && expectedCompact) {
+		if (localSplice) {
+			blockStart = mode === 'insert_before' ? localSplice.pfx.length : (localSplice.pfx.length + targetCompact.length);
+		} else {
+			const pair = mode === 'insert_before' ? (expectedCompact + targetCompact) : (targetCompact + expectedCompact);
+			const p = docCompact.indexOf(pair);
+			if (p >= 0) blockStart = mode === 'insert_before' ? p : p + targetCompact.length;
+		}
+	} else if (mode === 'replace_text' && expectedCompact) {
+		if (localSplice) {
+			blockStart = localSplice.pfx.length;
+		} else if (beforeCompact && beforeCompact === docCompact) {
+			const occMatches = findAllMatches(docCompact, expectedCompact);
+			if (chosenOcc <= occMatches.length) {
+				blockStart = occMatches[chosenOcc - 1][0];
+			}
+		} else {
+			let diffIdx = 0;
+			if (beforeCompact) {
+				const lim = Math.min(beforeCompact.length, docCompact.length);
+				while (diffIdx < lim && beforeCompact[diffIdx] === docCompact[diffIdx]) diffIdx++;
+			}
+			const p = docCompact.indexOf(expectedCompact, Math.max(0, diffIdx - expectedCompact.length));
+			blockStart = p >= 0 ? p : Math.max(0, docCompact.indexOf(expectedCompact));
+		}
+	} else if (mode !== 'replace' && expectedCompact) {
+		const p = docCompact.indexOf(expectedCompact);
+		if (p >= 0) blockStart = p;
+	}
+
+	let runCursor = blockStart;
 	for (const run of (exp.runs || [])) {
 		const needle = normalizeSearchStr(run.text || '').trim();
 		if (!needle) continue;
@@ -1800,66 +2258,230 @@ _VERIFY_RICH_TEXT_JS = (
 			stripped.push(`text missing: "${label}"`);
 			continue;
 		}
-		// Match live nodes covering this run's full text.
-		const covering = findCoveringNodes(needle);
+		const tightNeedle = needle.replace(/\s+/g, '');
+		if (!tightNeedle) continue;
+		const pos = docCompact.indexOf(tightNeedle, runCursor);
+		if (pos < 0) {
+			if (run.href) {
+				stripped.push(`link href=${run.href} stripped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar link button`);
+			} else if (run.bold || run.italic || run.underline || run.strike || run.color || run.bg || run.fontSize || run.fontFamily) {
+				stripped.push(`formatting out of order or missing on "${label}"`);
+			}
+			continue;
+		}
+		const matchEnd = pos + tightNeedle.length;
+		const covering = nodesOverlappingSpan(pos, matchEnd);
+		runCursor = matchEnd;
 		if (!covering.length) continue;
 
-		if (run.bold && !covering.some(c => c.bold)) {
+		if (run.bold && !covering.every(c => c.bold)) {
 			stripped.push(`bold stripped on "${label}" — use delegate_subgoal(select_text="${label}") with Bold toolbar button`);
 		}
-		if (run.italic && !covering.some(c => c.italic)) {
+		if (run.italic && !covering.every(c => c.italic)) {
 			stripped.push(`italic stripped on "${label}" — use delegate_subgoal(select_text="${label}") with Italic toolbar button`);
 		}
-		if (run.underline && !covering.some(c => c.underline)) {
+		if (run.underline && !covering.every(c => c.underline)) {
 			stripped.push(`underline stripped on "${label}" — use delegate_subgoal(select_text="${label}") with Underline toolbar button`);
 		}
-		if (run.strike && !covering.some(c => c.strike)) {
+		if (run.strike && !covering.every(c => c.strike)) {
 			stripped.push(`strikethrough stripped on "${label}"`);
 		}
 		if (run.color) {
 			const wantRgb = normColor(run.color);
-			if (wantRgb && !covering.some(c => rgbClose(c.color, wantRgb))) {
+			if (wantRgb && !covering.every(c => rgbClose(c.color, wantRgb))) {
 				stripped.push(`color ${run.color} stripped/remapped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar color control`);
 			}
 		}
 		if (run.bg) {
 			const wantBg = normColor(run.bg);
-			if (wantBg && !covering.some(c => rgbClose(c.bg, wantBg))) {
+			if (wantBg && !covering.every(c => rgbClose(c.bg, wantBg))) {
 				stripped.push(`background-color ${run.bg} stripped on "${label}"`);
 			}
 		}
 		if (run.fontSize) {
 			const wantPx = normSizePx(run.fontSize);
-			if (wantPx && !covering.some(c => c.fontSize !== null && Math.abs(c.fontSize - wantPx) <= Math.max(1.5, wantPx * 0.1))) {
+			if (wantPx && !covering.every(c => c.fontSize !== null && Math.abs(c.fontSize - wantPx) <= Math.max(1.5, wantPx * 0.1))) {
 				stripped.push(`font-size ${run.fontSize} stripped/remapped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar font-size dropdown`);
 			}
 		}
 		if (run.fontFamily) {
 			const wantFam = fontGroupOf(run.fontFamily);
-			if (wantFam && !covering.some(c => fontGroupOf(c.fontFamily) === wantFam)) {
+			if (wantFam && !covering.every(c => fontGroupOf(c.fontFamily) === wantFam)) {
 				stripped.push(`font-family ${run.fontFamily} stripped/remapped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar font dropdown`);
 			}
 		}
 		if (run.href) {
 			const wantHref = normUrl(run.href);
-			if (!covering.some(c => c.href && normUrl(c.href) === wantHref)) {
+			if (!covering.every(c => c.href && normUrl(c.href) === wantHref)) {
 				stripped.push(`link href=${run.href} stripped on "${label}" — use delegate_subgoal(select_text="${label}") with toolbar link button`);
 			}
 		}
 	}
 
-	const ulLive = Array.from(host.querySelectorAll('ul li')).map(li => normalizeSearchStr(li.innerText || '').trim()).filter(Boolean);
-	const olLive = Array.from(host.querySelectorAll('ol li')).map(li => normalizeSearchStr(li.innerText || '').trim()).filter(Boolean);
-	const tdLive = Array.from(host.querySelectorAll('table td, table th')).map(td => normalizeSearchStr(td.innerText || '').trim()).filter(Boolean);
+	const orderedItemsMatch = (expectedItems, liveItems) => {
+		let cursor = 0;
+		for (const item of expectedItems) {
+			const want = compactStr(item);
+			if (!want) continue;
+			let found = -1;
+			for (let i = cursor; i < liveItems.length; i++) {
+				const entry = liveItems[i];
+				const text = typeof entry === 'string' ? entry : entry.text;
+				const nested = typeof entry === 'string' ? false : Boolean(entry.nested);
+				if (text === want || (nested && text.includes(want))) {
+					found = i;
+					break;
+				}
+			}
+			if (found < 0) return false;
+			cursor = found + 1;
+		}
+		return true;
+	};
 
-	if ((exp.ulItems || []).length > 0 && ulLive.length === 0) {
-		stripped.push('unordered list (<ul>) was flattened/stripped — use toolbar bullet-list control');
+	const extractLiveListGroups = (tagName) => {
+		const lists = Array.from(host.querySelectorAll(tagName) || []);
+		const groups = [];
+		for (const lst of lists) {
+			const rawLis = Array.from(lst.querySelectorAll('li') || []).filter(
+				li => !li.closest || li.closest('ul, ol') === lst
+			);
+			const items = rawLis
+				.map(li => ({
+					text: compactStr(li.innerText || ''),
+					nested: Boolean(li.querySelector && li.querySelector('ul, ol')),
+				}))
+				.filter(it => Boolean(it.text));
+			if (items.length > 0) groups.push(items);
+		}
+		return groups;
+	};
+
+	const listGroupsMatch = (expectedLists, liveGroups) => {
+		let cursor = 0;
+		for (const expList of expectedLists) {
+			const cleanList = (expList || []).filter(it => Boolean(compactStr(it)));
+			if (!cleanList.length) continue;
+			let found = -1;
+			for (let i = cursor; i < liveGroups.length; i++) {
+				if (orderedItemsMatch(cleanList, liveGroups[i])) {
+					found = i;
+					break;
+				}
+			}
+			if (found < 0) return false;
+			cursor = found + 1;
+		}
+		return true;
+	};
+
+	const ulLiveLists = extractLiveListGroups('ul');
+	const olLiveLists = extractLiveListGroups('ol');
+	const ulLiveFlat = Array.from(host.querySelectorAll('ul li') || [])
+		.map(li => ({
+			text: compactStr(li.innerText || ''),
+			nested: Boolean(li.querySelector && li.querySelector('ul, ol')),
+		}))
+		.filter(it => Boolean(it.text));
+	const olLiveFlat = Array.from(host.querySelectorAll('ol li') || [])
+		.map(li => ({
+			text: compactStr(li.innerText || ''),
+			nested: Boolean(li.querySelector && li.querySelector('ul, ol')),
+		}))
+		.filter(it => Boolean(it.text));
+
+	if ((exp.ulLists || []).length > 0) {
+		if (!listGroupsMatch(exp.ulLists, ulLiveLists)) {
+			stripped.push('unordered list (<ul>) was flattened, incomplete, or out of order — use toolbar bullet-list control');
+		}
+	} else if ((exp.ulItems || []).length > 0 && !orderedItemsMatch(exp.ulItems, ulLiveFlat)) {
+		stripped.push('unordered list (<ul>) was flattened, incomplete, or out of order — use toolbar bullet-list control');
 	}
-	if ((exp.olItems || []).length > 0 && olLive.length === 0) {
-		stripped.push('ordered list (<ol>) was flattened/stripped — use toolbar numbered-list control');
+
+	if ((exp.olLists || []).length > 0) {
+		if (!listGroupsMatch(exp.olLists, olLiveLists)) {
+			stripped.push('ordered list (<ol>) was flattened, incomplete, or out of order — use toolbar numbered-list control');
+		}
+	} else if ((exp.olItems || []).length > 0 && !orderedItemsMatch(exp.olItems, olLiveFlat)) {
+		stripped.push('ordered list (<ol>) was flattened, incomplete, or out of order — use toolbar numbered-list control');
 	}
-	if ((exp.tableCells || []).length > 0 && tdLive.length === 0) {
-		stripped.push('table (<table>) was stripped — use toolbar insert-table control');
+
+	const extractLiveTables = () => {
+		const tblEls = Array.from(host.querySelectorAll('table') || []);
+		const grids = [];
+		for (const tbl of tblEls) {
+			const trs = Array.from(tbl.querySelectorAll('tr') || []).filter(tr => !tr.closest || tr.closest('table') === tbl);
+			const rows = [];
+			for (const tr of trs) {
+				const cells = Array.from(tr.querySelectorAll('td, th') || []).filter(c => !c.closest || c.closest('tr') === tr);
+				const cellTexts = cells.map(c => compactStr(c.innerText || ''));
+				if (cellTexts.length > 0 && cellTexts.some(Boolean)) {
+					rows.push(cellTexts);
+				}
+			}
+			if (rows.length > 0) grids.push(rows);
+		}
+		return grids;
+	};
+
+	const tableRowMatches = (expRow, liveRow) => {
+		const expCells = (expRow || []).map(compactStr);
+		if (liveRow.length !== expCells.length) return false;
+		for (let c = 0; c < expCells.length; c++) {
+			if (liveRow[c] !== expCells[c]) return false;
+		}
+		return true;
+	};
+
+	const tableGridMatches = (expRows, liveRows) => {
+		let rowCursor = 0;
+		for (const expRow of expRows) {
+			if (!(expRow || []).some(c => Boolean(compactStr(c)))) continue;
+			let found = -1;
+			for (let r = rowCursor; r < liveRows.length; r++) {
+				if (tableRowMatches(expRow, liveRows[r])) {
+					found = r;
+					break;
+				}
+			}
+			if (found < 0) return false;
+			rowCursor = found + 1;
+		}
+		return true;
+	};
+
+	const liveTables = extractLiveTables();
+	const tdLiveFlat = Array.from(host.querySelectorAll('table td, table th') || [])
+		.map(td => compactStr(td.innerText || ''))
+		.filter(Boolean);
+
+	if ((exp.tables || []).length > 0) {
+		let tblCursor = 0;
+		let allTablesOk = true;
+		for (const expTbl of exp.tables) {
+			if (!(expTbl || []).length) continue;
+			let found = -1;
+			for (let t = tblCursor; t < liveTables.length; t++) {
+				if (tableGridMatches(expTbl, liveTables[t])) {
+					found = t;
+					break;
+				}
+			}
+			if (found < 0) {
+				allTablesOk = false;
+				break;
+			}
+			tblCursor = found + 1;
+		}
+		if (!allTablesOk) {
+			stripped.push('table (<table>) was stripped, incomplete, or had wrong row/column cell layout — use toolbar insert-table control');
+		}
+	} else if ((exp.tableRows || []).length > 0) {
+		if (!liveTables.some(lt => tableGridMatches(exp.tableRows, lt))) {
+			stripped.push('table (<table>) was stripped, incomplete, or had wrong row/column cell layout — use toolbar insert-table control');
+		}
+	} else if ((exp.tableCells || []).length > 0 && !orderedItemsMatch(exp.tableCells, tdLiveFlat)) {
+		stripped.push('table (<table>) was stripped, incomplete, or out of order — use toolbar insert-table control');
 	}
 
 	probe.remove();
@@ -2186,7 +2808,10 @@ async def execute_rich_text_edit(
 	engine = ''
 	write_path = ''
 	before_norm_text: str | None = None
+	before_prefix: str | None = None
+	before_suffix: str | None = None
 	before_match_count = 0
+	chosen_occurrence = 1
 	html_changed = False
 
 	try:
@@ -2197,7 +2822,7 @@ async def execute_rich_text_edit(
 				browser,
 				node,
 				_WRITE_HTML_JS,
-				[mode, sanitized.html, sanitized.plain_text, sanitized.is_plain_text],
+				[mode, sanitized.html, sanitized.plain_text, sanitized.is_plain_text, sanitized.starts_with_block],
 			)
 			data = json.loads(raw_res) if isinstance(raw_res, str) else {}
 			engine = str(data.get('engine') or '')
@@ -2230,7 +2855,26 @@ async def execute_rich_text_edit(
 			touches_styled = bool(prep.get('touchesStyledInline'))
 			root_style = prep.get('rootStyle') or {}
 			before_norm_text = prep.get('beforeNormText') if isinstance(prep.get('beforeNormText'), str) else None
+			before_prefix = prep.get('beforePrefix') if isinstance(prep.get('beforePrefix'), str) else None
+			before_suffix = prep.get('beforeSuffix') if isinstance(prep.get('beforeSuffix'), str) else None
 			before_match_count = int(prep.get('matchCount') or 0)
+			chosen_occurrence = int(prep.get('chosenOccurrence') or 1)
+			if prep.get('hasFocus') is False:
+				return RichTextEditResult(
+					ok=False,
+					editor_label=editor.label,
+					node=node,
+					engine=engine,
+					error='Rich-text editor did not retain focus before local edit.',
+				)
+			if prep.get('selectionValid') is False:
+				return RichTextEditResult(
+					ok=False,
+					editor_label=editor.label,
+					node=node,
+					engine=engine,
+					error='Rich-text editor selection shifted or was lost before local edit.',
+				)
 
 			if mode == 'delete_text':
 				await _cdp_press_backspace(browser, node)
@@ -2312,14 +2956,24 @@ async def execute_rich_text_edit(
 			expectations = {
 				'mode': mode,
 				'beforeNormText': before_norm_text,
+				'beforePrefix': before_prefix,
+				'beforeSuffix': before_suffix,
 				'beforeTargetCount': before_match_count,
+				'chosenOccurrence': chosen_occurrence,
 				'htmlChanged': html_changed,
 				'plainText': sanitized.plain_text,
+				'hasBlockMarkup': sanitized.has_block_markup,
+				'startsWithBlock': sanitized.starts_with_block,
+				'expectedBlocks': sanitized.block_lines,
 				'targetText': target_text or '',
 				'runs': [r.to_js_dict() for r in sanitized.runs],
 				'ulItems': sanitized.ul_items,
 				'olItems': sanitized.ol_items,
+				'ulLists': sanitized.ul_lists,
+				'olLists': sanitized.ol_lists,
 				'tableCells': sanitized.table_cells,
+				'tableRows': sanitized.table_rows,
+				'tables': sanitized.tables,
 			}
 			ver_raw = await _call_on_node(
 				browser,
@@ -2329,13 +2983,19 @@ async def execute_rich_text_edit(
 				await_promise=False,
 			)
 			ver = json.loads(ver_raw) if isinstance(ver_raw, str) else {}
-			text_verified = bool(ver.get('textVerified', True))
-			style_verified = bool(ver.get('styleVerified', True))
-			stripped = list(ver.get('strippedOrRemapped') or [])
-			if ver.get('engine'):
+			if not isinstance(ver, dict) or not ver.get('ok') or 'textVerified' not in ver:
+				text_verified = False
+				style_verified = False
+				err_msg = (ver.get('error') if isinstance(ver, dict) else None) or 'Rich-text verification failed.'
+				stripped = [str(err_msg)]
+			else:
+				text_verified = bool(ver['textVerified'])
+				style_verified = bool(ver.get('styleVerified', False))
+				stripped = list(ver.get('strippedOrRemapped') or [])
+			if isinstance(ver, dict) and ver.get('engine'):
 				engine = str(ver['engine'])
 		elif mode == 'delete_text':
-			# Verify target_text match count actually decreased after Backspace.
+			# Verify target_text match count decreased AND exact chosen occurrence was removed (TOCTOU guard).
 			after_count = await _call_on_node(
 				browser,
 				node,
@@ -2343,16 +3003,36 @@ async def execute_rich_text_edit(
 				[target_text or ''],
 				await_promise=False,
 			)
-			if isinstance(after_count, int) and after_count >= 0 and before_match_count > 0:
-				text_verified = after_count < before_match_count
-			else:
-				text_verified = False
+			count_ok = (
+				isinstance(after_count, int) and after_count >= 0 and before_match_count > 0 and after_count < before_match_count
+			)
+			del_expectations = {
+				'mode': 'delete_text',
+				'beforeNormText': before_norm_text,
+				'beforePrefix': before_prefix,
+				'beforeSuffix': before_suffix,
+				'chosenOccurrence': chosen_occurrence,
+				'targetText': target_text or '',
+			}
+			ver_raw = await _call_on_node(
+				browser,
+				node,
+				_VERIFY_RICH_TEXT_JS,
+				[json.dumps(del_expectations, ensure_ascii=False)],
+				await_promise=False,
+			)
+			ver = json.loads(ver_raw) if isinstance(ver_raw, str) else {}
+			splice_ok = isinstance(ver, dict) and bool(ver.get('ok')) and bool(ver.get('textVerified'))
+			text_verified = count_ok and splice_ok
 			style_verified = text_verified
 			if not text_verified:
-				stripped.append(
-					f'delete_text did not remove "{(target_text or "")[:60]}" '
-					f'(match count stayed {after_count}/{before_match_count})'
-				)
+				if isinstance(ver, dict) and ver.get('strippedOrRemapped'):
+					stripped.extend(list(ver['strippedOrRemapped']))
+				if not count_ok:
+					stripped.append(
+						f'delete_text did not remove "{(target_text or "")[:60]}" '
+						f'(match count stayed {after_count}/{before_match_count})'
+					)
 
 		rt_format = await jev_state.read_rich_text_format(browser, node)
 		parts = [

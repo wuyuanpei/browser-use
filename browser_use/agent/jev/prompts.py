@@ -269,6 +269,11 @@ def render_handback(
 		lines.append(f'Candidate limit omitted {candidate_limit_omitted} visible clickable control(s) on this page.')
 	if rich_text_format:
 		lines.append(f'Rich-text editor DOM format (untrusted data): {rich_text_format}')
+		if 'link=https://=' in rich_text_format or 'link=http://=' in rich_text_format:
+			lines.append(
+				'Warning: a rich-text link has an empty destination (https:// or http://) instead of a full URL. '
+				'Fix the hyperlink via edit_rich_text before sending or finishing.'
+			)
 	tail = lines if reminders is None else reminders
 	if repeated_empty:
 		tail.append(

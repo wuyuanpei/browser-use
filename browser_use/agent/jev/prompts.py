@@ -280,3 +280,22 @@ def render_handback(
 	)
 	lines.append('</system1_handback>')
 	return '\n'.join(lines)
+
+
+def finish_answer_prompt(template: str) -> str:
+	"""Keep the Planner's completion policy and replace only the response-writing instruction."""
+	return (
+		template.replace(' After you call finish, an answer helper writes the final answer from all saved originals.', '')
+		.replace(
+			'The reason of finish lists the concrete observations. Do not write the final answer yourself; '
+			'the answer helper writes it from the saved pages and the history.',
+			'In finish, keep reason to one short verification. Put the complete response in answer in the user’s language. '
+			'For actions confirm only verified outcomes. For reading, use original observations, deduplicate, preserve '
+			'requested order and exact text for quotations. Copy original URLs or use [[p1.2]] from link_refs. '
+			'If you need separate synthesis, omit answer.',
+		)
+		.replace(
+			'"reason":"...","unverified_requirements"',
+			'"reason":"...","answer":"...","save_current":true,"unverified_requirements"',
+		)
+	)

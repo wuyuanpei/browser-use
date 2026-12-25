@@ -441,8 +441,17 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			if active_jev.mode == 'isolated':
 				max_actions_per_step = 1
 			if active_jev.planner_max_tokens is not None and getattr(self.llm, 'max_tokens', False) is None:
+				import os
+
 				caller_llm = self.llm
 				cap = active_jev.planner_max_tokens
+				if (
+					active_jev.mode == 'isolated'
+					and os.getenv('JEV_FINISH_ANSWER') == '1'
+					and not active_jev.answer_prompt
+					and 'planner_max_tokens' not in active_jev.model_fields_set
+				):
+					cap = max(cap, 4096)
 				caller_dict = getattr(caller_llm, '__dict__', {})
 				patched_ainvoke = caller_dict.get('ainvoke')
 				cloned: BaseChatModel | None = None
@@ -615,6 +624,10 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			planner_include_attributes = [attr for attr in base_attrs if attr != 'id']
 			planner_include_image_src = False
 
+		if self._jev is not None:
+			extend_system_message = self._jev.planner_options.extend_prompt(
+				extend_system_message, save_current=self._jev.save_current
+			)
 		self._message_manager = MessageManager(
 			task=self.task,
 			system_message=SystemPrompt(
@@ -633,12 +646,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				jev_execution_feedback=self._jev is not None and self._jev.execution_feedback,
 				jev_formatted_input=self._jev is not None and self._jev.formatted_input and not self._jev.skills,
 				jev_rich_source=self._jev is not None and self._jev.rich_source and not self._jev.skills,
-				jev_compact_output=bool(
-					not self.settings.flash_mode
-					and self.settings.use_thinking
-					and active_jev is not None
-					and active_jev.compact_planner_output
-				),
+				jev_skills=self._jev is not None and bool(self._jev.skills),
+				jev_finish_answer=self._jev is not None and self._jev._finish_answer,
+				jev_compact_output=self._use_compact_planner_output(),
 			).get_system_message(),
 			file_system=self.file_system,
 			state=self.state.message_manager_state,
@@ -655,6 +665,18 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			max_clickable_elements_length=self.settings.max_clickable_elements_length,
 			include_image_src=planner_include_image_src,
 		)
+		if self._jev is not None and override_system_message is None:
+			saved_system = self._message_manager.state.history.system_message
+			current_system = self._message_manager.system_prompt
+			is_framework_prompt = saved_system is None or (
+				isinstance(saved_system.content, str)
+				and (
+					saved_system.content.startswith('You are the planner of a browser agent.')
+					or (self._jev.settings.mode == 'collaborative' and saved_system.content.startswith('You are an AI agent'))
+				)
+			)
+			if is_framework_prompt and (saved_system is None or saved_system.content != current_system.content):
+				self._message_manager._set_message_with_type(current_system, 'system')
 
 		if self.sensitive_data:
 			# Check if sensitive_data has domain-specific credentials
@@ -910,13 +932,24 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			return AgentOutput.type_with_custom_actions(actions)
 		return AgentOutput.type_with_custom_actions_no_thinking(actions)
 
-	def _planner_output_model_for_actions(self, actions: type[ActionModel]) -> type[AgentOutput]:
+	def _use_compact_planner_output(self) -> bool:
+		"""Return True when the stripped 3-key compact AgentOutput schema is safe and enabled."""
 		if (
-			not self.settings.flash_mode
-			and self.settings.use_thinking
-			and self._jev is not None
-			and self._jev.settings.compact_planner_output
+			self._jev is None
+			or not self._jev.settings.compact_planner_output
+			or not self.settings.use_thinking
+			or self.settings.flash_mode
 		):
+			return False
+		# Non-thinking DeepSeek models (e.g. deepseek-flash) lose the AgentOutput envelope when
+		# evaluation_previous_goal / next_goal are stripped from the tool schema, flattening inner
+		# action params to top-level. Keep the full AgentOutput schema for them.
+		if getattr(self.llm, 'provider', None) == 'deepseek' and not getattr(self.llm, 'thinking', False):
+			return False
+		return True
+
+	def _planner_output_model_for_actions(self, actions: type[ActionModel]) -> type[AgentOutput]:
+		if self._use_compact_planner_output():
 			return AgentOutput.type_with_custom_actions_compact_thinking(actions)
 		return self._output_model_for_actions(actions)
 
@@ -1377,10 +1410,16 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				pending_state_kwargs['component_hints'] = planner_hints(
 					self._jev.component_facts,
 					self._jev.covered_fields,
+					compact_rows=self._jev.input_views.compact_rows,
 					keep_indices=self._jev.skills is not None,
+					purify=self._jev.input_views.purify_planner_dom,
 				)
-			if self._jev is not None and self._jev.planner_context is not None:
-				pending_state_kwargs['render_state'] = self._jev.render_planner_state
+			if self._jev is not None:
+				if self._jev.planner_context is not None:
+					pending_state_kwargs['render_state'] = self._jev.render_planner_state
+				else:
+					pending_state_kwargs['compact_jev_history'] = self._jev.planner_options.history
+				pending_state_kwargs['calendar_first'] = self._jev.planner_options.layout
 			self._message_manager.create_state_messages(**pending_state_kwargs)
 		input_messages = self._message_manager.get_messages()
 		self.logger.debug(
@@ -1854,10 +1893,15 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		else:
 			self._jev.finish_only = True
 			if self._isolated_jev():
+				detail_line = (
+					'Keep "reason" short and put your complete verified response in "answer" of "finish".'
+					if self._jev._finish_answer
+					else 'Put everything you verified into the reason of "finish".'
+				)
 				message = (
 					f'{reason} Your only tool available is the "finish" tool. No other tool is available.\n'
 					'If the task is not yet fully finished as requested by the user, set success in "finish" to false. Else set it to true.\n'
-					'Put everything you verified into the reason of "finish".'
+					f'{detail_line}'
 				)
 		self._message_manager._add_context_message(UserMessage(content=message))
 

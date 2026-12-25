@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from browser_use.agent.jev.planner_options import COLLECT_RULE
 from browser_use.agent.jev.rules import content_lines, document_key, http_url, observed_link_pairs
 from browser_use.agent.jev.views import NEW_TEXT_MAX_CHARS, PAGE_TEXT_LIMIT, Observation, SourceProgressDelegateParams, SubgoalRun
 
@@ -347,11 +348,14 @@ class CaptureStore:
 		include_records: bool = True,
 		save_current: bool = False,
 		first_capture: int = 0,
+		omit_objective: bool = False,
+		collect_in_prompt: bool = False,
 	) -> str:
 		records = self.records[first_capture:]
 		last = 'Last subgoal: none.'
 		if run and run.handback:
-			last = f'Last subgoal: {run.id} "{run.params.objective}" - handed back ({run.handback.reason}) after {len(run.executed_actions)} of {run.max_actions} actions.'
+			objective = '' if omit_objective else f' "{run.params.objective}"'
+			last = f'Last subgoal: {run.id}{objective} - handed back ({run.handback.reason}) after {len(run.executed_actions)} of {run.max_actions} actions.'
 		during = sum(r.run_id == run.id for r in records) if run else 0
 		saved = bool(page and self.is_saved(*page))
 		available = bool(page and urlsplit(page[0]).scheme in {'http', 'https'} and content_lines(page[1]) and not saved)
@@ -368,14 +372,8 @@ class CaptureStore:
 				'If this viewport contains requested evidence, set save_current=true inside delegate_subgoal or finish '
 				'to retain the original text and URL now. No separate save stage is needed.'
 			)
-		elif available:
-			lines.append(
-				'COLLECT saves the current viewport text, while browser_state can include other items offscreen. '
-				'For multi-item reading, if the viewport contains an unsaved requested body, make saving it the '
-				'next stage before scrolling to another item. One capture can cover items visible together. '
-				'Associate an expand control with its own item using its container or surrounding text. '
-				'For a truncated body, expand that item and save the newly revealed text.'
-			)
+		elif available and not collect_in_prompt:
+			lines.append(COLLECT_RULE)
 		if not include_records:
 			return '\n'.join([*lines, '</jev_state>'])
 		for record in records:
@@ -384,6 +382,37 @@ class CaptureStore:
 				preview = self._preview_summary(record)
 				summary_text = f'[preview] {preview}' if preview else '(summary unavailable)'
 			lines.append(f'- {record.id} | {record.url} | {record.title} | {summary_text}')
-			if record.links:
-				lines.append('  links: ' + '; '.join(f'{link["text"]} -> {link["url"]}' for link in record.links[:10]))
+			if display_links := _display_capture_links(record):
+				lines.append('  links: ' + '; '.join(f'{link["text"]} -> {link["url"]}' for link in display_links))
 		return '\n'.join([*lines, '</jev_state>'])
+
+
+_REGULATORY_HOSTS = frozenset({'beian.miit.gov.cn', 'beian.gov.cn', 'beian.mps.gov.cn'})
+
+
+def _is_regulatory_host(host: str) -> bool:
+	return bool(host) and any(host == domain or host.endswith('.' + domain) for domain in _REGULATORY_HOSTS)
+
+
+def _display_capture_links(record: Capture, *, limit: int = 6) -> list[dict[str, str]]:
+	"""Trim unambiguous regulatory footer noise for Planner display while keeping raw record.links intact."""
+	if not record.links:
+		return []
+	try:
+		page_host = (urlsplit(record.url).hostname or '').lower().rstrip('.')
+	except ValueError:
+		page_host = ''
+	primary: list[dict[str, str]] = []
+	secondary: list[dict[str, str]] = []
+	for link in record.links:
+		try:
+			host = (urlsplit(link['url']).hostname or '').lower().rstrip('.')
+		except ValueError:
+			host = ''
+		if _is_regulatory_host(host):
+			continue
+		if page_host and (host == page_host or host.endswith('.' + page_host)):
+			primary.append(link)
+		else:
+			secondary.append(link)
+	return (primary + secondary)[:limit]

@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable
+from datetime import date, timedelta
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
@@ -157,10 +158,23 @@ class ModelHelpers:
 			return ''
 		return None
 
-	async def summary(self, page: dict, *, original_goal: str = '', step: int | None = None) -> str:
+	async def summary(
+		self,
+		page: dict,
+		*,
+		original_goal: str = '',
+		task_date: date | None = None,
+		step: int | None = None,
+	) -> str:
 		payload: dict[str, Any] = {'page': page}
 		if original_goal:
 			payload['original_goal'] = original_goal
+		if task_date is not None:
+			weekdays = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+			payload['task_date'] = {
+				'today': f'{task_date.isoformat()} ({weekdays[task_date.weekday()]})',
+				'offsets': {f'+{offset}d': (task_date + timedelta(days=offset)).isoformat() for offset in (1, 2, 3)},
+			}
 		response = await asyncio.wait_for(
 			self._call('summary', self.settings.summary_prompt or prompts.SUMMARY_PROMPT, payload, SummaryReply, step=step),
 			self.timeout,

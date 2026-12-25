@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import date, datetime
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path
@@ -23,6 +24,7 @@ from browser_use.agent.jev import (
 	components,
 	decision,
 	diagnostics,
+	identity,
 	pruning,
 	rich_text,
 	rules,
@@ -451,6 +453,7 @@ class JevExecutor:
 		self._effect_basis: EffectBasis | None = None
 		self._effects: dict[int, dict[str, Any]] = {}
 		self._budget_started = monotonic()
+		self._task_date: date = datetime.now().astimezone().date()
 		self.trace = JevTrace(Path(settings.trace_path or agent.agent_directory / 'jev_trace.jsonl'), agent.id)
 		self.gate = CheckGate(settings.checks, self.trace)
 		self.runs: list[SubgoalRun] = []
@@ -614,6 +617,7 @@ class JevExecutor:
 	def on_new_task(self):
 		"""Start a new delegation history, reopening the backend after a completed run."""
 		self._budget_started = monotonic()
+		self._task_date = datetime.now().astimezone().date()
 		if self.skills:
 			self.skills.reset()
 		self._task_start_step = self.step
@@ -647,7 +651,6 @@ class JevExecutor:
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state = None
 		self._date_inputs.clear()
-		self.finish_only = False
 		if self.active_run:
 			self.active_run.status = 'handed_back'
 		for task in self._summary_tasks:
@@ -1397,7 +1400,9 @@ class JevExecutor:
 
 		async def _summarize() -> None:
 			try:
-				record.summary = await self.helpers.summary(payload, original_goal=self.agent.task, step=capture_step)
+				record.summary = await self.helpers.summary(
+					payload, original_goal=self.agent.task, task_date=self._task_date, step=capture_step
+				)
 				record.summary_status = 'ok'
 			except asyncio.CancelledError:
 				record.summary_status = 'failed'
@@ -2111,6 +2116,10 @@ class JevExecutor:
 			return 'loop_repeat', 'System1 was about to repeat the same action without new evidence of progress.'
 		return None
 
+	def _task_observations(self) -> list[Observation]:
+		start = self._task_observation_start()
+		return [o for o in self.observations[-24:] if o.step >= start and not o.state_error]
+
 	async def _action_check(self, run: SubgoalRun, obs: Observation, choice: decision.Decision) -> tuple[Stop | None, str | None]:
 		op, target = choice.operation, choice.target
 		executed = run.executed_actions
@@ -2137,7 +2146,29 @@ class JevExecutor:
 		stop = await self._risky_action(run, obs, choice)
 		if stop:
 			return stop, None
+		if op == 'CLICK' and target and identity.is_send_control(target):
+			send_block = identity.check_pre_send_recipient(
+				self.agent.task,
+				obs,
+				target,
+				executed_actions=self._task_scoped_actions(),
+				history_obs=self._task_observations(),
+			)
+			if send_block is not None:
+				self.trace.write(
+					'pre_send_recipient_blocked',
+					self.step,
+					run_id=run.id,
+					field=send_block.field,
+					source=send_block.source,
+					reason=send_block.reason,
+				)
+				return (
+					'text_unavailable',
+					send_block.reason or 'Blocked sending email: recipient is missing or unverified.',
+				), None
 		if op == 'TYPE_TEXT' and target:
+			history_obs = self._task_observations() if identity.is_recipient_field(target) else ()
 			if isinstance(run.params, FormattedDelegateParams) and run.params.formatted_body:
 				if not target.rich_text or target.value or self.agent.sensitive_data:
 					return ('text_unavailable', 'Formatted input requires an empty rich-text editor.'), None
@@ -2154,6 +2185,8 @@ class JevExecutor:
 					obs.candidates['TYPE_TEXT'],
 					goal=self.agent.task,
 					skills_enabled=bool(self.skills and (target.rich_text or target.input_type == 'url')),
+					obs=obs,
+					history_obs=history_obs,
 				)
 				source = 'inputs_literal' if text is not None else 'text_helper'
 			self.trace.write('text_value_source', self.step, run_id=run.id, target_key=target.key, source=source)
@@ -2164,6 +2197,28 @@ class JevExecutor:
 					)
 				except Exception:
 					text = None
+			if identity.is_recipient_field(target):
+				binding = identity.bind_recipient_value(
+					text, goal=self.agent.task, target=target, obs=obs, history_obs=history_obs
+				)
+				self.trace.write(
+					'value_binding',
+					self.step,
+					run_id=run.id,
+					field=binding.field,
+					source=binding.source,
+					evidence_id=binding.evidence_id,
+					resolved=binding.value is not None,
+					reason=binding.reason,
+				)
+				if binding.source == 'unresolved':
+					return (
+						'text_unavailable',
+						binding.reason
+						or f'Unverified recipient value for {target.element()}. Obtain the full email address first.',
+					), None
+				if binding.value is not None:
+					text = binding.value
 			if text is None:
 				return (
 					'text_unavailable',

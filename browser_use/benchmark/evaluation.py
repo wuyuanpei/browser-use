@@ -31,6 +31,17 @@ read the original text. Do not silently weaken a requested time window or demand
 For relative calendar dates, use derived_hints.date_hints, where offset_days=0 is the task's local start
 date. Use the listed dates and weekdays. Do not calculate additional dates. Use source evidence to
 assess requested time windows.
+Distinguish strictly between (a) a verified empty target collection, (b) an inaccessible target collection,
+and (c) insufficient evidence. When the task includes a conditional fallback such as "如果没有，则返回数据不足",
+being blocked by a login wall, unauthenticated redirect, CAPTCHA, anti-bot check, rate limit, or permission barrier
+means the target collection was NEVER accessed and NEVER establishes that the collection is empty; return not_met
+(or unknown if genuinely ambiguous), NEVER met.
+For write, send, create, publish, edit, or delete tasks, distinguish records that already existed before
+task_started_at from new outcomes created by this run's actions. A historical same-subject email, calendar
+invite, attachment/artifact (such as an .ics file or record ID), draft, or post with a timestamp earlier than
+task_started_at or lacking attribution to an action executed in this run MUST NOT be counted as proof of
+completion. If this run's submission clearly failed (e.g., "发送不成功"), an older historical successful record
+MUST NOT override that failure.
 For a requested time window or recent trend, cite evidence about the reported items or the exact list and
 its time scope. A current view, capture time, lifetime counts and recency labels on unrelated page sections
 do not establish that scope. For example, classic topics and their accumulated views can establish popular
@@ -212,7 +223,7 @@ def _verify_report(config: EvaluationModel, context: dict[str, Any], trace: dict
 
 
 CONTEXT_VERSION = 1
-PROMPT_VERSION = '2026-11-27.1'
+PROMPT_VERSION = '2026-12-25.1'
 
 
 def timestamp():

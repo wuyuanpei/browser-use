@@ -32,6 +32,7 @@ from browser_use.agent.jev.views import (
 	Observation,
 	OmissionReason,
 	Operation,
+	ScrollBinding,
 	ScrollEffect,
 	ScrollObservation,
 	ScrollRegion,
@@ -3572,6 +3573,100 @@ async def observe(
 			go_back_task.cancel()
 
 
+def _bind_offscreen_scroll_owners(
+	offscreen_clicks: list[Candidate],
+	selector_map: dict[int, EnhancedDOMTreeNode],
+	regions: list[ScrollRegion],
+	candidates: dict[str, list[Candidate]],
+	scroll: dict[str, int],
+	target_id: str | None,
+) -> list[ScrollBinding]:
+	"""Bind offscreen vertical click targets to the nearest scrollable ancestor that can bring them into view."""
+	scroll_up_keys = {c.key for c in candidates.get('SCROLL_UP', ())}
+	scroll_down_keys = {c.key for c in candidates.get('SCROLL_DOWN', ())}
+	all_scroll_keys = scroll_up_keys | scroll_down_keys
+	if not offscreen_clicks or not any(k != 'page' for k in all_scroll_keys):
+		return []
+
+	# (target_id, backend_node_id) -> (scroll_key, can_up, can_down)
+	containers: dict[tuple[str | None, int], tuple[str, bool, bool]] = {}
+	for r in regions:
+		can_up = (r.key in scroll_up_keys) and (r.scroll_top > 0)
+		can_down = (r.key in scroll_down_keys) and (r.scroll_top + r.client_height < r.scroll_height)
+		containers[(r.target_id, r.backend_node_id)] = (r.key, can_up, can_down)
+	for cand in (*candidates.get('SCROLL_UP', ()), *candidates.get('SCROLL_DOWN', ())):
+		if cand.index is None:
+			continue
+		snode = selector_map.get(cand.index)
+		if snode is None or snode.tag_name.lower() == 'iframe':
+			continue
+		node_key = (snode.target_id, snode.backend_node_id)
+		if node_key in containers:
+			continue
+		if snode.snapshot_node and snode.snapshot_node.scrollRects and snode.snapshot_node.clientRects:
+			sr = snode.snapshot_node.scrollRects
+			cr = snode.snapshot_node.clientRects
+			can_up = (cand.key in scroll_up_keys) and (sr.y > 0)
+			can_down = (cand.key in scroll_down_keys) and (sr.y + cr.height < sr.height - 1)
+		else:
+			can_up = cand.key in scroll_up_keys
+			can_down = cand.key in scroll_down_keys
+		containers[node_key] = (cand.key, can_up, can_down)
+
+	page_can_up = ('page' in scroll_up_keys) and (
+		(scroll.get('pixels_above', 0) > 0) or (scroll.get('center_pixels_above', 0) > 0)
+	)
+	page_can_down = ('page' in scroll_down_keys) and (
+		(scroll.get('pixels_below', 0) > 0) or (scroll.get('center_pixels_below', 0) > 0)
+	)
+
+	bindings: list[ScrollBinding] = []
+	for field in offscreen_clicks:
+		off_dir = field.context.get('offscreen')
+		needed_dir: Literal['up', 'down'] | None = 'up' if off_dir == 'above' else 'down' if off_dir == 'below' else None
+		if needed_dir is None or field.index is None:
+			continue
+		node = selector_map.get(field.index)
+		if node is None:
+			continue
+		crossed_frame = bool(target_id and node.target_id and node.target_id != target_id)
+		owner_key: str | None = None
+		if not crossed_frame:
+			curr = node.parent
+			hops = 0
+			while curr is not None and hops < 128:
+				hops += 1
+				if curr.node_type == NodeType.DOCUMENT_NODE:
+					if curr.parent is not None and curr.parent.tag_name in {'iframe', 'frame'}:
+						crossed_frame = True
+					break
+				if curr.tag_name in {'iframe', 'frame'}:
+					crossed_frame = True
+					break
+				if curr.target_id != node.target_id or (
+					curr.frame_id is not None and node.frame_id is not None and curr.frame_id != node.frame_id
+				):
+					crossed_frame = True
+					break
+				entry = containers.get((curr.target_id, curr.backend_node_id))
+				if entry is not None:
+					s_key, can_up, can_down = entry
+					if (needed_dir == 'down' and can_down) or (needed_dir == 'up' and can_up):
+						owner_key = s_key
+						break
+					# Inner container is at its scroll boundary in needed_dir; continue walking up for scroll chaining.
+				curr = curr.parent
+		if owner_key is None and not crossed_frame:
+			if needed_dir == 'down' and page_can_down:
+				owner_key = 'page'
+			elif needed_dir == 'up' and page_can_up:
+				owner_key = 'page'
+		if owner_key is not None:
+			field.context['scroll_owner'] = owner_key
+			bindings.append(ScrollBinding(target_key=field.key, scroll_key=owner_key, direction=needed_dir))
+	return bindings
+
+
 async def _observe_body(
 	browser_session: BrowserSession,
 	summary: BrowserStateSummary,
@@ -3763,6 +3858,9 @@ async def _observe_body(
 	_describe_toolbar_toggles(clicks, summary.dom_state.selector_map)
 	_describe_color_swatches(clicks, summary.dom_state.selector_map)
 	_describe_table_grid_cells(clicks, summary.dom_state.selector_map)
+	scroll_bindings = _bind_offscreen_scroll_owners(
+		offscreen_clicks, summary.dom_state.selector_map, regions, candidates, scroll, target_id
+	)
 	editor_format: str | None = None
 	editor_format_node: tuple[str, int] | None = None
 	if not summary.state_error:
@@ -3811,6 +3909,7 @@ async def _observe_body(
 		links=rendered['links'],
 		candidates=candidates,
 		offscreen_clicks=offscreen_clicks,
+		scroll_bindings=scroll_bindings,
 		scroll_regions=regions,
 		scroll_observation=scroll_observation,
 		audit=audit,

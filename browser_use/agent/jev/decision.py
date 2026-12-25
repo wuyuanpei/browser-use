@@ -4,10 +4,11 @@ import json
 import math
 import re
 import unicodedata
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Any, Literal, Protocol, cast, get_args
 from urllib.parse import urlsplit
 
+from browser_use.agent.jev import identity
 from browser_use.agent.jev import questions as wording
 from browser_use.agent.jev.rules import http_url
 from browser_use.agent.jev.views import (
@@ -333,6 +334,8 @@ def _operation_target(candidate: Candidate, *, include_href: bool = True) -> str
 	notes: list[str] = []
 	if offscreen := candidate.context.get('offscreen'):
 		notes.append(f'offscreen:{offscreen}')
+	if scroll_owner := candidate.context.get('scroll_owner'):
+		notes.append(f'scroll_owner:{scroll_owner}')
 	if candidate.editable and candidate.states.get('focused'):
 		notes.append('editable and already focused')
 	for state_name in ('pressed', 'checked', 'indeterminate', 'selected', 'expanded'):
@@ -926,7 +929,15 @@ def resolve_input_literal(
 	*,
 	goal: str | None = None,
 	skills_enabled: bool = False,
+	obs: Observation | None = None,
+	history_obs: Sequence[Observation] = (),
 ) -> str | None:
+	def _validate_recipient(val: str | None) -> str | None:
+		if val is None or not identity.is_recipient_field(target):
+			return val
+		binding = identity.bind_recipient_value(val, goal=goal, target=target, obs=obs, history_obs=history_obs)
+		return binding.value if binding.source != 'unresolved' else None
+
 	if not inputs or not inputs.strip():
 		return None
 	if is_auxiliary_rich_text_candidate(target):
@@ -941,7 +952,7 @@ def resolve_input_literal(
 			and not re.search(r'[,，、;；\r\n]', inputs)
 			and not _defer_literal(inputs, target, goal, skills_enabled=skills_enabled)
 		):
-			return inputs
+			return _validate_recipient(inputs)
 		return None
 	pairs: list[tuple[str, str]] = []
 	for item in re.split(r'[;；\r\n]+', inputs):
@@ -976,10 +987,14 @@ def resolve_input_literal(
 					_matches(key, o_exp, o_hints, False) for o_exp, o_hints in other_sets
 				):
 					return None
-		return None if _defer_literal(matched[0], target, goal, skills_enabled=skills_enabled) else matched[0]
+		return (
+			None if _defer_literal(matched[0], target, goal, skills_enabled=skills_enabled) else _validate_recipient(matched[0])
+		)
 	# Single unnamed editable field on the page with a single key=value input (e.g. bare note title input).
 	if not matched and len(pairs) == 1 and len(fields) == 1 and fields[0].key == target.key and not target.name:
-		return None if _defer_literal(pairs[0][1], target, goal, skills_enabled=skills_enabled) else pairs[0][1]
+		return (
+			None if _defer_literal(pairs[0][1], target, goal, skills_enabled=skills_enabled) else _validate_recipient(pairs[0][1])
+		)
 	return None
 
 

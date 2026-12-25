@@ -950,14 +950,17 @@ class BaselineManager:
 				page['screenshot_url'] = observations[-1].get('screenshot_url')
 			return prepared
 
-		def write_snapshot(snapshot: dict[str, Any]) -> None:
+		def write_snapshot(snapshot: dict[str, Any], *, compact: bool = False) -> None:
 			snapshot = self.clean(snapshot)
-			atomic_json(folder / 'trace.json', snapshot)
+			atomic_json(folder / 'trace.json', snapshot, indent=None if compact else 2)
 			result = snapshot.get('result')
 			atomic_json(folder / 'result.json', result)
 			(folder / 'result.md').write_text((result or {}).get('markdown', ''), encoding='utf-8')
 			if partial := snapshot.get('partial_result'):
 				(folder / 'partial-result.md').write_text(partial['markdown'], encoding='utf-8')
+
+		def write_snapshot_periodic(snapshot: dict[str, Any]) -> None:
+			write_snapshot(snapshot, compact=True)
 
 		def publish_memory(snapshot: dict[str, Any]) -> None:
 			calls = snapshot.get('model_calls', [])
@@ -997,7 +1000,9 @@ class BaselineManager:
 						risk_calls=roles['risk']['calls'],
 					)
 
-		publisher = AttemptPublisher(publish_memory, write_snapshot, prepare=prepare_snapshot)
+		publisher = AttemptPublisher(
+			publish_memory, write_snapshot, prepare=prepare_snapshot, write_disk_periodic=write_snapshot_periodic
+		)
 
 		def event(record: RunEvent):
 			nonlocal terminal_time, terminal_finish

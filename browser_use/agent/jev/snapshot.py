@@ -136,10 +136,13 @@ def planner_outline(frame: PageFrame, nodes: dict[int, 'EnhancedDOMTreeNode']) -
 
 
 def _body(frame: PageFrame) -> str:
-	# AgentMessagePrompt can supply the block with or without its outer tags.
+	# AgentMessagePrompt can supply the block with or without its outer tags and trailing newline.
 	text = frame.browser_state
-	if text.startswith('<browser_state>\n') and text.endswith('\n</browser_state>'):
-		return text.removeprefix('<browser_state>\n').removesuffix('\n</browser_state>')
+	if text.startswith('<browser_state>\n'):
+		if text.endswith('\n</browser_state>\n'):
+			return text.removeprefix('<browser_state>\n').removesuffix('\n</browser_state>\n')
+		if text.endswith('\n</browser_state>'):
+			return text.removeprefix('<browser_state>\n').removesuffix('\n</browser_state>')
 	return text
 
 

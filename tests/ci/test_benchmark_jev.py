@@ -30,7 +30,7 @@ from browser_use.benchmark.models import (
 )
 from browser_use.benchmark.tasks import CaseProbe
 from browser_use.benchmark.token_usage import aggregate_token_usage, token_usage
-from tests.ci.jev_support import capture_logger
+from tests.ci.jev_support import FakeJev, capture_logger
 
 
 def test_baseline_score_keeps_late_evidence_without_counting_it_as_a_pass():
@@ -707,7 +707,7 @@ def _save_work_fixture(
 				if policy == 'smart' and not jpeg:
 					choice = 'UNABLE'
 			elif name == 'click_target':
-				choice = next(k for k, v in criteria.items() if '"Save"' in v['element'])
+				choice = FakeJev._find(criteria, '"Save"')
 			else:
 				choice = next(iter(criteria))
 			assert choice in criteria
@@ -715,7 +715,7 @@ def _save_work_fixture(
 			if name == 'operation' and choice == 'CLICK':
 				probabilities.update(CLICK=0.75, UNABLE=0.25)
 			elif name == 'click_target':
-				other = next(k for k, v in criteria.items() if '"Cancel"' in v['element'])
+				other = FakeJev._find(criteria, '"Cancel"')
 				probabilities.update({choice: 0.65, other: 0.35})
 			answers[name] = {'choice': choice, 'confidence': probabilities[choice], 'probabilities': probabilities}
 		return Response(
@@ -1117,7 +1117,9 @@ def test_workbench_waits_for_body_of_new_tab(httpserver, httpserver_ipv4, tmp_pa
 		run.close()
 
 
-def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, tmp_path, monkeypatch):
+@pytest.mark.parametrize('component_view', ['both', 'off'])
+def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, tmp_path, monkeypatch, component_view):
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', component_view)
 	settings, saved, requests = _save_work_fixture(httpserver, httpserver_ipv4, tmp_path, monkeypatch, 'always', image_error=415)
 	manager, batch, running_status = _run_save_batch(httpserver, tmp_path, monkeypatch, settings)
 	run_id = batch['id']
@@ -1163,6 +1165,12 @@ def test_baseline_recovers_after_jev_rejects_image(httpserver, httpserver_ipv4, 
 		assert '415' not in evaluate(hint)
 		evaluate(f'document.querySelector(\'[data-call-id="{rejected["id"]}"]\').click()')
 		assert 'HTTP 415' in evaluate(hint)
+		targets = rejected['request']['questions']['click_target']['criteria']
+		for label in ('Save', 'Cancel'):
+			key = FakeJev._find(targets, f'"{label}"')
+			assert isinstance(targets[key], str) == (component_view == 'both')
+			assert label in evaluate(f'document.querySelector(\'#choices [data-action="{key}"]\').textContent')
+			assert evaluate(f'Boolean(document.querySelector(\'#targets [data-action="{key}"]\'))')
 		evaluate(
 			"const mode=document.querySelector('#execution-mode'); mode.value='isolated'; mode.dispatchEvent(new Event('change')); document.querySelector('#screenshot-smart').click()"
 		)
@@ -1223,6 +1231,35 @@ def test_workbench_archives_candidates_and_offscreen_omissions(httpserver, https
 		assert any(probe.get('visible') and probe.get('hit', {}).get('id') == 'save' for probe in live['nodes'])
 	finally:
 		run.close()
+
+
+def test_compact_ledger_restores_names_roles_and_context(tmp_path):
+	from browser_use.benchmark.ledger import decision_rows
+
+	context = {'table_row': 'Writing "A"', 'table_column': 'Strong', 'section': 'Skills'}
+	criteria = {
+		'1': 'radio row="Writing \\"A\\"" col="Strong" value="on" checked=true section="@" xywh=4,5,6,7',
+		'2': 'button "Save" nearby_text="Book 2" item_position="2 of 3"',
+		'3': 'textbox "City" placeholder="Region" value="private" readonly=false',
+		'4': {'element': '[4] button "Old"', 'role': 'button', 'context': {'group': 'Legacy'}},
+	}
+	call = {
+		'id': 1,
+		'kind': 'jev',
+		'bu_step': 1,
+		'request': {'state': {'page': {'section=@': 'Skills'}}, 'questions': {'click_target': {'criteria': criteria}}},
+		'response': {'answers': {'click_target': {'choice': '1', 'probabilities': {'1': 0.7, '2': 0.2, '3': 0.1, '4': 0}}}},
+	}
+	event = {'event': 'system1_decision', 'run_id': 'sg1', 'step': 1, 'operation': 'CLICK'}
+	(tmp_path / 'events.jsonl').write_text(json.dumps({'event': 'model_start', 'call': call}), encoding='utf-8')
+	(tmp_path / 'jev_trace.jsonl').write_text(json.dumps(event), encoding='utf-8')
+	[row] = decision_rows(tmp_path)
+	assert row.selected_target == {'key': '1', 'name': '', 'role': 'radio', 'context': context, 'probability': 0.7}
+	selected, button, field, old = row.top_candidates_by_question['click_target']
+	assert selected == row.selected_target
+	assert button['name'] == 'Save' and button['context'] == {'nearby_text': 'Book 2', 'item_position': '2 of 3'}
+	assert field['name'] == 'City' and field['context'] == {} and 'private' not in str(field)
+	assert old['name'] == 'Old' and old['context'] == {'group': 'Legacy'}
 
 
 def test_workbench_decision_ledger_matches_the_archived_decisions(httpserver, httpserver_ipv4, tmp_path, monkeypatch):

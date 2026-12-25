@@ -1,6 +1,7 @@
 """Exercise the real BU loop against a local page and scripted model replies."""
 
 import json
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -363,3 +364,34 @@ async def test_editor_operations(jev_browser, httpserver, tmp_path, monkeypatch)
 	ex._routed_target = None
 	assert (await call('read_structure')).error
 	await ex.aclose()
+
+
+@pytest.mark.parametrize(('pilot', 'view'), [('Source', None), ('outline', None), ('outline', 'off')])
+async def test_skills_preserve_element_indices_with_component_view_and_outline(httpserver, tmp_path, monkeypatch, pilot, view):
+	monkeypatch.setenv('JEV_SKILLS', '1')
+	monkeypatch.setenv('JEV_COST_PILOT', pilot)
+	if view is None:
+		monkeypatch.delenv('BROWSER_USE_JEV_COMPONENT_VIEW', raising=False)
+	else:
+		monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', view)
+	url = serve_page(
+		httpserver,
+		'/indexed',
+		'<div contenteditable="true" role="textbox" aria-label="Editor" style="height:120px">Draft</div>'
+		'<button type="button">Submit</button>',
+	)
+	agent = make_agent(f'Open {url} and inspect the editor.', [OPEN, finish()], settings(httpserver, tmp_path))
+	ex = agent._jev
+	assert ex is not None and ex.skills is not None
+	assert ex.input_views.planner is (view is None)
+	spy = AsyncMock(wraps=ex.usage.invoke)
+	monkeypatch.setattr(ex.usage, 'invoke', spy)
+	history = await agent.run(max_steps=4)
+	assert history.is_successful()
+	plans = [c.args[3] for c in spy.await_args_list if c.args[1] == 'planner']
+	assert plans
+	state_text = str(plans[0][1].content)
+	assert state_text.count('<browser_state>') == 1 and state_text.count('</browser_state>') == 1
+	assert 'Interactive outline' not in state_text
+	assert re.search(r'\[\d+\]<?div\b[^>]*aria-label=Editor', state_text)
+	assert re.search(r'\[\d+\]<?button\b', state_text)

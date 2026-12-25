@@ -123,14 +123,14 @@ async def test_on_new_task_aligned_resets_capture_deduplication_consistently(tmp
 	obs = observation(page['url'], page['text'])
 	research = ex.captures.research_state(obs, 'sg2', first_capture=ex._first_capture)
 	assert research is not None and research['collect_available'] is True
-	# Vision disable & date inputs reset on new task even when backend was not closed.
-	ex._vision_disabled = {'reason': 'rejected'}
-	ex._vision_succeeded_once = True
+	# Per-task date inputs and finish_only reset on new task, while backend capability latch (_vision_disabled) persists.
+	ex._vision_disabled = {'status': 415, 'step': 1}
 	ex._date_inputs[(None, 1)] = cast(Any, object())
+	ex.finish_only = True
 	ex.on_new_task()
-	assert ex._vision_disabled is None
-	assert ex._vision_succeeded_once is False
+	assert ex._vision_disabled == {'status': 415, 'step': 1}
 	assert ex._date_inputs == {}
+	assert ex.finish_only is False
 	await ex.aclose()
 
 

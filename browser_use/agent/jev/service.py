@@ -630,8 +630,6 @@ class JevExecutor:
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state = None
 		self._date_inputs.clear()
-		self._vision_disabled = None
-		self._vision_succeeded_once = False
 		self.finish_only = False
 		if self.active_run:
 			self.active_run.status = 'handed_back'

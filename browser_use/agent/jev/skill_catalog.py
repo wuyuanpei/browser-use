@@ -693,12 +693,16 @@ def parse_skill_picks(raw: object, store: SkillStore) -> list[SkillPick] | None:
 			continue
 		pick = SkillPick(name=skill.name)
 		count = sum(1 for section in skill.sections if section.title)
-		wanted = record.get('sections')
-		if isinstance(wanted, list):
+		if 'sections' in record:
+			wanted = record['sections']
+			if not isinstance(wanted, list):
+				continue
 			for raw_sec in wanted:
 				index = _to_section_index(raw_sec)
 				if 1 <= index <= count and index not in pick.sections:
 					pick.sections.append(index)
+			if count > 0 and wanted and not pick.sections:
+				continue
 		pick.sections.sort()
 		picks.append(pick)
 	return picks
@@ -793,6 +797,7 @@ class SkillSession:
 	def __init__(self, store: SkillStore | None = None) -> None:
 		self._store: SkillStore = store if store is not None else _default_skill_store()
 		self._given: dict[str, set[int]] = {}
+		self.last_opening_used_fallback: bool = False
 
 	@property
 	def names(self) -> list[str]:
@@ -801,12 +806,36 @@ class SkillSession:
 	def menu(self) -> str:
 		return skill_pick_instructions(self._store)
 
+	def _has_known_skill_pick(self, picks: object) -> bool:
+		if not isinstance(picks, list):
+			return False
+		for item in picks:
+			if isinstance(item, SkillPick):
+				raw_name: object = item.name
+			elif isinstance(item, str):
+				raw_name = item
+			elif isinstance(item, Mapping):
+				raw_name = item.get('name')
+			else:
+				raw_name = None
+			if isinstance(raw_name, str) and self._store.get(clean_name(raw_name)) is not None:
+				return True
+		return False
+
 	def opening(self, task: str, url: str, picks: object = None) -> str:
 		parsed = parse_skill_picks(picks, self._store)
-		# An explicit [] is authoritative. An entirely unusable nonempty response is not.
+		# Distinguish: omitted/None or all-unknown picks (keyword fallback), explicit [] (empty),
+		# and known skill with all-invalid section numbers (do NOT silently widen via keyword fallback).
 		if picks and parsed == []:
+			if self._has_known_skill_pick(picks):
+				self.last_opening_used_fallback = False
+				return self._opening_from_picks([])
 			parsed = None
-		return self._opening_from_picks(parsed) if parsed is not None else self._opening_by_keywords(task, url)
+		if parsed is None:
+			self.last_opening_used_fallback = True
+			return self._opening_by_keywords(task, url)
+		self.last_opening_used_fallback = False
+		return self._opening_from_picks(parsed)
 
 	def _opening_from_picks(self, picks: list[SkillPick]) -> str:
 		parts: list[str] = []

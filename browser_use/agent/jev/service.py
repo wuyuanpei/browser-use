@@ -480,6 +480,8 @@ class JevExecutor:
 		self._source: _SOURCE = 'llm'
 		self._planner_attempt = 0
 		self._first_capture = 0
+		self._first_action = 0
+		self._task_start_step = 0
 		self._failed_finish_basis: _FinishSaveBasis | None = None
 		self._progress_urls: set[str] = set()
 		self._stalled_pages: dict[str, tuple[int, str]] = {}
@@ -587,11 +589,25 @@ class JevExecutor:
 			self.settings, self.settings.jev_api_key or os.getenv('TYPESAFE_API_KEY'), self.agent.llm, invoke=self._invoke_system1
 		)
 
+	def _task_scoped_captures(self) -> bool:
+		return self.planner_context is not None or self.save_current
+
+	def _capture_start(self) -> int:
+		return self._first_capture if self._task_scoped_captures() else 0
+
+	def _task_scoped_actions(self) -> list[ActionRecord]:
+		return self.task_actions[self._first_action :] if self._task_scoped_captures() else self.task_actions
+
+	def _task_observation_start(self) -> int:
+		return self._task_start_step if self._task_scoped_captures() else 0
+
 	def on_new_task(self):
 		"""Start a new delegation history, reopening the backend after a completed run."""
 		self._budget_started = monotonic()
 		if self.skills:
 			self.skills.reset()
+		self._task_start_step = self.step
+		self._first_action = len(self.task_actions)
 		if self._finish_answer:
 			self._finish_evidence = FinishEvidence()
 			self._finish_gap_reviewed = False
@@ -604,7 +620,7 @@ class JevExecutor:
 			self._effects.clear()
 		self._first_run = len(self.runs)
 		self._first_capture = len(self.captures.records)
-		if self.save_current:
+		if self._task_scoped_captures():
 			self.captures.start_task()
 		self._failed_finish_basis = None
 		self._planner_actions.clear()
@@ -613,14 +629,16 @@ class JevExecutor:
 		self._no_progress_runs = 0
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state = None
+		self._date_inputs.clear()
+		self.finish_only = False
+		if self.active_run:
+			self.active_run.status = 'handed_back'
 		for task in self._summary_tasks:
 			if not task.done():
 				task.cancel()
 		self._summary_tasks.clear()
 		if not self._closed:
 			return
-		if self.active_run:
-			self.active_run.status = 'handed_back'
 		self._handback_message = None
 		self.last_observation = None
 		self._routed_observation = None
@@ -717,7 +735,7 @@ class JevExecutor:
 		)
 		async def delegate_subgoal(params: DelegateSubgoalParams, browser_session: BrowserSession):
 			if isinstance(params, SourceProgressDelegateParams) and params.evidence_ids:
-				records = self.captures.records[self._first_capture :] if not self.agent.sensitive_data else []
+				records = self.captures.records[self._capture_start() :] if not self.agent.sensitive_data else []
 				params = params.model_copy(
 					update={'evidence_ids': valid_evidence_ids(params.evidence_ids, {record.id for record in records})}
 				)
@@ -958,14 +976,14 @@ class JevExecutor:
 		last_action = next(
 			(
 				action.step
-				for action in reversed(self.task_actions)
+				for action in reversed(self._task_scoped_actions())
 				if action.status == 'executed_ok' and action.operation not in {'COLLECT', 'WAIT'}
 			),
 			None,
 		)
 		captures = frozenset(
 			sha256(json.dumps([r.url, rules.content_lines(r.text), r.links], sort_keys=True).encode()).digest()
-			for r in self.captures.records[self._first_capture :]
+			for r in self.captures.records[self._capture_start() :]
 		)
 		return _FinishSaveBasis(target, url, document[1] if document else None, last_action, captures)
 
@@ -1600,7 +1618,7 @@ class JevExecutor:
 			run=self.runs[-1] if len(self.runs) > self._first_run else None,
 			handback=self._handback_message,
 			force_full=self.save_current and any(e.get('document_changed') for e in self._effects.values()),
-			captures=self.captures.records[self._first_capture :],
+			captures=self.captures.records[self._capture_start() :],
 			trace=self.trace,
 			step=self.step,
 		)
@@ -1616,12 +1634,12 @@ class JevExecutor:
 			page,
 			include_records=self.planner_context is None,
 			save_current=self.save_current,
-			first_capture=self._first_capture if self.save_current else 0,
+			first_capture=self._capture_start(),
 		)
 		messages = [UserMessage(content=context)]
 		if self.planner_context is not None:
 			self.planner_context.page = page
-		elif records := self.captures.records[self._first_capture :]:
+		elif records := self.captures.records[self._capture_start() :]:
 			limit = min(PAGE_TEXT_LIMIT, VISIBLE_TEXT_LIMIT // len(records))
 			sensitive = collect_sensitive_data_values(self.agent.sensitive_data or {})
 			evidence = [
@@ -2019,7 +2037,7 @@ class JevExecutor:
 			if text is None:
 				try:
 					text = await self.helpers.text(
-						self.agent.task, run, obs, target, [a for a in self.task_actions if a.executed]
+						self.agent.task, run, obs, target, [a for a in self._task_scoped_actions() if a.executed]
 					)
 				except Exception:
 					text = None
@@ -2111,7 +2129,7 @@ class JevExecutor:
 		error = None
 		try:
 			review = await self.helpers.authorize(
-				self.agent.task, run, obs, proposed, [a for a in self.task_actions if a.executed]
+				self.agent.task, run, obs, proposed, [a for a in self._task_scoped_actions() if a.executed]
 			)
 			allowed, reason = review.authorized, review.reason
 		except Exception as exc:
@@ -2195,7 +2213,7 @@ class JevExecutor:
 			obs,
 			run,
 			task,
-			self.task_actions,
+			self._task_scoped_actions(),
 			research,
 			vision=(str(uuid4()), image) if image else None,
 			execution_effects=self._effects if self.execution_feedback else None,
@@ -2849,7 +2867,9 @@ class JevExecutor:
 				aligned=known_url and not browser_state_summary.jev_alignment_drift,
 			)
 		else:
-			research = self.captures.research_state(obs, run.id, first_capture=self._first_capture if self.save_current else None)
+			research = self.captures.research_state(
+				obs, run.id, first_capture=self._first_capture if self._task_scoped_captures() else None
+			)
 		enter_field = self._enter_field(browser_state_summary, obs)
 		clicks, pruning_stats = await pruning.prune_click_targets(
 			agent.browser_session,
@@ -3651,8 +3671,9 @@ class JevExecutor:
 	def _trace_finish_urls(self, step: int, answer: str, records: Sequence[Capture]) -> None:
 		observed = {record.url for record in records}
 		observed.update(link['url'] for record in records for link in record.links)
+		obs_start = self._task_observation_start()
 		for obs in self.observations:
-			if not obs.state_error and obs.step >= self._finish_task_start:
+			if not obs.state_error and obs.step >= obs_start:
 				observed.add(obs.url)
 				observed.update(link['url'] for link in obs.links)
 		summary = self._routed_observation
@@ -3703,7 +3724,7 @@ class JevExecutor:
 		if evidence is not None:
 			finish = last['finish']
 			step = item.metadata.step_number
-			records = self.captures.records[self._first_capture :]
+			records = self.captures.records[self._capture_start() :]
 			pages = {r.id: r.url for r in records}
 			links = {}
 			current = None
@@ -3759,8 +3780,9 @@ class JevExecutor:
 		recent = []
 		seen_urls = set()
 		remaining = 12_000
+		obs_start = self._task_observation_start()
 		for obs in reversed(self.observations):
-			if evidence is not None and obs.step < self._finish_task_start:
+			if obs.step < obs_start:
 				break
 			if obs.state_error or not obs.visible_text or (url := rules.document_key(obs.url)) in seen_urls:
 				continue
@@ -3770,10 +3792,8 @@ class JevExecutor:
 			remaining -= len(text)
 			if not remaining:
 				break
-		answer_records = (
-			self.captures.records[self._first_capture :] if self.save_current or evidence is not None else self.captures.records
-		)
-		action_history = [decision.action_state(a, include_run=True) for a in self.task_actions if a.executed]
+		answer_records = self.captures.records[self._capture_start() :]
+		action_history = [decision.action_state(a, include_run=True) for a in self._task_scoped_actions() if a.executed]
 		if self._planner_actions:
 			action_history.extend(self._planner_actions)
 		payload = {

@@ -903,8 +903,8 @@ async def read_rich_text_format(browser: BrowserSession, node: EnhancedDOMTreeNo
 				const cs = win.getComputedStyle(el);
 				if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') continue;
 				const fw = parseInt(cs.fontWeight, 10);
-				const bold = (!isNaN(fw) && fw >= 600) || cs.fontWeight === 'bold' || Boolean(el.closest('b, strong'));
-				const italic = cs.fontStyle === 'italic' || cs.fontStyle === 'oblique' || Boolean(el.closest('i, em'));
+				const bold = !isNaN(fw) ? fw >= 600 : (cs.fontWeight === 'bold' || (cs.fontWeight !== 'normal' && Boolean(el.closest('b, strong'))));
+				const italic = cs.fontStyle ? /^(italic|oblique)/i.test(cs.fontStyle) : Boolean(el.closest('i, em'));
 				const deco = (cs.textDecorationLine || cs.textDecoration || '').toLowerCase();
 				const underline = deco.includes('underline') || Boolean(el.closest('u'));
 				const strike = deco.includes('line-through') || Boolean(el.closest('s, del, strike'));

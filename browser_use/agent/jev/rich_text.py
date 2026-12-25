@@ -147,8 +147,11 @@ def _safe_href(raw: str | None) -> str | None:
 		parsed = urlsplit(cleaned)
 	except ValueError:
 		return None
-	if parsed.scheme.lower() in {'http', 'https', 'mailto'}:
-		return cleaned
+	scheme = parsed.scheme.lower()
+	if scheme in {'http', 'https'}:
+		return cleaned if parsed.hostname else None
+	if scheme == 'mailto':
+		return cleaned if parsed.path.strip() else None
 	return None
 
 
@@ -652,11 +655,10 @@ _GENERIC_EDITOR_LABELS = frozenset({'div', 'body', 'html', 'p', 'section', 'arti
 _AUXILIARY_EDITOR_TOKENS = (
 	'webai',
 	'aiassistant',
-	'ai-assistant',
-	'ai_assistant',
 	'copilot',
 	'chatbot',
-	'sidebar',
+	'aichat',
+	'ai助手',
 )
 _GENERIC_EDITOR_HINTS = frozenset(
 	{
@@ -834,41 +836,53 @@ def resolve_rich_text_editor(
 		return blob
 
 	def _is_auxiliary_editor(ed: ResolvedEditor) -> bool:
-		haystack = f'{ed.label} {_editor_attr_blob(ed)}'.casefold()
+		haystack = re.sub(r'[\s_-]+', '', f'{ed.label} {_editor_attr_blob(ed)}'.casefold())
 		return any(tok in haystack for tok in _AUXILIARY_EDITOR_TOKENS)
 
 	if field_hint and field_hint.strip():
 		hint = ' '.join(field_hint.casefold().split())
-		matched = []
-		for ed in editors:
-			attr_blob = _editor_attr_blob(ed)
-			if hint in ed.label.casefold() or hint in attr_blob.casefold():
-				matched.append(ed)
-		if len(matched) == 1:
-			return matched[0], None
-		if len(matched) > 1:
-			editors = matched
-		elif len(editors) == 1 and (
-			editors[0].label.casefold() in _GENERIC_EDITOR_LABELS
-			or editors[0].label.casefold().endswith('(iframe body)')
-			or hint in _GENERIC_EDITOR_HINTS
-		):
-			# Single visible rich-text editor without matching DOM label (e.g. Draft.js <div contenteditable="true">
-			# whose placeholder lives in a sibling overlay, or unlabeled iframe body): accept generic hints directly.
-			return editors[0], None
-		elif hint in _GENERIC_EDITOR_HINTS:
-			# Generic body hint (e.g. "正文") on a page with multiple iframes (e.g. mail compose + AI sidebar):
-			# exclude clearly auxiliary iframes and fall through to focus / preferred_node / dominant-area selection.
+		if hint in _GENERIC_EDITOR_HINTS:
+			# Generic body hint (e.g. "正文", "body"): exclude auxiliary AI/chat iframes BEFORE matching
+			# so an AI widget titled "AI 正文助手" or a focused auxiliary iframe never wins over the main body.
 			non_aux = [ed for ed in editors if not _is_auxiliary_editor(ed)]
 			if non_aux:
 				editors = non_aux
+			if len(editors) == 1:
+				return editors[0], None
+			matched = [ed for ed in editors if hint in ed.label.casefold() or hint in _editor_attr_blob(ed).casefold()]
+			if len(matched) == 1:
+				return matched[0], None
+			if len(matched) > 1:
+				editors = matched
 		else:
-			labels = ', '.join(f'"{ed.label}"' for ed in editors[:6])
-			return None, f'No rich-text editor matched field_hint="{field_hint}". Visible editors: {labels}.'
-	elif len(editors) > 1:
-		non_aux = [ed for ed in editors if not _is_auxiliary_editor(ed)]
-		if non_aux:
-			editors = non_aux
+			matched = []
+			for ed in editors:
+				attr_blob = _editor_attr_blob(ed)
+				if hint in ed.label.casefold() or hint in attr_blob.casefold():
+					matched.append(ed)
+			if len(matched) == 1:
+				return matched[0], None
+			if len(matched) > 1:
+				editors = matched
+			elif len(editors) == 1 and (
+				editors[0].label.casefold() in _GENERIC_EDITOR_LABELS or editors[0].label.casefold().endswith('(iframe body)')
+			):
+				return editors[0], None
+			else:
+				labels = ', '.join(f'"{ed.label}"' for ed in editors[:6])
+				return None, f'No rich-text editor matched field_hint="{field_hint}". Visible editors: {labels}.'
+	else:
+		# No explicit hint: honor an explicit preferred_node binding first (e.g. follow-up select_text on the
+		# exact editor just edited), before filtering auxiliary iframes out of multi-editor fallbacks.
+		if preferred_node is not None:
+			pref_key = (preferred_node.target_id, preferred_node.backend_node_id)
+			for ed in editors:
+				if (ed.node.target_id, ed.node.backend_node_id) == pref_key:
+					return ed, None
+		if len(editors) > 1:
+			non_aux = [ed for ed in editors if not _is_auxiliary_editor(ed)]
+			if non_aux:
+				editors = non_aux
 
 	if len(editors) == 1:
 		return editors[0], None
@@ -1093,8 +1107,8 @@ const locateTargetRange = (host, targetText, occurrence) => {
 		matches = findAllMatches(flatHay, needle.replace(/\n/g, ' '));
 	}
 	if (!matches.length) {
-		const preview = (host.innerText || '').trim().slice(0, 180);
-		return { ok: false, error: `Target text "${targetText.slice(0, 60)}" not found in editor. Current text preview: "${preview}"` };
+		const bodyLen = (host.innerText || '').trim().length;
+		return { ok: false, error: `Target text not found in editor (editor_chars=${bodyLen}).` };
 	}
 	if (occurrence === 0 || (typeof occurrence === 'number' && occurrence < -1)) {
 		return { ok: false, error: `occurrence=${occurrence} is invalid; pass >= 1 or -1 for last.` };
@@ -1460,7 +1474,35 @@ _PREP_LOCAL_RANGE_JS = (
 		const inHost = host.contains(postRange.startContainer) && host.contains(postRange.endContainer);
 		if (inHost) {
 			if (mode === 'insert_before' || mode === 'insert_after') {
-				selectionValid = postRange.collapsed;
+				if (postRange.collapsed) {
+					let exactBoundary = false;
+					try {
+						if (expectedRange.startContainer.isConnected) {
+							exactBoundary = postRange.compareBoundaryPoints(win.Range.START_TO_START, expectedRange) === 0;
+						}
+					} catch (_) {}
+					if (exactBoundary) {
+						selectionValid = true;
+					} else {
+						const wantNorm = normalizeSearchStr(targetText || '').trim();
+						if (wantNorm) {
+							try {
+								const prefixRange = doc.createRange();
+								prefixRange.selectNodeContents(host);
+								prefixRange.setEnd(postRange.startContainer, postRange.startOffset);
+								const prefixNorm = normalizeSearchStr(prefixRange.toString());
+								const priorCount = findAllMatches(prefixNorm, wantNorm).length;
+								if (mode === 'insert_before') {
+									selectionValid = priorCount === (loc.chosenOccurrence - 1);
+								} else {
+									selectionValid = priorCount === loc.chosenOccurrence && prefixNorm.trimEnd().endsWith(wantNorm);
+								}
+							} catch (_) {
+								selectionValid = false;
+							}
+						}
+					}
+				}
 			} else if (!postRange.collapsed) {
 				let exactBoundaries = false;
 				try {
@@ -1756,12 +1798,12 @@ _VERIFY_RICH_TEXT_JS = (
 			const proto = parsed.protocol.toLowerCase();
 			if (proto === 'http:' || proto === 'https:') {
 				const hostPart = parsed.hostname.toLowerCase() + (parsed.port ? ':' + parsed.port : '');
-				const pathPart = parsed.pathname.replace(/\/+$/, '');
+				const pathPart = parsed.pathname === '/' ? '' : parsed.pathname;
 				return `${proto}//${hostPart}${pathPart}${parsed.search}${parsed.hash}`;
 			}
-			return proto + raw.slice(parsed.protocol.length).replace(/\/+$/, '');
+			return proto + raw.slice(parsed.protocol.length);
 		} catch (_) {
-			return raw.replace(/\/+$/, '');
+			return raw;
 		}
 	};
 
@@ -1853,9 +1895,9 @@ _VERIFY_RICH_TEXT_JS = (
 					stripped.push('append overwrote or dropped existing editor content');
 				} else {
 					const appendedTail = compactLive.slice(beforeCompact.length);
-					if (expectedCompact && !appendedTail.endsWith(expectedCompact)) {
+					if (expectedCompact && appendedTail !== expectedCompact) {
 						textVerified = false;
-						stripped.push('appended text was not placed at the end after existing content');
+						stripped.push('appended text did not match expected content at the end after existing content');
 					}
 				}
 			} else {
@@ -1883,10 +1925,29 @@ _VERIFY_RICH_TEXT_JS = (
 			}
 		}
 		if (textVerified && targetCompact && expectedCompact) {
-			const orderedPair = mode === 'insert_before' ? (expectedCompact + targetCompact) : (targetCompact + expectedCompact);
-			if (!compactLive.includes(orderedPair)) {
-				textVerified = false;
-				stripped.push(`inserted text was not placed immediately ${mode === 'insert_before' ? 'before' : 'after'} target_text`);
+			const occ = typeof exp.chosenOccurrence === 'number' && exp.chosenOccurrence >= 1 ? exp.chosenOccurrence : 1;
+			let placedAtOccurrence = false;
+			if (beforeCompact) {
+				const beforeMatches = findAllMatches(beforeCompact, targetCompact);
+				if (occ <= beforeMatches.length) {
+					const [mStart, mEnd] = beforeMatches[occ - 1];
+					const spliced = mode === 'insert_before'
+						? (beforeCompact.slice(0, mStart) + expectedCompact + beforeCompact.slice(mStart))
+						: (beforeCompact.slice(0, mEnd) + expectedCompact + beforeCompact.slice(mEnd));
+					placedAtOccurrence = compactLive === spliced;
+				}
+			}
+			if (!placedAtOccurrence) {
+				if (beforeCompact) {
+					textVerified = false;
+					stripped.push(`inserted text was not placed at occurrence #${occ} ${mode === 'insert_before' ? 'before' : 'after'} target_text`);
+				} else {
+					const orderedPair = mode === 'insert_before' ? (expectedCompact + targetCompact) : (targetCompact + expectedCompact);
+					if (!compactLive.includes(orderedPair)) {
+						textVerified = false;
+						stripped.push(`inserted text was not placed immediately ${mode === 'insert_before' ? 'before' : 'after'} target_text`);
+					}
+				}
 			}
 		}
 	} else if (textVerified && mode === 'replace_text') {
@@ -1906,23 +1967,35 @@ _VERIFY_RICH_TEXT_JS = (
 	}
 
 	// Anchor sequential run matching at the written block's start offset in docCompact.
+	const chosenOcc = typeof exp.chosenOccurrence === 'number' && exp.chosenOccurrence >= 1 ? exp.chosenOccurrence : 1;
 	let blockStart = 0;
 	if (mode === 'append' && beforeCompact && docCompact.startsWith(beforeCompact)) {
 		blockStart = beforeCompact.length;
-	} else if (mode === 'insert_before' && targetCompact && expectedCompact) {
-		const p = docCompact.indexOf(expectedCompact + targetCompact);
-		if (p >= 0) blockStart = p;
-	} else if (mode === 'insert_after' && targetCompact && expectedCompact) {
-		const p = docCompact.indexOf(targetCompact + expectedCompact);
-		if (p >= 0) blockStart = p + targetCompact.length;
-	} else if (mode === 'replace_text' && expectedCompact) {
-		let diffIdx = 0;
-		if (beforeCompact) {
-			const lim = Math.min(beforeCompact.length, docCompact.length);
-			while (diffIdx < lim && beforeCompact[diffIdx] === docCompact[diffIdx]) diffIdx++;
+	} else if ((mode === 'insert_before' || mode === 'insert_after') && targetCompact && expectedCompact) {
+		const beforeMatches = beforeCompact ? findAllMatches(beforeCompact, targetCompact) : [];
+		if (beforeMatches.length >= chosenOcc) {
+			const [mStart, mEnd] = beforeMatches[chosenOcc - 1];
+			blockStart = mode === 'insert_before' ? mStart : mEnd;
+		} else {
+			const pair = mode === 'insert_before' ? (expectedCompact + targetCompact) : (targetCompact + expectedCompact);
+			const p = docCompact.indexOf(pair);
+			if (p >= 0) blockStart = mode === 'insert_before' ? p : p + targetCompact.length;
 		}
-		const p = docCompact.indexOf(expectedCompact, Math.max(0, diffIdx - expectedCompact.length));
-		blockStart = p >= 0 ? p : Math.max(0, docCompact.indexOf(expectedCompact));
+	} else if (mode === 'replace_text' && expectedCompact) {
+		if (beforeCompact && beforeCompact === docCompact) {
+			const occMatches = findAllMatches(docCompact, expectedCompact);
+			if (chosenOcc <= occMatches.length) {
+				blockStart = occMatches[chosenOcc - 1][0];
+			}
+		} else {
+			let diffIdx = 0;
+			if (beforeCompact) {
+				const lim = Math.min(beforeCompact.length, docCompact.length);
+				while (diffIdx < lim && beforeCompact[diffIdx] === docCompact[diffIdx]) diffIdx++;
+			}
+			const p = docCompact.indexOf(expectedCompact, Math.max(0, diffIdx - expectedCompact.length));
+			blockStart = p >= 0 ? p : Math.max(0, docCompact.indexOf(expectedCompact));
+		}
 	} else if (mode !== 'replace' && expectedCompact) {
 		const p = docCompact.indexOf(expectedCompact);
 		if (p >= 0) blockStart = p;
@@ -2002,14 +2075,29 @@ _VERIFY_RICH_TEXT_JS = (
 	const olLive = Array.from(host.querySelectorAll('ol li')).map(li => normalizeSearchStr(li.innerText || '').trim()).filter(Boolean);
 	const tdLive = Array.from(host.querySelectorAll('table td, table th')).map(td => normalizeSearchStr(td.innerText || '').trim()).filter(Boolean);
 
-	if ((exp.ulItems || []).length > 0 && ulLive.length === 0) {
-		stripped.push('unordered list (<ul>) was flattened/stripped — use toolbar bullet-list control');
+	const ulLiveCompact = ulLive.map(compactStr);
+	const olLiveCompact = olLive.map(compactStr);
+	const tdLiveCompact = tdLive.map(compactStr);
+	const allItemsPresent = (expectedItems, liveItems) => {
+		const used = new Array(liveItems.length).fill(false);
+		for (const item of expectedItems) {
+			const want = compactStr(item);
+			if (!want) continue;
+			const idx = liveItems.findIndex((live, i) => !used[i] && live.includes(want));
+			if (idx < 0) return false;
+			used[idx] = true;
+		}
+		return true;
+	};
+
+	if ((exp.ulItems || []).length > 0 && !allItemsPresent(exp.ulItems, ulLiveCompact)) {
+		stripped.push('unordered list (<ul>) was flattened or incomplete — use toolbar bullet-list control');
 	}
-	if ((exp.olItems || []).length > 0 && olLive.length === 0) {
-		stripped.push('ordered list (<ol>) was flattened/stripped — use toolbar numbered-list control');
+	if ((exp.olItems || []).length > 0 && !allItemsPresent(exp.olItems, olLiveCompact)) {
+		stripped.push('ordered list (<ol>) was flattened or incomplete — use toolbar numbered-list control');
 	}
-	if ((exp.tableCells || []).length > 0 && tdLive.length === 0) {
-		stripped.push('table (<table>) was stripped — use toolbar insert-table control');
+	if ((exp.tableCells || []).length > 0 && !allItemsPresent(exp.tableCells, tdLiveCompact)) {
+		stripped.push('table (<table>) was stripped or incomplete — use toolbar insert-table control');
 	}
 
 	probe.remove();
@@ -2337,6 +2425,7 @@ async def execute_rich_text_edit(
 	write_path = ''
 	before_norm_text: str | None = None
 	before_match_count = 0
+	chosen_occurrence = 1
 	html_changed = False
 
 	try:
@@ -2381,6 +2470,7 @@ async def execute_rich_text_edit(
 			root_style = prep.get('rootStyle') or {}
 			before_norm_text = prep.get('beforeNormText') if isinstance(prep.get('beforeNormText'), str) else None
 			before_match_count = int(prep.get('matchCount') or 0)
+			chosen_occurrence = int(prep.get('chosenOccurrence') or 1)
 			if prep.get('hasFocus') is False:
 				return RichTextEditResult(
 					ok=False,
@@ -2479,6 +2569,7 @@ async def execute_rich_text_edit(
 				'mode': mode,
 				'beforeNormText': before_norm_text,
 				'beforeTargetCount': before_match_count,
+				'chosenOccurrence': chosen_occurrence,
 				'htmlChanged': html_changed,
 				'plainText': sanitized.plain_text,
 				'targetText': target_text or '',

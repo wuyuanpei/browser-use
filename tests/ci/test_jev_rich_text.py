@@ -872,8 +872,9 @@ async def test_false_positive_guards_delete_prefix_truncation_and_zero_occurrenc
 	ce_node = next(n for n in summary_css.dom_state.selector_map.values() if n.attributes.get('id') == 'ce')
 	rt_fmt = await jev_state.read_rich_text_format(jev_browser, ce_node)
 	assert rt_fmt is not None
-	assert 'bold' in rt_fmt and '真正加粗' in rt_fmt
-	assert 'bold "取消加粗"' not in rt_fmt and 'italic "取消斜体"' not in rt_fmt
+	assert 'bold="真正加粗"' in rt_fmt
+	assert 'bold="取消加粗"' not in rt_fmt and 'italic="取消斜体"' not in rt_fmt
+	assert 'plain="取消加粗' in rt_fmt and '取消斜体"' in rt_fmt
 
 	# 9) Real Chromium Probe: append that overwrites existing content (OLD -> NEW) MUST fail text_verified
 	overwrite_append_url = serve_page(
@@ -1075,11 +1076,76 @@ async def test_rich_text_generic_hint_ignores_auxiliary_iframe_and_warns_empty_l
 		== '定向改写AI'
 	)
 
-	# Prompt rule unification & empty-link handback warning
+	# Preferred node keeps explicit prior edit binding on webai even without field_hint
+	summary4 = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	res4 = await execute_rich_text_edit(
+		jev_browser,
+		summary4,
+		None,
+		mode='append',
+		html_content='<p>续写AI</p>',
+		preferred_node=res3.node,
+	)
+	assert res4.ok and res4.text_verified, res4.summary_text
+	assert '续写AI' in await browser_eval(jev_browser, "document.getElementById('webaiIframe').contentDocument.body.innerText")
+
+	# System prompt preserves Rich/RichSource anchors & empty-link handback warning
 	default_sys = str(SystemPrompt(use_thinking=True, flash_mode=False, jev_mode='isolated').get_system_message().content)
-	assert 'Enable the required rich-text formatting before entering' not in default_sys
-	assert 'ALWAYS use edit_rich_text' in default_sys
-	assert '"edit_rich_text"' in default_sys
+	assert 'Enable the required rich-text formatting before entering' in default_sys
+	assert 'prefer edit_rich_text' in default_sys
+	assert 'delegate_subgoal, edit_rich_text, or finish' in default_sys
+
+	# Bare https:// rejected by _safe_href
+	from browser_use.agent.jev.rich_text import _safe_href
+
+	assert _safe_href('https://') is None
+	assert _safe_href('http://') is None
+	assert _safe_href('https://example.test/Path/') == 'https://example.test/Path/'
+
+	# Pure-format replace_text on 1st of two identical occurrences verifies occurrence #1, not #2
+	dup_fmt_url = serve_page(
+		httpserver,
+		'/dup-format',
+		'<div id="df" contenteditable="true" style="width:420px;height:120px"><p>测试 中间 测试</p></div>',
+	)
+	await jev_browser.navigate_to(dup_fmt_url)
+	summary_df = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	df_res = await execute_rich_text_edit(
+		jev_browser,
+		summary_df,
+		None,
+		mode='replace_text',
+		target_text='测试',
+		occurrence=1,
+		html_content='<strong>测试</strong>',
+	)
+	assert df_res.ok and df_res.text_verified and df_res.style_verified, df_res.summary_text
+
+	# Partial list flattening must fail style_verified (cannot pass just because 1 of 3 items survived in <ul>)
+	partial_ul_url = serve_page(
+		httpserver,
+		'/partial-ul',
+		"""
+		<div id="pul" class="public-DraftEditor-content" contenteditable="true" style="width:420px;height:120px"></div>
+		<script>
+		const pul = document.getElementById('pul');
+		pul.addEventListener('paste', (e) => {
+			e.preventDefault();
+			pul.innerHTML = '<ul><li data-block="true">Item One</li></ul><div data-block="true">Item Two</div><div data-block="true">Item Three</div>';
+		});
+		</script>
+		""",
+	)
+	await jev_browser.navigate_to(partial_ul_url)
+	summary_pul = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	pul_res = await execute_rich_text_edit(
+		jev_browser,
+		summary_pul,
+		None,
+		mode='replace',
+		html_content='<ul><li>Item One</li><li>Item Two</li><li>Item Three</li></ul>',
+	)
+	assert pul_res.text_verified and not pul_res.style_verified
 
 	run = SubgoalRun(
 		id='sg1',

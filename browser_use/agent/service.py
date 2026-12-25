@@ -594,10 +594,12 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		# Store llm_screenshot_size in browser_session so tools can access it
 		self.browser_session.llm_screenshot_size = llm_screenshot_size
 
-		# Check if LLM is ChatAnthropic instance
-		from browser_use.llm.anthropic.chat import ChatAnthropic
+		# Only import ChatAnthropic (which loads the full anthropic SDK) when flash_mode can select its template.
+		is_anthropic = False
+		if self.settings.flash_mode and not self._isolated_jev():
+			from browser_use.llm.anthropic.chat import ChatAnthropic
 
-		is_anthropic = isinstance(self.llm, ChatAnthropic)
+			is_anthropic = isinstance(self.llm, ChatAnthropic)
 
 		# Check if model is a browser-use fine-tuned model (uses simplified prompts)
 		is_browser_use_model = 'browser-use/' in self.llm.model.lower()

@@ -172,6 +172,12 @@ def assert_pr5_prompt(golden, key, prompt):
 			assert prompt.count(line) == 1
 			prompt = prompt.replace(line, '')
 		if key.startswith('isolated/'):
+			assert 'Saved captures include original text excerpts and summaries; verify facts from originals.' in prompt
+			prompt = prompt.replace(
+				'Saved captures include original text excerpts and summaries; verify facts from originals.',
+				'You see only URL, title, summary and counts, never the saved text.',
+				1,
+			)
 			assert 'You have three actions: delegate_subgoal, edit_rich_text, and finish.' in prompt
 			prompt = prompt.replace(
 				'You have three actions: delegate_subgoal, edit_rich_text, and finish.',

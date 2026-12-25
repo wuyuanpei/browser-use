@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import date, datetime
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path
@@ -451,6 +452,7 @@ class JevExecutor:
 		self._effect_basis: EffectBasis | None = None
 		self._effects: dict[int, dict[str, Any]] = {}
 		self._budget_started = monotonic()
+		self._task_date: date = datetime.now().astimezone().date()
 		self.trace = JevTrace(Path(settings.trace_path or agent.agent_directory / 'jev_trace.jsonl'), agent.id)
 		self.gate = CheckGate(settings.checks, self.trace)
 		self.runs: list[SubgoalRun] = []
@@ -614,6 +616,7 @@ class JevExecutor:
 	def on_new_task(self):
 		"""Start a new delegation history, reopening the backend after a completed run."""
 		self._budget_started = monotonic()
+		self._task_date = datetime.now().astimezone().date()
 		if self.skills:
 			self.skills.reset()
 		self._task_start_step = self.step
@@ -647,7 +650,6 @@ class JevExecutor:
 		self._last_delegate_navigated = False
 		self._reusable_delegate_state = None
 		self._date_inputs.clear()
-		self.finish_only = False
 		if self.active_run:
 			self.active_run.status = 'handed_back'
 		for task in self._summary_tasks:
@@ -1397,7 +1399,9 @@ class JevExecutor:
 
 		async def _summarize() -> None:
 			try:
-				record.summary = await self.helpers.summary(payload, original_goal=self.agent.task, step=capture_step)
+				record.summary = await self.helpers.summary(
+					payload, original_goal=self.agent.task, task_date=self._task_date, step=capture_step
+				)
 				record.summary_status = 'ok'
 			except asyncio.CancelledError:
 				record.summary_status = 'failed'

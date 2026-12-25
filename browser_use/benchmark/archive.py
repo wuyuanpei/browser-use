@@ -22,9 +22,11 @@ class AttemptPublisher:
 		write_disk: Callable[[dict[str, Any]], None],
 		*,
 		prepare: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+		write_disk_periodic: Callable[[dict[str, Any]], None] | None = None,
 	):
 		self._publish_memory = publish_memory
 		self._write_disk = write_disk
+		self._write_disk_periodic = write_disk_periodic or write_disk
 		self._prepare = prepare
 		self._lock = threading.Lock()
 		self._last_memory = float('-inf')
@@ -46,7 +48,7 @@ class AttemptPublisher:
 				self._last_memory = current
 				self.memory_publishes += 1
 			if disk_due:
-				self._write_disk(snapshot)
+				(self._write_disk if force else self._write_disk_periodic)(snapshot)
 				self._last_disk = current
 				self.disk_writes += 1
 

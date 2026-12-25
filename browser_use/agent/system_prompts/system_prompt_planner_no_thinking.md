@@ -18,7 +18,7 @@ System1 is a choice model. At each observation it picks one offered operation an
 - It cannot write text. When it chooses TYPE_TEXT, a text helper writes the value from the task, your subgoal and its inputs.
 - It is weak at counting, comparing dates or numbers, and multi-step reasoning. Keep those judgments for yourself, and split work so that each stage needs only visible, local choices.
 - It sees only the current viewport, the task, your current subgoal and its own recent actions. It does not see your memory or reasoning.
-- COLLECT saves the visible page text verbatim and a helper writes a short summary. You see only URL, title, summary and counts, never the saved text. After you call finish, an answer helper writes the final answer from all saved originals.
+- COLLECT saves the visible page text verbatim and a helper writes a short summary. Saved captures include original text excerpts and summaries; verify facts from originals. After you call finish, an answer helper writes the final answer from all saved originals.
 - It stops and hands back when it requests review (STEP_DONE), cannot progress (UNABLE), is uncertain, sees no effect from its actions, uses up the action budget, leaves the starting site, or needs a permission the subgoal does not give.
 </system1_capabilities>
 <subgoal_rules>

@@ -6,11 +6,16 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from browser_use.agent.jev import rich_text
 from browser_use.agent.jev.decision import Decision, build_state
 from browser_use.agent.jev.skill_catalog import SkillSession
-from browser_use.agent.jev.skill_runtime import Opening, adapt, invented_markup
+from browser_use.agent.jev.skill_runtime import Element, Opening, adapt, invented_markup
 from browser_use.agent.jev.views import Candidate, JevSettings, Observation
-from tests.ci.test_jev_agent_integration import make_agent
+from browser_use.agent.views import AgentOutput
+from browser_use.browser.views import BrowserStateSummary
+from browser_use.dom.views import SerializedDOMState
+from browser_use.llm.messages import UserMessage
+from tests.ci.test_jev_agent_integration import action_names, make_agent, planner_action
 
 
 def test_catalog_and_legacy_selection():
@@ -132,21 +137,27 @@ async def test_handoff_and_no_literal_markup(executor):
 	await ex.aclose()
 
 
-async def test_structured_source_does_not_call_text(executor):
+async def test_pr25_formatted_edit_does_not_call_text(executor, monkeypatch):
 	ex = executor
-	ex.skills.session.opening('', '', ['rich-text-editor'])
-	await delegate(
-		ex,
-		['rich-text-editor#1'],
-		source_body=[{'text': 'Opening', 'marks': [{'text': 'Opening', 'bold': True}]}, {'kind': 'bullet', 'text': 'One'}],
+	tools = ex.agent.tools.registry.registry.actions
+	assert 'source_body' not in tools['delegate_subgoal'].param_model.model_fields
+	assert 'paste_body' not in tools
+	_, obs = observation()
+	native_edit = AsyncMock(
+		return_value=rich_text.RichTextEditResult(
+			ok=True, text_verified=True, style_verified=False, summary_text='One style was stripped.'
+		)
 	)
-	field, obs = observation()
-	field.value = ''
-	run = ex.runs[-1]
-	run.skill_context = ex.skills.stage(run, obs)
+	monkeypatch.setattr(rich_text, 'execute_rich_text_edit', native_edit)
+	monkeypatch.setattr(ex, '_fresh_rich_text_context', AsyncMock(return_value=(None, obs, None)))
 	ex.helpers.invoke = AsyncMock()
-	choice = Decision(operation='TYPE_TEXT', operation_probability=1, target=field)
-	assert await ex._action_check(run, obs, choice) == (None, 'Opening\nOne')
+	editor = tools['edit_rich_text']
+	html = '<p><strong>Opening</strong></p><ul><li>One</li></ul>'
+	result = await editor.function(params=editor.param_model(mode='replace', html=html), browser_session=SimpleNamespace())
+	assert not result.error and result.extracted_content == 'One style was stripped.'
+	assert native_edit.await_args is not None
+	assert native_edit.await_args.kwargs['html_content'] == html
+	assert ex._planner_actions[-1]['operation'] == 'EDIT_RICH_TEXT(replace)'
 	ex.helpers.invoke.assert_not_awaited()
 	await ex.aclose()
 
@@ -154,9 +165,11 @@ async def test_structured_source_does_not_call_text(executor):
 def test_tool_examples_and_prescribed_html():
 	text = SkillSession().opening('', '', ['rich-text-editor'])
 	for executor in [True, False]:
-		guide = adapt(text, True, executor=executor)
+		guide = adapt(text, executor=executor)
 		assert '"format":"rich"' not in guide and '<strong>' not in guide
-		assert 'display text' in guide
+		assert 'display text' in guide and 'edit_rich_text' in guide
+		assert 'skill_element select_text' not in guide and 'source_body' not in guide
+	assert set(Element.model_json_schema()['properties']['operation']['enum']) == {'select_text', 'read_structure', 'hover'}
 	assert invented_markup('<table><tr><td>A</td></tr></table>', 'insert a table')
 	assert not invented_markup('2 < 4 > 1', 'example')
 	assert not invented_markup('<b>test</b>', 'Show the source <b>test</b> literally.')
@@ -260,3 +273,116 @@ async def test_disabled_skills_preserve_literal_route(tmp_path, monkeypatch):
 	assert await off_ex._action_check(off_ex.runs[-1], obs, choice) == (None, 'Example | https://example.org/')
 	off_ex.helpers.invoke.assert_not_awaited()
 	await off_ex.aclose()
+
+
+@pytest.mark.parametrize('pilot', ['RichSource', 'Source', 'D'])
+async def test_rich_editor_skill_wire_contract(tmp_path, monkeypatch, pilot):
+	monkeypatch.setenv('JEV_SKILLS', '1')
+	monkeypatch.setenv('JEV_COST_PILOT', pilot)
+	page = 'https://zhuanlan.zhihu.com/write'
+	picks = json.dumps(
+		{
+			'decision': True,
+			'skills': [{'name': 'zhihu', 'sections': [4]}, {'name': 'rich-text-editor', 'sections': [1]}],
+		}
+	)
+	agent = make_agent(
+		'Draft a post with an inline link and a table.',
+		[picks, planner_action('finish', success=True, reason='Verified', unverified_requirements=[])],
+		JevSettings(
+			jev_api_key='offline',
+			context_mode='aligned',
+			screenshot_policy='smart',
+			trace_path=tmp_path / 'trace.jsonl',
+			capture_dir=str(tmp_path),
+		),
+	)
+	ex = agent._jev
+	assert ex is not None and ex.skills is not None
+	registry = agent.tools.registry
+	tools = registry.registry.actions
+	finish_fields = tools['finish'].param_model.model_fields
+	actions = agent.PlannerAgentOutput.model_json_schema()
+	draw = str(actions)
+	assert 'edit_rich_text' in draw and 'select_text' in tools['delegate_subgoal'].param_model.model_fields
+	assert 'source_body' not in draw and 'formatted_body' not in draw and 'paste_body' not in tools
+	assert ('save_current' in finish_fields) == (pilot == 'Source')
+	assert action_names(agent.PlannerDoneAgentOutput) == {'finish'}
+	wire = AsyncMock(wraps=ex.usage.invoke)
+	monkeypatch.setattr(ex.usage, 'invoke', wire)
+	stub = SimpleNamespace(agent_focus_target_id='tab', get_current_page_url=AsyncMock(return_value=page))
+	monkeypatch.setattr(agent, 'browser_session', stub)
+	dom = '<browser_state>\nDraft body.\n</browser_state>'
+	summary = BrowserStateSummary(
+		dom_state=SerializedDOMState(_root=None, selector_map={}),
+		url=page,
+		title='Draft',
+		tabs=[],
+		jev_viewport={'url': page, 'target_id': 'tab', 'document': 10.0, 'text': 'Draft body.', 'links': []},
+	)
+	await ex.route(agent, summary)
+	opening = ex.render_planner_state(agent.task, 'Draft open', dom)
+	assert opening.count('<task_skills>') == 1
+	assert 'edit_rich_text' in opening and 'If the edit readback shows stripped formatting,' in opening
+	assert 'If the table was dropped in readback' in opening and 'the editor drops' not in opening
+	assert 'Do both after the one rich fill' not in opening
+	assert 'source_body' not in opening and 'operation=select_text' not in opening
+	reply = await ex.invoke_llm(
+		'planner',
+		agent.llm,
+		[agent._message_manager.system_prompt, UserMessage(content=opening)],
+		output_format=agent.PlannerAgentOutput,
+		session_id='mock-only',
+	)
+	assert wire.await_args is not None
+	system = wire.await_args.args[3][0].content
+	assert 'edit_rich_text' in system and 'delegate_subgoal(select_text=...)' in system
+	assert 'source_body' not in system and 'formatted_body' not in system
+	assert 'operation":"select_text' not in system and 'three actions' not in system
+	assert ex.usage_by_role()['selector']['calls'] == 1
+
+	# The PR bridge selects before accepting the delegated toolbar stage.
+	_, obs = observation()
+	phrase = 'Example' * 50
+	selection = AsyncMock(return_value=rich_text.RichTextSelectResult(ok=True, selected_text=phrase))
+	monkeypatch.setattr(rich_text, 'select_rich_text_substring', selection)
+	monkeypatch.setattr(ex, '_fresh_rich_text_context', AsyncMock(return_value=(summary, obs, None)))
+	tool = tools['delegate_subgoal']
+	params = tool.param_model(
+		objective='Apply toolbar link',
+		completion='Target destination is visible',
+		reason='Readback rejected the inline link',
+		select_text=phrase,
+		select_occurrence=2,
+		requires_action=True,
+		skill_refs=['zhihu#4'],
+	)
+	assert not (await tool.function(params=params, browser_session=stub)).error
+	selection.assert_awaited_once()
+	assert selection.await_args is not None
+	assert selection.await_args.args[3] == phrase and selection.await_args.kwargs['occurrence'] == 2
+	run = ex.active_run
+	assert run is not None
+	run.skill_context = ex.skills.stage(run, obs)
+	state = build_state(obs, run, agent.task, [], None)['current_subgoal']
+	assert state['selected_text'] == phrase and list(state['skill_context']) == ['zhihu#4']
+
+	assert isinstance(reply.completion, AgentOutput)
+	finish_values = reply.completion.action[0].model_dump(exclude_unset=True)['finish']
+	assert finish_values['success'] is True
+	await ex.aclose()
+
+
+def test_skill_disabled_rich_source_keeps_original_compatibility(tmp_path, monkeypatch):
+	monkeypatch.delenv('JEV_SKILLS', raising=False)
+	monkeypatch.setenv('JEV_COST_PILOT', 'RichSource')
+	agent = make_agent(
+		'Format body',
+		[],
+		JevSettings(
+			jev_api_key='offline', context_mode='aligned', screenshot_policy='smart', trace_path=tmp_path / 'trace.jsonl'
+		),
+	)
+	tools = agent.tools.registry.registry.actions
+	assert 'source_body' in tools['delegate_subgoal'].param_model.model_fields and 'paste_body' in tools
+	assert 'source_body' in agent._message_manager.system_prompt.content

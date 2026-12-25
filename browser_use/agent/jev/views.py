@@ -254,6 +254,22 @@ class DelegateSubgoalParams(JevModel):
 		default=None,
 		description='Required when you re-delegate the same objective and completion after rejecting STEP_DONE: what is still missing and why the stage is not done.',
 	)
+	select_text: str | None = Field(
+		default=None,
+		max_length=4000,
+		description='Optional exact substring inside the visible rich-text editor to select before System1 starts, for toolbar/bubble-menu/link-modal formatting of existing or stripped styles.',
+	)
+	select_occurrence: int | None = Field(
+		default=None,
+		description='Optional 1-based occurrence of select_text (or -1 for last) when the substring appears more than once.',
+	)
+
+	@field_validator('select_occurrence')
+	@classmethod
+	def _validate_select_occurrence(cls, value: int | None) -> int | None:
+		if value is not None and (value == 0 or value < -1):
+			raise ValueError('select_occurrence must be >= 1 or -1 (0 is invalid).')
+		return value
 
 	@model_validator(mode='before')
 	@classmethod
@@ -287,6 +303,64 @@ class DelegateSubgoalParamsSmart(DelegateSubgoalParams):
 			'image, or why text is enough.'
 		),
 	)
+
+
+RichTextEditMode = Literal['replace', 'append', 'replace_text', 'delete_text', 'insert_before', 'insert_after']
+
+
+class EditRichTextParams(JevModel):
+	mode: RichTextEditMode = Field(
+		description=(
+			'Atomic rich-text edit mode. Use replace to compose/overwrite the whole editor body, append to add at the end '
+			'(preserving existing content/quotes), replace_text to rewrite or reformat a substring in place, delete_text to '
+			'remove a substring cleanly, or insert_before / insert_after to insert next to target_text.'
+		)
+	)
+	html: str | None = Field(
+		default=None,
+		max_length=100_000,
+		description=(
+			'Safe HTML or plain text to write (omit only for delete_text). Prefer single-quoted attributes inside JSON '
+			"(e.g. style='color:#ff9900;font-size:15pt'). Allowed tags: b/strong, i/em, u, s, span, font, p, div, br, "
+			'h1-h6, ul/ol/li, blockquote, code/pre, a[href], table/tr/th/td. Chinese font sizes: 初号=42pt/56px, '
+			'小初=36pt/48px, 一号=26pt/35px, 二号=22pt/29px, 小二=18pt/24px, 三号=16pt/21px, 小三=15pt/20px, '
+			'四号=14pt/19px, 小四=12pt/16px, 五号=10.5pt/14px.'
+		),
+	)
+	target_text: str | None = Field(
+		default=None,
+		max_length=2_000,
+		description='Exact existing substring to locate for replace_text, delete_text, insert_before, or insert_after.',
+	)
+	occurrence: int | None = Field(
+		default=None,
+		description='1-based occurrence of target_text (or -1 for last) when target_text appears multiple times.',
+	)
+	field_hint: str | None = Field(
+		default=None,
+		max_length=200,
+		description='Optional label hint (e.g. "正文") only when multiple rich-text editors are visible.',
+	)
+	reason: str = Field(
+		description='Why this rich-text edit now and what requirements it satisfies. Use the language of the task.',
+	)
+
+	@field_validator('occurrence')
+	@classmethod
+	def _validate_occurrence(cls, value: int | None) -> int | None:
+		if value is not None and (value == 0 or value < -1):
+			raise ValueError('occurrence must be >= 1 or -1 (0 is invalid).')
+		return value
+
+	@model_validator(mode='before')
+	@classmethod
+	def _recover_missing_reason(cls, data: Any) -> Any:
+		if isinstance(data, dict) and (
+			data.get('reason') is None or isinstance(data['reason'], str) and not data['reason'].strip()
+		):
+			fallback = f'edit_rich_text({data.get("mode", "edit")})'
+			return {**data, 'reason': fallback}
+		return data
 
 
 class FinishParams(JevModel):

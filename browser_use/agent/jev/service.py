@@ -432,7 +432,7 @@ class JevExecutor:
 		)
 		self.component_facts: dict[int, dict[str, str]] = {}
 		self.covered_fields: dict[int, str] = {}
-		self.planner_context = PlannerContext() if settings.context_mode == 'aligned' else None
+		self.planner_context = self._make_planner_context() if settings.context_mode == 'aligned' else None
 		self.formatted_input = bool(
 			self.planner_context is not None
 			and (
@@ -560,6 +560,24 @@ class JevExecutor:
 			formatted_input=self.formatted_input,
 			planner_context_experiment=self.planner_context.experiment if self.planner_context else None,
 			planner_max_tokens=settings.planner_max_tokens,
+			aligned_max_uncompacted_observations=(
+				self.planner_context.max_uncompacted_observations
+				if self.planner_context is not None
+				else settings.aligned_max_uncompacted_observations
+			),
+			aligned_max_prefix_chars=(
+				self.planner_context.max_prefix_chars if self.planner_context is not None else settings.aligned_max_prefix_chars
+			),
+			aligned_compaction_min_growth_chars=(
+				self.planner_context.compaction_min_growth_chars
+				if self.planner_context is not None
+				else settings.aligned_compaction_min_growth_chars
+			),
+			aligned_keep_recent_observations=(
+				self.planner_context.keep_recent_observations
+				if self.planner_context is not None
+				else settings.aligned_keep_recent_observations
+			),
 			execution_feedback=self.execution_feedback,
 			finish_answer=self._finish_answer,
 			compact_answer_dom=self.compact_answer_dom,
@@ -633,6 +651,41 @@ class JevExecutor:
 	def _task_observation_start(self) -> int:
 		return self._task_start_step if self._task_scoped_captures() else 0
 
+	@staticmethod
+	def _env_int(name: str) -> int | None:
+		raw = os.getenv(name, '').strip()
+		if not raw:
+			return None
+		try:
+			return int(raw)
+		except ValueError as err:
+			raise ValueError(f'{name} must be an integer, got {raw!r}') from err
+
+	def _make_planner_context(self) -> PlannerContext:
+		fields_set = self.settings.model_fields_set
+		max_obs = self.settings.aligned_max_uncompacted_observations
+		if 'aligned_max_uncompacted_observations' not in fields_set and max_obs is None:
+			max_obs = self._env_int('JEV_ALIGNED_MAX_UNCOMPACTED_OBSERVATIONS')
+		max_chars = self.settings.aligned_max_prefix_chars
+		if 'aligned_max_prefix_chars' not in fields_set and max_chars is None:
+			max_chars = self._env_int('JEV_ALIGNED_MAX_PREFIX_CHARS')
+		min_growth = self.settings.aligned_compaction_min_growth_chars
+		if 'aligned_compaction_min_growth_chars' not in fields_set:
+			env_growth = self._env_int('JEV_ALIGNED_COMPACTION_MIN_GROWTH_CHARS')
+			if env_growth is not None:
+				min_growth = env_growth
+		keep_recent = self.settings.aligned_keep_recent_observations
+		if 'aligned_keep_recent_observations' not in fields_set:
+			env_keep = self._env_int('JEV_ALIGNED_KEEP_RECENT_OBSERVATIONS')
+			if env_keep is not None:
+				keep_recent = env_keep
+		return PlannerContext(
+			max_uncompacted_observations=max_obs,
+			max_prefix_chars=max_chars,
+			compaction_min_growth_chars=min_growth,
+			keep_recent_observations=keep_recent,
+		)
+
 	def on_new_task(self):
 		"""Start a new delegation history, reopening the backend after a completed run."""
 		self._budget_started = monotonic()
@@ -647,7 +700,7 @@ class JevExecutor:
 			self._truncated_finish_step = None
 			self._finish_task_start = self.step
 		if self.planner_context is not None:
-			self.planner_context = PlannerContext()
+			self.planner_context = self._make_planner_context()
 		self._handback_message = None
 		self._effect_basis = None
 		self._effects.clear()

@@ -151,6 +151,15 @@ class JevSettings(JevModel):
 	trim_answer_dom: bool = False
 	compact_answer_dom: bool = False
 	record_latency_metrics: bool = True
+	# aligned context bounded epoch compaction (default off)
+	aligned_max_uncompacted_observations: int | None = Field(
+		default=None,
+		ge=1,
+		description='Collapse older aligned observations once uncompacted full/compact count hits this limit; use >= aligned_keep_recent_observations + 2 for multi-turn epochs.',
+	)
+	aligned_max_prefix_chars: int | None = Field(default=None, ge=1)
+	aligned_compaction_min_growth_chars: int = Field(default=40_000, ge=0)
+	aligned_keep_recent_observations: int = Field(default=2, ge=1)
 
 	@classmethod
 	def latency_optimized_updates(cls) -> dict[str, Any]:

@@ -131,6 +131,7 @@ def _events(tmp_path):
 
 
 async def test_smart_planner_true_matches_l1_wire_golden(httpserver, tmp_path, monkeypatch):
+	monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'off')
 	ids = iter(IMAGE_IDS)
 	monkeypatch.setattr('browser_use.agent.jev.service.uuid4', lambda: next(ids))
 	monkeypatch.setattr(_multipart, 'os', SimpleNamespace(urandom=lambda length: bytes(range(length))))

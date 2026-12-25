@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from browser_use.agent.message_manager.views import (
 	HistoryItem,
@@ -32,6 +32,9 @@ from browser_use.utils import (
 	redact_sensitive_string,
 	time_execution_sync,
 )
+
+if TYPE_CHECKING:
+	from browser_use.dom.serializer.serializer import ComponentRendering
 
 logger = logging.getLogger(__name__)
 
@@ -438,6 +441,7 @@ class MessageManager:
 		unavailable_skills_info: str | None = None,  # Information about skills that cannot be used yet
 		plan_description: str | None = None,  # Rendered plan for injection into agent state
 		skip_state_update: bool = False,
+		component_hints: ComponentRendering | None = None,
 		render_state: Callable[[str, str, str], str] | None = None,
 	) -> None:
 		"""Create single state message with all content"""
@@ -505,6 +509,7 @@ class MessageManager:
 			unavailable_skills_info=unavailable_skills_info,
 			plan_description=plan_description,
 			include_image_src=self.include_image_src,
+			component_hints=component_hints,
 		).get_user_message(effective_use_vision, render_state=render_state)
 
 		# Store state message text for history

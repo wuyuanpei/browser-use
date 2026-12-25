@@ -486,7 +486,8 @@ class JevExecutor:
 		self._seen_progress_states: set[str] = set()
 		self._stalled_pages: dict[str, tuple[int, str]] = {}
 		self._no_progress_runs = 0
-		self._dead_click: tuple[str, str, int] | None = None
+		self._stagnation_stop_loss = False
+		self._dead_click: tuple[str, str, tuple[str, str, int]] | None = None
 		self._dead_click_ttl = 0
 		self._planner_page_action = False
 		self._last_delegate_navigated = False
@@ -616,6 +617,7 @@ class JevExecutor:
 		self._seen_progress_states.clear()
 		self._stalled_pages.clear()
 		self._no_progress_runs = 0
+		self._stagnation_stop_loss = False
 		self._dead_click = None
 		self._dead_click_ttl = 0
 		self.finish_only = False
@@ -1681,8 +1683,11 @@ class JevExecutor:
 			messages.append(UserMessage(content='\n'.join(self.planner_context.reminders)))
 		if self._no_progress_runs >= NO_PROGRESS_FINISH_LIMIT:
 			terminal_action = 'finish' if self.settings.mode == 'isolated' else 'done'
+			first_stop_loss = not self._stagnation_stop_loss
+			self._stagnation_stop_loss = True
 			self.finish_only = True
-			self.trace.write('stagnation_stop_loss', self.step, no_progress_runs=self._no_progress_runs)
+			if first_stop_loss:
+				self.trace.write('stagnation_stop_loss', self.step, no_progress_runs=self._no_progress_runs)
 			messages.append(
 				UserMessage(
 					content=(
@@ -1803,18 +1808,18 @@ class JevExecutor:
 				and all(
 					a.operation == 'CLICK'
 					and a.status == 'executed_ok'
-					and a.target_backend_node_id is not None
+					and a.target_node_scope is not None
 					and a.page_changed is False
 					and a.field_value_changed is not True
 					and a.progress_before is not None
 					and a.progress_before == a.progress_after == final_state
 					for a in recent
 				)
-				and len({a.target_backend_node_id for a in recent}) == 1
+				and len({a.target_node_scope for a in recent}) == 1
 			):
-				dead_node = recent[-1].target_backend_node_id
-				assert dead_node is not None
-				self._dead_click = (url, final_state, dead_node)
+				dead_scope = recent[-1].target_node_scope
+				assert dead_scope is not None
+				self._dead_click = (url, final_state, dead_scope)
 				self._dead_click_ttl = 1
 			elif self._dead_click is not None:
 				self._dead_click = None
@@ -2159,22 +2164,49 @@ class JevExecutor:
 			or re.search(r'搜索|查找|search|query', search_label, re.IGNORECASE) is not None
 		)
 
+	def _forbidden_save_or_submit(self, obs: Observation, choice: decision.Decision) -> tuple[str, str] | None:
+		target = choice.target
+		if target is None:
+			return None
+		forbid_save = rules.forbids_save(self.agent.task)
+		forbid_submit = rules.forbids_submit(self.agent.task)
+		if not forbid_save and not forbid_submit:
+			return None
+		if choice.operation == 'CLICK':
+			if forbid_save and rules.is_save_control(target.role, target.name):
+				return 'saving', target.element()
+			if forbid_submit and rules.is_submit_control(target.role, target.name):
+				return 'submitting', target.element()
+			return None
+		if choice.operation == 'PRESS_ENTER':
+			clicks = obs.candidates.get('CLICK', [])
+			inherited = rules.enter_effect(target, clicks)
+			controls: list[Candidate] = [inherited[1]] if inherited else []
+			multiline = target.rich_text or target.tag == 'textarea'
+			if not multiline and target.form_key is not None:
+				controls.extend(
+					c
+					for c in clicks
+					if c.form_key == target.form_key and rules.same_document_candidate(target, c) and c.is_submit
+				)
+			for control in controls:
+				if forbid_save and rules.is_save_control(control.role, control.name):
+					return 'saving', f'Press Enter in {target.element()} (via {control.element()})'
+				if forbid_submit and (rules.is_submit_control(control.role, control.name) or control.is_submit):
+					return 'submitting', f'Press Enter in {target.element()} (via {control.element()})'
+		return None
+
 	async def _risky_action(self, run: SubgoalRun, obs: Observation, choice: decision.Decision) -> Stop | None:
+		if forbidden := self._forbidden_save_or_submit(obs, choice):
+			forbidden_kind, forbidden_label = forbidden
+			detail = f'forbidden_{forbidden_kind}: {forbidden_label}'
+			if not self.gate.is_off('risky_action'):
+				self.gate.evaluate('risky_action', True, detail, self.step)
+			return 'risk_denied', f'The original task explicitly forbids {forbidden_kind}; do not trigger {forbidden_label}.'
 		if self.gate.is_off('risky_action'):
 			return None
 		target = choice.target
 		label = target.element() if target else ''
-		if choice.operation == 'CLICK' and target is not None:
-			forbidden_kind = None
-			if rules.forbids_save(self.agent.task) and rules.is_save_control(target.role, target.name):
-				forbidden_kind = 'saving'
-			elif rules.forbids_submit(self.agent.task) and rules.is_submit_control(target.role, target.name):
-				forbidden_kind = 'submitting'
-			if forbidden_kind is not None:
-				detail = f'forbidden_{forbidden_kind}: {label}'
-				self.gate.evaluate('risky_action', True, detail, self.step)
-				if self.settings.checks.mode('risky_action') != 'record':
-					return 'risk_denied', f'The original task explicitly forbids {forbidden_kind}; do not click {label}.'
 		effect = target.risky_effect if target and choice.operation == 'CLICK' else None
 		via = None
 		if choice.operation == 'PRESS_ENTER' and target is not None:
@@ -2953,7 +2985,7 @@ class JevExecutor:
 		# Pruning narrows offered choices. Scope and action-risk checks still need the whole observed form.
 		clicks = clicks + decision.matching_offscreen_clicks(obs, run)
 		if self._dead_click is not None:
-			dead_doc, dead_prog, dead_node = self._dead_click
+			dead_doc, dead_prog, dead_scope = self._dead_click
 			if (
 				self._dead_click_ttl > 0
 				and obs.url
@@ -2968,14 +3000,14 @@ class JevExecutor:
 					for c in clicks
 					if c.index is None
 					or (node := browser_state_summary.dom_state.selector_map.get(c.index)) is None
-					or node.backend_node_id != dead_node
+					or (str(node.target_id), str(node.frame_id), node.backend_node_id) != dead_scope
 				]
 				if 0 < len(filtered) < len(clicks):
 					self.trace.write(
 						'dead_control_suppressed',
 						self.step,
 						run_id=run.id,
-						backend_node_id=dead_node,
+						backend_node_id=dead_scope[2],
 						clicks_before=len(clicks),
 						clicks_after=len(filtered),
 					)
@@ -3216,6 +3248,11 @@ class JevExecutor:
 			bu_action=bu_action,
 			target_key=target.key if target else None,
 			target_backend_node_id=target_node.backend_node_id if target_node is not None else None,
+			target_node_scope=(
+				(str(target_node.target_id), str(target_node.frame_id), target_node.backend_node_id)
+				if target_node is not None
+				else None
+			),
 			target_label=target.element()[:120] if target else None,
 			text=text,
 			fingerprint_before=obs.fingerprint,

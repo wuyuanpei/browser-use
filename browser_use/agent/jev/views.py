@@ -595,6 +595,7 @@ class ActionRecord(JevModel):
 	operation: Operation
 	target_key: str | None = None
 	target_backend_node_id: int | None = Field(default=None, exclude=True)
+	target_node_scope: tuple[str, str, int] | None = Field(default=None, exclude=True)
 	target_label: str | None = None  # the candidate's "element" string, at most 120 characters
 	text: str | None = None  # TYPE_TEXT value
 	bu_action: dict[str, dict[str, Any]]  # e.g. {'click': {'index': 1530}}

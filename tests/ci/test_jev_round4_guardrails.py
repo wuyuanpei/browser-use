@@ -398,14 +398,61 @@ async def test_stagnation_stop_loss_forces_finish_only_at_limit(jev_browser, htt
 	assert agent._jev.finish_only is True
 	assert agent._planner_output_format() is agent.PlannerDoneAgentOutput
 	assert any(isinstance(m.content, str) and '<stagnation_stop_loss>' in m.content for m in (res6.context_messages or []))
-	assert any(
-		e.get('event') == 'stagnation_stop_loss' and e.get('no_progress_runs') == NO_PROGRESS_FINISH_LIMIT
+	# Sticky across subsequent step's _update_action_models_for_page() and does not duplicate trace events
+	await agent._update_action_models_for_page(url)
+	assert agent._jev.finish_only is True
+	assert agent._planner_output_format() is agent.PlannerDoneAgentOutput
+	agent._jev._planner((url, 'Empty cascader'))
+	stop_events = [
+		e
 		for e in _read_trace(trace_path)
+		if e.get('event') == 'stagnation_stop_loss' and e.get('no_progress_runs') == NO_PROGRESS_FINISH_LIMIT
+	]
+	assert len(stop_events) == 1
+	# Reset cleanly on new task
+	agent._jev.on_new_task()
+	assert agent._jev.finish_only is False
+	assert agent._jev._stagnation_stop_loss is False
+	await agent._update_action_models_for_page(url)
+	assert agent._planner_output_format() is agent.PlannerAgentOutput
+
+
+async def test_stagnation_stop_loss_works_in_aligned_mode(jev_browser, httpserver, tmp_path):
+	"""Sticky stagnation stop-loss also locks finish_only and emits <stagnation_stop_loss> in aligned mode."""
+	from browser_use.agent.jev.views import NO_PROGRESS_FINISH_LIMIT
+
+	url = serve_page(httpserver, '/stagnation-aligned', '<p>Stalled aligned page</p>')
+	await jev_browser.navigate_to(url)
+	agent = Agent(
+		task='Read stalled aligned page.',
+		llm=create_mock_llm([]),
+		browser_session=jev_browser,
+		use_judge=False,
+		jev=JevSettings(
+			context_mode='aligned',
+			jev_api_key='local-test',
+			jev_base_url=httpserver.url_for('/'),
+			screenshot_policy='smart',
+			trace_path=tmp_path / 'trace_aligned_stop.jsonl',
+		),
 	)
+	try:
+		assert agent._jev is not None and agent._jev.planner_context is not None
+		agent._jev._no_progress_runs = NO_PROGRESS_FINISH_LIMIT
+		res = agent._jev._planner((url, 'Stalled aligned page'))
+		assert agent._jev.finish_only is True
+		assert agent._planner_output_format() is agent.PlannerDoneAgentOutput
+		assert any(isinstance(m.content, str) and '<stagnation_stop_loss>' in m.content for m in (res.context_messages or []))
+		await agent._update_action_models_for_page(url)
+		assert agent._jev.finish_only is True
+	finally:
+		await agent.eventbus.stop(clear=True, timeout=3)
+		if agent._jev is not None:
+			await agent._jev.aclose()
 
 
 async def test_discarded_click_drift_does_not_trigger_step_error(jev_browser, httpserver, tmp_path):
-	"""A single click_name_drift discard must let System1 re-observe instead of aborting as step_error."""
+	"""A click_name_drift discard must clear stale consecutive_failures and let System1 re-observe."""
 	from browser_use.agent.views import AgentStepInfo
 	from tests.ci.jev_support import browser_eval
 	from tests.ci.test_jev_executor import close_driver, routed, start_stage
@@ -427,6 +474,8 @@ async def test_discarded_click_drift_does_not_trigger_step_error(jev_browser, ht
 		out1 = await routed(agent, execute=False)
 		assert out1.model_output is not None
 		await browser_eval(jev_browser, "document.getElementById('btn').textContent = '继续编辑'")
+		# Simulate a prior unrelated failure before this pre-dispatch discard
+		agent.state.consecutive_failures = 2
 		agent.state.last_model_output = out1.model_output
 		await agent._execute_actions()
 		assert executor.last_step_was_discarded() is True
@@ -446,7 +495,75 @@ def test_negative_save_and_submit_constraints_block_controls():
 
 	assert rules.forbids_save('编辑个人资料但不要保存或提交') is True
 	assert rules.forbids_submit('只填1-10题，填写就好，不要提交') is True
+	assert rules.forbids_save('Fill the form and do not click Save button.') is True
+	assert rules.forbids_submit("Enter values, don't press the submit button") is True
 	assert rules.forbids_save('新建一篇笔记并保存') is False
+	assert rules.forbids_save('先不要保存，检查完成后点击保存') is False
+	assert rules.forbids_submit('先不要提交，核对无误后再提交') is False
+	assert rules.forbids_save('Do not save until all fields are checked') is False
 	assert rules.is_save_control('button', '保存') is True
+	assert rules.is_save_control('button', '保存草稿') is True
+	assert rules.is_save_control('button', 'Save draft') is True
 	assert rules.is_save_control('link', '保存') is False
 	assert rules.is_submit_control('button', '提交') is True
+	assert rules.is_submit_control('button', '提交申请') is True
+	assert rules.is_submit_control('button', 'Save and submit') is True
+
+
+async def test_forbidden_save_and_submit_blocked_under_default_record_mode(jev_browser, httpserver, tmp_path):
+	"""Default JevSettings (risky_action='record') must still deterministically block forbidden save CLICK and submit PRESS_ENTER."""
+	from browser_use.agent.jev.views import DelegateSubgoalParams, JevChecks
+	from tests.ci.test_jev_executor import close_driver, routed, start_stage
+
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		goal='填写表单内容，不要保存也不要提交',
+		checks=JevChecks(),
+		body=(
+			'<form id="f" onsubmit="window.__submitted=true; return false;">'
+			'<input id="q" type="text" placeholder="名称" />'
+			'<button id="save" type="button" onclick="window.__saved=true">保存草稿</button>'
+			'<button id="sub" type="submit">提交申请</button>'
+			'</form>'
+		),
+	)
+	FakeJev(
+		httpserver,
+		[
+			{'operation': 'CLICK', 'target': '保存草稿'},
+			{'operation': 'TYPE_TEXT', 'target': '名称'},
+			{'operation': 'PRESS_ENTER'},
+		],
+	)
+	try:
+		assert executor.settings.checks.mode('risky_action') == 'record'
+		# 1) Forbidden save CLICK is blocked with risk_denied even in default record mode
+		res1 = await routed(agent, execute=False)
+		assert res1.model_output is None
+		assert executor.runs[-1].handback is not None
+		assert executor.runs[-1].handback.reason == 'risk_denied'
+		assert 'saving' in executor.runs[-1].handback.detail
+
+		# 2) Forbidden submit PRESS_ENTER after typing is also blocked with risk_denied
+		delegate = agent.tools.registry.registry.actions['delegate_subgoal'].function
+		await delegate(
+			params=DelegateSubgoalParams(
+				objective='Enter name',
+				completion='Name entered',
+				inputs='名称=Alpha',
+				reason='Step 2',
+				may_submit=True,
+			),
+			browser_session=jev_browser,
+		)
+		typed = await routed(agent, execute=True)
+		assert typed.model_output is not None
+		res2 = await routed(agent, execute=False)
+		assert res2.model_output is None
+		assert executor.runs[-1].handback is not None
+		assert executor.runs[-1].handback.reason == 'risk_denied'
+		assert 'submitting' in executor.runs[-1].handback.detail
+	finally:
+		await close_driver(agent)

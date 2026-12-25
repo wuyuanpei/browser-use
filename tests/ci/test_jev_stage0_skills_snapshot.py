@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from typing import Any, cast
 
-from browser_use.agent.jev.skill_catalog import SkillSession, create_builtin_skill_store, parse_skill_picks
+from browser_use.agent.jev.skill_catalog import SkillPick, SkillSession, create_builtin_skill_store, parse_skill_picks
 from browser_use.agent.jev.skill_runtime import Load, Opening
 from browser_use.agent.jev.snapshot import PageFrame, render_snapshot
 from browser_use.agent.jev.views import JevSettings
@@ -69,22 +69,57 @@ async def test_skills_with_outline_experiment_preserves_numeric_indices(monkeypa
 	assert 'Interactive outline' not in body
 	await ex.aclose()
 
+	# Also verify the skills-off executor path actually applies planner_outline on the same input.
+	monkeypatch.delenv('JEV_SKILLS', raising=False)
+	agent_off = make_agent(
+		'Click the button', [], JevSettings(jev_api_key='test', context_mode='aligned', trace_path=tmp_path / 'trace_off.jsonl')
+	)
+	ex_off = agent_off._jev
+	assert ex_off is not None and ex_off.skills is None and ex_off.planner_context is not None
+	ex_off._routed_observation = summary
+	ex_off._routed_target = (ex_off.step, 'target-1')
+	ex_off.planner_context.page = ('https://example.test/page', 'Submit')
+	body_off = ex_off.render_planner_state(
+		request='Click the button',
+		agent_state='',
+		browser_state=browser_state,
+	)
+	assert 'Interactive outline' in body_off
+	await ex_off.aclose()
+
 
 def test_parse_skill_picks_and_opening_do_not_widen_invalid_sections_to_whole_skill():
 	store = create_builtin_skill_store()
 	first = next((s for s in store.catalog() if s.sections), None)
 	assert first is not None
-	# Invalid out-of-range list AND non-list scalar sections must never silently widen to whole-skill [].
+	# Missing 'sections' and explicit [] still select the whole skill (existing schema contract).
+	assert parse_skill_picks([{'name': first.name}], store) == [SkillPick(name=first.name, sections=[])]
+	assert parse_skill_picks([{'name': first.name, 'sections': []}], store) == [SkillPick(name=first.name, sections=[])]
+	parsed_missing = Opening.model_validate({'decision': True, 'skills': [{'name': first.name}]})
+	assert parsed_missing.skills is not None and parsed_missing.skills[0].sections == []
+	parsed_empty = Opening.model_validate({'decision': True, 'skills': [{'name': first.name, 'sections': []}]})
+	assert parsed_empty.skills is not None and parsed_empty.skills[0].sections == []
+	# Explicit null, booleans, non-list scalars, and all-invalid lists must NEVER silently widen to whole-skill [].
+	assert parse_skill_picks([{'name': first.name, 'sections': None}], store) == []
+	assert parse_skill_picks([{'name': first.name, 'sections': True}], store) == []
 	assert parse_skill_picks([{'name': first.name, 'sections': [999]}], store) == []
 	assert parse_skill_picks([{'name': first.name, 'sections': 999}], store) == []
 	assert parse_skill_picks([{'name': first.name, 'sections': '999'}], store) == []
-	# Opening model validator must keep invalid list or scalar sections non-empty ([0]).
-	parsed = Opening.model_validate({'decision': True, 'skills': [{'name': first.name, 'sections': ['bogus']}]})
-	assert parsed.skills is not None and parsed.skills[0].sections == [0]
-	parsed_scalar = Opening.model_validate({'decision': True, 'skills': [{'name': first.name, 'sections': 999}]})
-	assert parsed_scalar.skills is not None and parsed_scalar.skills[0].sections == [0]
-	# SkillSession.opening must NOT trigger keyword fallback even when the known skill is past index 3.
+	# Mixed valid + invalid sections keep ONLY the valid section(s).
+	assert parse_skill_picks([{'name': first.name, 'sections': [999, 1]}], store) == [SkillPick(name=first.name, sections=[1])]
+	# Opening model validator must keep explicit null, boolean, scalar, and invalid list sections non-empty ([0]).
+	for bad in (None, True, 999, '999', ['bogus']):
+		parsed_bad = Opening.model_validate({'decision': True, 'skills': [{'name': first.name, 'sections': bad}]})
+		assert parsed_bad.skills is not None and parsed_bad.skills[0].sections == [0], f'bad={bad!r}'
+	parsed_mixed = Opening.model_validate({'decision': True, 'skills': [{'name': first.name, 'sections': [999, 1]}]})
+	assert parsed_mixed.skills is not None and parsed_mixed.skills[0].sections == [999, 1]
+	# SkillSession.opening must NOT trigger keyword fallback on explicit [] picks, explicit null sections, or picks past index 3.
 	session = SkillSession(store)
+	assert session.opening('write a rich text article', 'https://example.test/', []) == ''
+	assert session.last_opening_used_fallback is False
+	null_opening = Opening.model_validate({'decision': True, 'skills': [{'name': first.name, 'sections': None}]})
+	assert session.opening('write a rich text article', 'https://example.test/', null_opening.model_dump()['skills']) == ''
+	assert session.last_opening_used_fallback is False
 	picks_past_limit = [
 		{'name': 'unknown_a', 'sections': [1]},
 		{'name': 'unknown_b', 'sections': [1]},

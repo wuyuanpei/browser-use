@@ -693,10 +693,10 @@ def parse_skill_picks(raw: object, store: SkillStore) -> list[SkillPick] | None:
 			continue
 		pick = SkillPick(name=skill.name)
 		count = sum(1 for section in skill.sections if section.title)
-		wanted = record.get('sections')
-		if wanted is not None and not isinstance(wanted, list):
-			continue
-		if isinstance(wanted, list):
+		if 'sections' in record:
+			wanted = record['sections']
+			if not isinstance(wanted, list):
+				continue
 			for raw_sec in wanted:
 				index = _to_section_index(raw_sec)
 				if 1 <= index <= count and index not in pick.sections:

@@ -50,6 +50,7 @@ class ComponentRendering:
 
 	hints: dict[int, str]
 	covered: dict[int, str]
+	keep_indices: bool = False
 
 
 class DOMTreeSerializer:
@@ -1155,7 +1156,11 @@ class DOMTreeSerializer:
 				if node.is_interactive:
 					assert node.selector_index is not None
 					new_prefix = '*' if node.is_new else ''
-					line += new_prefix if component_hints is not None else f'{new_prefix}[{node.selector_index}]'
+					line += (
+						new_prefix
+						if component_hints is not None and not component_hints.keep_indices
+						else f'{new_prefix}[{node.selector_index}]'
+					)
 				line += '<svg'
 				attributes_html_str = DOMTreeSerializer._build_attributes_string(node.original_node, include_attributes, '')
 				if attributes_html_str:
@@ -1254,14 +1259,16 @@ class DOMTreeSerializer:
 					line = f'{depth_str}{shadow_prefix}<{node.original_node.tag_name}'
 
 				if component_hints is not None:
-					# The isolated planner cannot issue indexed actions. Keep structure and scroll/iframe markers.
+					# The isolated planner normally omits indices, except when indexed skill tools are active.
 					if node.is_interactive:
-						prefix = '|scroll element|' if should_show_scroll else ''
-						line = f'{depth_str}{shadow_prefix}{new_prefix}{prefix}<{node.original_node.tag_name}'
+						if not component_hints.keep_indices:
+							prefix = '|scroll element|' if should_show_scroll else ''
+							line = f'{depth_str}{shadow_prefix}{new_prefix}{prefix}<{node.original_node.tag_name}'
 						if node.selector_index is not None and (hint := component_hints.hints.get(node.selector_index)):
 							attributes_html_str = f'{attributes_html_str} {hint}'.strip()
 					if (
-						not attributes_html_str
+						not (component_hints.keep_indices and node.is_interactive)
+						and not attributes_html_str
 						and not should_show_scroll
 						and not is_any_scrollable
 						and not shadow_prefix

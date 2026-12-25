@@ -1363,7 +1363,11 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			if self._jev is not None and self._jev.input_views.planner:
 				from browser_use.agent.jev.components import planner_hints
 
-				pending_state_kwargs['component_hints'] = planner_hints(self._jev.component_facts, self._jev.covered_fields)
+				pending_state_kwargs['component_hints'] = planner_hints(
+					self._jev.component_facts,
+					self._jev.covered_fields,
+					keep_indices=self._jev.skills is not None,
+				)
 			if self._jev is not None and self._jev.planner_context is not None:
 				pending_state_kwargs['render_state'] = self._jev.render_planner_state
 			self._message_manager.create_state_messages(**pending_state_kwargs)

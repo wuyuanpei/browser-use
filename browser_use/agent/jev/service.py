@@ -1373,7 +1373,7 @@ class JevExecutor:
 				or (not self.save_current and any(effect.get('document_changed') for effect in self._effects.values()))
 			),
 		)
-		if context.experiment in ('outline', 'AB', 'Source'):
+		if not self.skills and context.experiment in ('outline', 'AB', 'Source'):
 			frame = planner_outline(frame, summary.dom_state.selector_map)
 		if self.skills and self.skills.opening:
 			request += '\n<task_skills>\n' + self.skills.opening + '\n</task_skills>\n'

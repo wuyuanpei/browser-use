@@ -21,6 +21,7 @@ from browser_use.agent.jev.state import read_visible_text
 from browser_use.agent.prompts import SystemPrompt
 from browser_use.agent.views import AgentHistoryList, AgentStepInfo
 from browser_use.llm.exceptions import ModelProviderError
+from browser_use.llm.messages import UserMessage
 from tests.ci.conftest import create_mock_llm
 from tests.ci.jev_support import FakeJev, capture_logger, serve_page, serve_two_page_site
 from tests.ci.jev_support import jev_browser as _jev_browser_fixture  # noqa: F401
@@ -164,14 +165,21 @@ def assert_pr5_prompt(golden, key, prompt):
 		for addition in (
 			'After two site errors on the same step, complete the remaining required steps that can proceed independently before retrying.',
 			'Before finishing, check that every required action was delegated or executed and verify its outcome.',
-			'Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.',
-			'For rich-text editors (email bodies, articles, posts), prefer edit_rich_text to compose, append, or locally edit formatted HTML in one verified step; if its readback reports stripped or remapped styles (such as links or named fonts), follow up with delegate_subgoal(select_text=...) using the editor toolbar.',
+			'For rich-text editors (email bodies, articles, posts, notes), ALWAYS use edit_rich_text (not delegate_subgoal) to compose, clear/replace, append, or format the body (font family, font size, bold/italic/color, lists, links, tables—even when the task mentions inserting a link) in one verified step; System1 cannot press Ctrl+A, Delete, Backspace, or drag-select. Use delegate_subgoal(select_text=...) with the editor toolbar ONLY as fallback if edit_rich_text fails on a plain textarea or its readback reports stripped/remapped styles.',
 			'State required preconditions and ordering inside objective; reason is only for your own verification and is not shown to System1.',
 		):
 			line = f'- {addition}\n'
 			assert prompt.count(line) == 1
 			prompt = prompt.replace(line, '')
 		if key.startswith('isolated/'):
+			rt_fallback = '- Typed Markdown characters are insufficient unless the editor visibly converts them; write actual HTML tags/styles via edit_rich_text, and only use editor toolbar controls as fallback when edit_rich_text reports stripped/remapped styles or a plain non-rich editor.'
+			rt_orig = (
+				'- For rich-text formatting or a list, activate the appropriate editor control and verify the resulting format. '
+				'Typed Markdown characters are insufficient unless the editor visibly converts them. To start a list below existing prose, '
+				'include the newline with the preceding text stage, then choose the list control on the new line.'
+			)
+			assert rt_fallback in prompt
+			prompt = prompt.replace(rt_fallback, rt_orig, 1)
 			assert 'Saved captures include original text excerpts and summaries; verify facts from originals.' in prompt
 			prompt = prompt.replace(
 				'Saved captures include original text excerpts and summaries; verify facts from originals.',
@@ -184,6 +192,12 @@ def assert_pr5_prompt(golden, key, prompt):
 				'You have exactly two actions: delegate_subgoal and finish.',
 				1,
 			)
+			rt_item_hint = (
+				' Rich-text body item inside "action": '
+				'{"edit_rich_text":{"mode":"replace","html":"<p style=\'font-size:16pt\'>...</p>","reason":"..."}}.'
+			)
+			assert rt_item_hint in prompt
+			prompt = prompt.replace(rt_item_hint, '', 1)
 			assert 'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.' in prompt
 			prompt = prompt.replace(
 				'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.',
@@ -387,7 +401,7 @@ async def test_forced_finish_and_planner_retries(tmp_path, caplog):
 	info = AgentStepInfo(step_number=3, max_steps=4)
 	await a._force_done_after_last_step(info)
 	assert a._jev is not None
-	assert a._jev.finish_only and action_names(a._planner_output_format()) == {'finish'}
+	assert a._jev.finish_only and a._planner_output_format() is a.PlannerAgentOutput
 	assert 'click' in action_names(a.AgentOutput)
 	await a._update_action_models_for_page('about:blank')
 	assert not a._jev.finish_only
@@ -404,6 +418,46 @@ async def test_forced_finish_and_planner_retries(tmp_path, caplog):
 	assert len(final_logs) == 1 and 'Unable to continue' in final_logs[0]
 	usage = a._jev.usage_by_role()['planner']
 	assert (usage['decisions'], usage['calls'], usage['missing_usage_calls']) == (1, 2, 2)
+
+
+async def test_finish_only_keeps_wire_schema_stable_and_enforces_terminal_action(tmp_path):
+	"""finish_only must not swap wire tool schemas (preserving KV cache) and must reject non-terminal actions."""
+	disallowed = json.dumps(
+		{
+			'memory': 'Try delegating again',
+			'action': [
+				{'delegate_subgoal': {'objective': 'Keep clicking', 'completion': 'Done', 'reason': 'Retry'}},
+			],
+		}
+	)
+	valid_finish = json.dumps(
+		{
+			'memory': 'Wrap up now',
+			'action': [{'finish': {'success': False, 'reason': 'Stopped at limit'}}],
+		}
+	)
+	# Case 1: first response emits disallowed delegate_subgoal -> rejected, retried once, accepts finish.
+	a = make_agent(
+		'Finish only retry', [disallowed, valid_finish], JevSettings(jev_api_key='local-test', trace_path=tmp_path / 't1.jsonl')
+	)
+	assert a._jev is not None
+	schema_before = a._planner_output_format()
+	a._jev.finish_only = True
+	assert a._planner_output_format() is schema_before is a.PlannerAgentOutput
+	out = await a._get_model_output_with_retry([UserMessage(content='Only finish now.')])
+	assert [next(iter(act.model_dump(exclude_unset=True))) for act in out.action] == ['finish']
+	assert out.action[0].model_dump(exclude_unset=True)['finish']['reason'] == 'Stopped at limit'
+
+	# Case 2: both attempts emit disallowed delegate_subgoal -> synthesizes finish(success=False), never dispatches delegate_subgoal.
+	b = make_agent(
+		'Finish only fallback', [disallowed, disallowed], JevSettings(jev_api_key='local-test', trace_path=tmp_path / 't2.jsonl')
+	)
+	assert b._jev is not None
+	b._jev.finish_only = True
+	out2 = await b._get_model_output_with_retry([UserMessage(content='Only finish now.')])
+	assert [next(iter(act.model_dump(exclude_unset=True))) for act in out2.action] == ['finish']
+	fin = out2.action[0].model_dump(exclude_unset=True)['finish']
+	assert fin['success'] is False and 'finish_only' in fin['reason']
 
 
 @pytest.mark.parametrize('invalid', [subgoal('Read the page', 'Page visible', review_note_placeholder='invalid'), '{"action":'])
@@ -667,9 +721,8 @@ def test_planner_budget_messages_and_actions(tmp_path, monkeypatch, mode, termin
 	executor.finish_only = forced
 	messages = executor._planner().context_messages
 	actions = action_names(agent._planner_output_format())
+	assert executor.finish_only is terminal_only
 	assert any('<time_budget>' in str(m.content) for m in messages) == (terminal_only and remaining is not None)
 	assert any(f'Only the {terminal} action is valid' in str(m.content) for m in messages) == terminal_only
-	if terminal_only:
-		assert actions == {terminal}
-	else:
-		assert {'delegate_subgoal', terminal} <= actions
+	assert agent._planner_output_format() is agent.PlannerAgentOutput
+	assert {'delegate_subgoal', terminal} <= actions

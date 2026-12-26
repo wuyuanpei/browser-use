@@ -394,16 +394,16 @@ async def test_stagnation_stop_loss_forces_finish_only_at_limit(jev_browser, htt
 	assert agent._planner_output_format() is agent.PlannerAgentOutput
 	assert any(isinstance(m.content, str) and '<stagnation_decision_point>' in m.content for m in (res5.context_messages or []))
 
-	# At limit (6): hard stop-loss -> finish_only=True, <stagnation_stop_loss>, schema switches to PlannerDoneAgentOutput
+	# At limit (6): hard stop-loss -> finish_only=True, <stagnation_stop_loss>, wire schema stays stable (KV cache)
 	agent._jev._no_progress_runs = NO_PROGRESS_FINISH_LIMIT
 	res6 = agent._jev._planner((url, 'Empty cascader'))
 	assert agent._jev.finish_only is True
-	assert agent._planner_output_format() is agent.PlannerDoneAgentOutput
+	assert agent._planner_output_format() is agent.PlannerAgentOutput
 	assert any(isinstance(m.content, str) and '<stagnation_stop_loss>' in m.content for m in (res6.context_messages or []))
 	# Sticky across subsequent step's _update_action_models_for_page() and does not duplicate trace events
 	await agent._update_action_models_for_page(url)
 	assert agent._jev.finish_only is True
-	assert agent._planner_output_format() is agent.PlannerDoneAgentOutput
+	assert agent._planner_output_format() is agent.PlannerAgentOutput
 	agent._jev._planner((url, 'Empty cascader'))
 	stop_events = [
 		e
@@ -443,7 +443,7 @@ async def test_stagnation_stop_loss_works_in_aligned_mode(jev_browser, httpserve
 		agent._jev._no_progress_runs = NO_PROGRESS_FINISH_LIMIT
 		res = agent._jev._planner((url, 'Stalled aligned page'))
 		assert agent._jev.finish_only is True
-		assert agent._planner_output_format() is agent.PlannerDoneAgentOutput
+		assert agent._planner_output_format() is agent.PlannerAgentOutput
 		assert any(isinstance(m.content, str) and '<stagnation_stop_loss>' in m.content for m in (res.context_messages or []))
 		await agent._update_action_models_for_page(url)
 		assert agent._jev.finish_only is True

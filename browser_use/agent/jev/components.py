@@ -380,7 +380,7 @@ def planner_hints(
 	preserve_href: bool = False,
 	purify: bool = False,
 ) -> ComponentRendering:
-	effective_purify = purify and not keep_indices
+	effective_purify = purify
 	hints: dict[int, str] = {}
 	for i, fields in facts.items():
 		parts = [

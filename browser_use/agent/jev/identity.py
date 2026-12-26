@@ -6,6 +6,7 @@ import re
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import urlsplit
 
 from browser_use.agent.jev.views import ActionRecord, Candidate, Observation, ValueBinding
 
@@ -62,6 +63,11 @@ _COMPOSE_SENDER_LINE_RE = re.compile(
 )
 _COMPOSE_SENDER_CONTROL_RE = re.compile(
 	r'(?:发件人|发信人|发送账号|\bfrom\b|\bsender\b)',
+	re.IGNORECASE,
+)
+_SENDER_LOOKAHEAD_STOP_RE = re.compile(
+	r'(?:收件人|接收人|抄送|密送|主题|标题|正文|内容|附件|联系人|通讯录|最近联系人|'
+	r'\bto\b|\bcc\b|\bbcc\b|\bsubject\b|\brecent\b|\bmy\s+contacts\b|\bcontacts?\b)',
 	re.IGNORECASE,
 )
 _ACCOUNT_LINE_RE = re.compile(
@@ -270,9 +276,41 @@ def _collect_compose_sender_emails(obs: Observation) -> list[str]:
 	if not _is_compose_screen(obs):
 		return []
 	found: dict[str, str] = {}
-	for line in (obs.visible_text or '').splitlines():
-		for addr in _extract_segment_emails(line, _COMPOSE_SENDER_LINE_RE, _RECIPIENT_STOP_RE):
-			found.setdefault(addr.lower(), addr)
+	lines = (obs.visible_text or '').splitlines()
+	for idx, line in enumerate(lines):
+		match = _COMPOSE_SENDER_LINE_RE.search(line)
+		if match is None:
+			continue
+		same_line = _extract_segment_emails(line, _COMPOSE_SENDER_LINE_RE, _RECIPIENT_STOP_RE)
+		if same_line:
+			for addr in same_line:
+				found.setdefault(addr.lower(), addr)
+			continue
+		seg = line[match.end() :]
+		if _RECIPIENT_STOP_RE.search(seg) or _MASKED_EMAIL_RE.search(seg):
+			continue
+		# Some webmail UIs (e.g. QQ Mail) render "From:\n<display name>\n<\nuser@qq.com\n>" across adjacent lines.
+		checked = 0
+		for nxt_raw in lines[idx + 1 :]:
+			nxt = nxt_raw.strip()
+			if not nxt:
+				continue
+			checked += 1
+			if checked > 4:
+				break
+			if (
+				_MASKED_EMAIL_RE.search(nxt)
+				or _RECIPIENT_STOP_RE.search(nxt)
+				or _SENDER_LOOKAHEAD_STOP_RE.search(nxt)
+				or _COMPOSE_EDITOR_CUE_RE.search(nxt)
+				or _COMPOSE_SENDER_LINE_RE.search(nxt)
+			):
+				break
+			addrs = _FULL_EMAIL_RE.findall(nxt)
+			if addrs:
+				for addr in addrs:
+					found.setdefault(addr.lower(), addr)
+				break
 	for op in ('SELECT', 'CLICK'):
 		for cand in obs.candidates.get(op, ()):
 			if is_recipient_field(cand):
@@ -552,15 +590,21 @@ def _action_is_fresh_compose_click(act: ActionRecord) -> bool:
 	return bool(_FRESH_COMPOSE_CONTROL_RE.fullmatch(label))
 
 
-def _url_key(url: str | None) -> str:
+def _compose_route_key(url: str | None) -> str:
+	"""Normalize compose URLs so SPA draft-id hash queries (e.g. #/compose -> #/compose?mailid=...) stay one session."""
 	if not url:
 		return ''
-	return url.strip().rstrip('/')
+	cleaned = url.strip()
+	parts = urlsplit(cleaned)
+	if parts.fragment:
+		frag = parts.fragment.split('?', 1)[0].rstrip('/') if parts.fragment.startswith('/') else parts.fragment.rstrip('/')
+		return f'{parts.scheme}://{parts.netloc}{parts.path.rstrip("/")}#{frag}'
+	return cleaned.rstrip('/')
 
 
 def _current_compose_session_actions(executed_actions: Sequence[ActionRecord], current_url: str) -> list[ActionRecord]:
 	"""Return executed_ok actions strictly scoped to the current compose session."""
-	cur = _url_key(current_url)
+	cur = _compose_route_key(current_url)
 	session_rev: list[ActionRecord] = []
 	for act in reversed(executed_actions):
 		if act.status != 'executed_ok':
@@ -568,8 +612,8 @@ def _current_compose_session_actions(executed_actions: Sequence[ActionRecord], c
 		if _action_is_send_click(act) or act.operation == 'GO_BACK':
 			break
 		if cur:
-			after = _url_key(act.url_after)
-			before = _url_key(act.url_before)
+			after = _compose_route_key(act.url_after)
+			before = _compose_route_key(act.url_before)
 			if after and after != cur:
 				break
 			if act.operation == 'TYPE_TEXT' and not after and before and before != cur:
@@ -577,7 +621,7 @@ def _current_compose_session_actions(executed_actions: Sequence[ActionRecord], c
 		session_rev.append(act)
 		if _action_is_fresh_compose_click(act):
 			break
-		if cur and act.url_before and _url_key(act.url_before) != cur:
+		if cur and act.url_before and _compose_route_key(act.url_before) != cur:
 			# This action navigated into the current compose URL; exclude everything from earlier pages.
 			break
 	session_rev.reverse()
@@ -607,6 +651,32 @@ def check_pre_send_recipient(
 	native_ctrl = find_self_compose_control(obs)
 	native_hint = f' Use "{native_ctrl.name}" or read the full sender address first.' if native_ctrl is not None else ''
 
+	native_self_clicked = False
+	last_recipient_text: str | None = None
+	if self_task:
+		session_actions = _current_compose_session_actions(executed_actions, obs.url)
+		for act in session_actions:
+			if act.operation == 'CLICK' and act.target_label and _SELF_COMPOSE_CONTROL_RE.search(act.target_label):
+				native_self_clicked = True
+				last_recipient_text = None
+			elif act.operation == 'TYPE_TEXT' and act.text is not None:
+				label = act.target_label or ''
+				if _RECIPIENT_FIELD_RE.search(label):
+					last_recipient_text = act.text.strip()
+					native_self_clicked = False
+	native_self_active = native_self_clicked and last_recipient_text is None
+
+	def _self_emails_verified(emails: Sequence[str]) -> bool:
+		if not emails:
+			return False
+		if all(e.lower() in authorized_low for e in emails):
+			return True
+		if not native_self_active:
+			return False
+		if masked_emails:
+			return all(e.lower() in authorized_low or any(_matches_masked(e, m) for m in masked_emails) for e in emails)
+		return len({e.lower() for e in emails}) == 1
+
 	# Step 1: Live recipient <input> value check.
 	live_values = [(f, (f.value or '').strip()) for f in recipient_fields if (f.value or '').strip()]
 	has_valid_live_email = False
@@ -624,7 +694,7 @@ def check_pre_send_recipient(
 					reason=f'Blocked send: recipient "{addr}" appears to be an unverified guess from a masked address.{native_hint}',
 				)
 		if self_task:
-			if not val_emails or not all(e.lower() in authorized_low for e in val_emails):
+			if not val_emails or not _self_emails_verified(val_emails):
 				return ValueBinding(
 					field=field.key,
 					value=val,
@@ -708,7 +778,7 @@ def check_pre_send_recipient(
 		return None
 
 	if chip_emails:
-		if all(e.lower() in authorized_low for e in chip_emails):
+		if _self_emails_verified(chip_emails):
 			return None
 		return ValueBinding(
 			field='recipient',
@@ -721,19 +791,6 @@ def check_pre_send_recipient(
 		)
 
 	# Step 3: Current compose session action fallback (strictly after latest Send click or cross-URL navigation).
-	session_actions = _current_compose_session_actions(executed_actions, obs.url)
-	native_self_clicked = False
-	last_recipient_text: str | None = None
-	for act in session_actions:
-		if act.operation == 'CLICK' and act.target_label and _SELF_COMPOSE_CONTROL_RE.search(act.target_label):
-			native_self_clicked = True
-			last_recipient_text = None
-		elif act.operation == 'TYPE_TEXT' and act.text is not None:
-			label = act.target_label or ''
-			if _RECIPIENT_FIELD_RE.search(label):
-				last_recipient_text = act.text.strip()
-				native_self_clicked = False
-
 	if last_recipient_text is not None:
 		bad = _has_masked_or_placeholder(last_recipient_text)
 		if bad is not None:

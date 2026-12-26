@@ -2292,7 +2292,7 @@ async def test_reworded_probes_must_add_evidence(jev_browser, httpserver, tmp_pa
 		assert len(fake.requests) == 4
 		should_finish = last_probe in {'same', 'requires_action'}
 		assert executor.finish_only is should_finish
-		assert (agent._planner_output_format() is agent.PlannerDoneAgentOutput) is should_finish
+		assert agent._planner_output_format() is agent.PlannerAgentOutput
 		assert any('Only the finish action is valid' in str(m.content) for m in response.context_messages) is should_finish
 		if last_probe == 'new_action':
 			assert response.model_output is not None

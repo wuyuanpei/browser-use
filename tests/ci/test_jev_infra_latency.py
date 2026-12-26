@@ -156,6 +156,29 @@ async def test_deepseek_missing_tool_calls_salvage_and_format_error(monkeypatch)
 		await llm.ainvoke([UserMessage(content='hi')], output_format=_SampleOut)
 
 
+async def test_anthropic_missing_tool_use_empty_content_raises_format_error(monkeypatch):
+	from browser_use.llm.anthropic.chat import ChatAnthropic
+
+	llm = ChatAnthropic(model='claude-sonnet-4-20250514', api_key='test-key')
+	fake_resp = SimpleNamespace(
+		content=[],
+		stop_reason='end_turn',
+		usage=SimpleNamespace(
+			input_tokens=15,
+			output_tokens=0,
+			cache_creation_input_tokens=0,
+			cache_read_input_tokens=0,
+		),
+	)
+	fake_create = AsyncMock(return_value=fake_resp)
+	monkeypatch.setattr(llm, 'get_client', lambda: SimpleNamespace(messages=SimpleNamespace(create=fake_create)))
+	with pytest.raises(ModelOutputFormatError, match='Expected tool use in response but none found') as exc_info:
+		await llm.ainvoke([UserMessage(content='hi')], output_format=_SampleOut)
+	assert exc_info.value.raw_text == ''
+	assert exc_info.value.usage is not None and exc_info.value.usage.prompt_tokens == 15
+	assert Agent._planner_format_error(exc_info.value) is not None
+
+
 async def test_answer_helper_retries_on_model_output_format_error():
 	settings = JevSettings(jev_api_key='test')
 	calls = 0

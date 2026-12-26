@@ -510,17 +510,15 @@ class ChatAnthropic(BaseChatModel):
 					return text_completion
 
 				response_text, _, _ = self._extract_content_blocks(response)
-				if response_text.strip():
-					raise ModelOutputFormatError(
-						'Expected tool use in response but got text content',
-						model=self.name,
-						raw_text=response_text,
-						finish_reason=getattr(response, 'stop_reason', None),
-						usage=usage,
-					)
-
-				# If no tool use block found, raise an error
-				raise ValueError('Expected tool use in response but none found')
+				raise ModelOutputFormatError(
+					'Expected tool use in response but got text content'
+					if response_text.strip()
+					else 'Expected tool use in response but none found',
+					model=self.name,
+					raw_text=response_text,
+					finish_reason=getattr(response, 'stop_reason', None),
+					usage=usage,
+				)
 
 		except ModelOutputFormatError:
 			raise

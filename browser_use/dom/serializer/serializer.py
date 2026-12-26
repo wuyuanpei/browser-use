@@ -1171,12 +1171,11 @@ class DOMTreeSerializer:
 					include_attributes,
 					'',
 					preserve_href=bool(component_hints and component_hints.preserve_href),
-					purify=bool(component_hints and component_hints.purify and not component_hints.keep_indices),
+					purify=bool(component_hints and component_hints.purify),
 				)
 				if (
 					component_hints is not None
 					and component_hints.purify
-					and not component_hints.keep_indices
 					and not node.is_interactive
 					and not shadow_prefix
 					and not attributes_html_str
@@ -1207,7 +1206,7 @@ class DOMTreeSerializer:
 					include_attributes,
 					text_content,
 					preserve_href=bool(component_hints and component_hints.preserve_href),
-					purify=bool(component_hints and component_hints.purify and not component_hints.keep_indices),
+					purify=bool(component_hints and component_hints.purify),
 				)
 				if node.is_interactive:
 					image_context = DOMTreeSerializer._get_child_image_context(node, include_image_src=include_image_src)

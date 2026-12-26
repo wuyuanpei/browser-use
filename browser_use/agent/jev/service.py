@@ -79,6 +79,7 @@ from browser_use.agent.jev.views import (
 	FinalBrowserObservation,
 	FinishParams,
 	FormattedDelegateParams,
+	FormattedDelegateParamsSmart,
 	Handback,
 	HandbackReason,
 	JevSettings,
@@ -87,12 +88,15 @@ from browser_use.agent.jev.views import (
 	PasteBodyParams,
 	ResolvedBodyParams,
 	RichSourceDelegateParams,
+	RichSourceDelegateParamsSmart,
 	ScrollEffect,
 	ScrollRegionParams,
 	SourceAnswerFinishParams,
 	SourceDelegateParams,
+	SourceDelegateParamsSmart,
 	SourceFinishParams,
 	SourceProgressDelegateParams,
+	SourceProgressDelegateParamsSmart,
 	SubgoalRun,
 	System1Reply,
 )
@@ -428,27 +432,24 @@ class JevExecutor:
 		)
 		self.component_facts: dict[int, dict[str, str]] = {}
 		self.covered_fields: dict[int, str] = {}
-		self.planner_context = PlannerContext() if settings.context_mode == 'aligned' else None
+		self.planner_context = self._make_planner_context() if settings.context_mode == 'aligned' else None
 		self.formatted_input = bool(
 			self.planner_context is not None
 			and (
 				self.planner_context.experiment == 'Rich'
 				or (self.planner_context.experiment == 'RichSource' and settings.mode == 'isolated')
 			)
-			and settings.screenshot_policy == 'smart'
 			and agent.settings.override_system_message is None
 		)
 		self.rich_source = bool(self.formatted_input and self.planner_context and self.planner_context.experiment == 'RichSource')
 		self.save_current = bool(
 			self.planner_context is not None
 			and self.planner_context.experiment == 'Source'
-			and settings.screenshot_policy == 'smart'
 			and agent.settings.override_system_message is None
 		)
 		self.execution_feedback = (
 			self.planner_context is not None
 			and settings.mode == 'isolated'
-			and settings.screenshot_policy == 'smart'
 			and agent.settings.override_system_message is None
 			and not agent.sensitive_data
 			and os.environ.get('JEV_EXECUTION_FEEDBACK') == '1'
@@ -555,6 +556,28 @@ class JevExecutor:
 			'run_config',
 			component_views=vars(self.input_views),
 			planner_options=vars(self.planner_options),
+			save_current=self.save_current,
+			formatted_input=self.formatted_input,
+			planner_context_experiment=self.planner_context.experiment if self.planner_context else None,
+			planner_max_tokens=settings.planner_max_tokens,
+			aligned_max_uncompacted_observations=(
+				self.planner_context.max_uncompacted_observations
+				if self.planner_context is not None
+				else settings.aligned_max_uncompacted_observations
+			),
+			aligned_max_prefix_chars=(
+				self.planner_context.max_prefix_chars if self.planner_context is not None else settings.aligned_max_prefix_chars
+			),
+			aligned_compaction_min_growth_chars=(
+				self.planner_context.compaction_min_growth_chars
+				if self.planner_context is not None
+				else settings.aligned_compaction_min_growth_chars
+			),
+			aligned_keep_recent_observations=(
+				self.planner_context.keep_recent_observations
+				if self.planner_context is not None
+				else settings.aligned_keep_recent_observations
+			),
 			execution_feedback=self.execution_feedback,
 			finish_answer=self._finish_answer,
 			compact_answer_dom=self.compact_answer_dom,
@@ -628,6 +651,41 @@ class JevExecutor:
 	def _task_observation_start(self) -> int:
 		return self._task_start_step if self._task_scoped_captures() else 0
 
+	@staticmethod
+	def _env_int(name: str) -> int | None:
+		raw = os.getenv(name, '').strip()
+		if not raw:
+			return None
+		try:
+			return int(raw)
+		except ValueError as err:
+			raise ValueError(f'{name} must be an integer, got {raw!r}') from err
+
+	def _make_planner_context(self) -> PlannerContext:
+		fields_set = self.settings.model_fields_set
+		max_obs = self.settings.aligned_max_uncompacted_observations
+		if 'aligned_max_uncompacted_observations' not in fields_set and max_obs is None:
+			max_obs = self._env_int('JEV_ALIGNED_MAX_UNCOMPACTED_OBSERVATIONS')
+		max_chars = self.settings.aligned_max_prefix_chars
+		if 'aligned_max_prefix_chars' not in fields_set and max_chars is None:
+			max_chars = self._env_int('JEV_ALIGNED_MAX_PREFIX_CHARS')
+		min_growth = self.settings.aligned_compaction_min_growth_chars
+		if 'aligned_compaction_min_growth_chars' not in fields_set:
+			env_growth = self._env_int('JEV_ALIGNED_COMPACTION_MIN_GROWTH_CHARS')
+			if env_growth is not None:
+				min_growth = env_growth
+		keep_recent = self.settings.aligned_keep_recent_observations
+		if 'aligned_keep_recent_observations' not in fields_set:
+			env_keep = self._env_int('JEV_ALIGNED_KEEP_RECENT_OBSERVATIONS')
+			if env_keep is not None:
+				keep_recent = env_keep
+		return PlannerContext(
+			max_uncompacted_observations=max_obs,
+			max_prefix_chars=max_chars,
+			compaction_min_growth_chars=min_growth,
+			keep_recent_observations=keep_recent,
+		)
+
 	def on_new_task(self):
 		"""Start a new delegation history, reopening the backend after a completed run."""
 		self._budget_started = monotonic()
@@ -642,7 +700,7 @@ class JevExecutor:
 			self._truncated_finish_step = None
 			self._finish_task_start = self.step
 		if self.planner_context is not None:
-			self.planner_context = PlannerContext()
+			self.planner_context = self._make_planner_context()
 		self._handback_message = None
 		self._effect_basis = None
 		self._effects.clear()
@@ -722,11 +780,18 @@ class JevExecutor:
 
 	def register_actions(self):
 		registry = self.agent.tools.registry
-		delegate_model = DelegateSubgoalParamsSmart if self.settings.screenshot_policy == 'smart' else DelegateSubgoalParams
+		smart = self.settings.screenshot_policy == 'smart'
+		delegate_model = DelegateSubgoalParamsSmart if smart else DelegateSubgoalParams
 		if self.save_current:
-			delegate_model = SourceProgressDelegateParams if self.execution_feedback else SourceDelegateParams
+			if self.execution_feedback:
+				delegate_model = SourceProgressDelegateParamsSmart if smart else SourceProgressDelegateParams
+			else:
+				delegate_model = SourceDelegateParamsSmart if smart else SourceDelegateParams
 		if self.formatted_input and not self.skills:
-			delegate_model = RichSourceDelegateParams if self.rich_source else FormattedDelegateParams
+			if self.rich_source:
+				delegate_model = RichSourceDelegateParamsSmart if smart else RichSourceDelegateParams
+			else:
+				delegate_model = FormattedDelegateParamsSmart if smart else FormattedDelegateParams
 		if self.skills:
 			self._delegate_base = delegate_model
 			delegate_model = skill_runtime.with_refs(delegate_model)
@@ -1623,13 +1688,7 @@ class JevExecutor:
 			browser_state,
 			viewport,
 			document,
-			unsafe=bool(
-				not page
-				or summary.state_error
-				or summary.jev_alignment_drift
-				or url != summary.url
-				or (not self.save_current and any(effect.get('document_changed') for effect in self._effects.values()))
-			),
+			unsafe=bool(not page or summary.state_error or summary.jev_alignment_drift or url != summary.url),
 		)
 		if not self.skills and context.experiment in ('outline', 'AB', 'Source'):
 			frame = planner_outline(frame, summary.dom_state.selector_map)
@@ -1641,13 +1700,19 @@ class JevExecutor:
 				self._finish_evidence.pending = None
 		if self.skills and self.skills.opening:
 			request += '\n<task_skills>\n' + self.skills.opening + '\n</task_skills>\n'
+		run = self.runs[-1] if len(self.runs) > self._first_run else None
+		rendered_handback = self._handback_message
+		if self.planner_options.references and run and run.handback and rendered_handback:
+			header = handback_header(run)
+			if rendered_handback.startswith(header) and context.has_delegation(run.id, run.params.objective):
+				rendered_handback = handback_header(run, reference=True) + rendered_handback[len(header) :]
 		return context.render(
 			request,
 			agent_state,
 			frame,
-			run=self.runs[-1] if len(self.runs) > self._first_run else None,
-			handback=self._handback_message,
-			force_full=self.save_current and any(e.get('document_changed') for e in self._effects.values()),
+			run=run,
+			handback=rendered_handback,
+			force_full=any(e.get('document_changed') for e in self._effects.values()),
 			captures=self.captures.records[self._capture_start() :],
 			trace=self.trace,
 			step=self.step,
@@ -3575,6 +3640,8 @@ class JevExecutor:
 						self._typed_field = None
 						self._selected_field = None
 						self._last_handback_state = None
+						self._effect_basis = None
+						self._effects.clear()
 			if (
 				self.settings.reuse_state_after_delegate
 				and executed_names == ['delegate_subgoal']

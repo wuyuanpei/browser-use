@@ -1106,6 +1106,35 @@ class DOMTreeSerializer:
 		return ' '.join(image_context)
 
 	@staticmethod
+	def _editable_state(node: EnhancedDOMTreeNode, in_editable: bool) -> bool:
+		attrs = node.attributes or {}
+		if 'contenteditable' in attrs:
+			ce = str(attrs.get('contenteditable', '')).strip().lower()
+			if ce in ('true', ''):
+				return True
+			if ce == 'false':
+				return False
+		if (
+			not in_editable
+			and node.tag_name
+			and node.tag_name.lower() == 'body'
+			and node.ax_node
+			and node.ax_node.properties
+			and any(prop.name == 'editable' and str(prop.value).strip().lower() == 'true' for prop in node.ax_node.properties)
+		):
+			return True
+		return in_editable
+
+	@staticmethod
+	def _safe_editable_href(node: EnhancedDOMTreeNode) -> str | None:
+		if not node.tag_name or node.tag_name.lower() != 'a' or not node.attributes:
+			return None
+		href = str(node.attributes.get('href') or '').strip()
+		if not href or not href.lower().startswith(('http://', 'https://', 'mailto:')):
+			return None
+		return cap_text_length(href, 200)
+
+	@staticmethod
 	def serialize_tree(
 		node: SimplifiedNode | None,
 		include_attributes: list[str],
@@ -1113,17 +1142,38 @@ class DOMTreeSerializer:
 		*,
 		include_image_src: bool = True,
 		component_hints: ComponentRendering | None = None,
+		in_editable: bool = False,
 	) -> str:
 		"""Serialize the optimized tree to string format."""
 		if not node:
 			return ''
 
+		child_in_editable = (
+			DOMTreeSerializer._editable_state(node.original_node, in_editable)
+			if node.original_node.node_type == NodeType.ELEMENT_NODE
+			else in_editable
+		)
+		editable_href = (
+			DOMTreeSerializer._safe_editable_href(node.original_node)
+			if in_editable and node.original_node.node_type == NodeType.ELEMENT_NODE
+			else None
+		)
+
 		# Skip rendering excluded nodes, but process their children
-		if hasattr(node, 'excluded_by_parent') and node.excluded_by_parent:
+		if (
+			hasattr(node, 'excluded_by_parent')
+			and node.excluded_by_parent
+			and not (editable_href is not None and node.should_display and not node.ignored_by_paint_order)
+		):
 			formatted_text = []
 			for child in node.children:
 				child_text = DOMTreeSerializer.serialize_tree(
-					child, include_attributes, depth, include_image_src=include_image_src, component_hints=component_hints
+					child,
+					include_attributes,
+					depth,
+					include_image_src=include_image_src,
+					component_hints=component_hints,
+					in_editable=child_in_editable,
 				)
 				if child_text:
 					formatted_text.append(child_text)
@@ -1138,7 +1188,12 @@ class DOMTreeSerializer:
 			if not node.should_display:
 				for child in node.children:
 					child_text = DOMTreeSerializer.serialize_tree(
-						child, include_attributes, depth, include_image_src=include_image_src, component_hints=component_hints
+						child,
+						include_attributes,
+						depth,
+						include_image_src=include_image_src,
+						component_hints=component_hints,
+						in_editable=child_in_editable,
 					)
 					if child_text:
 						formatted_text.append(child_text)
@@ -1202,6 +1257,7 @@ class DOMTreeSerializer:
 				or is_any_scrollable
 				or node.original_node.tag_name.upper() == 'IFRAME'
 				or node.original_node.tag_name.upper() == 'FRAME'
+				or (editable_href is not None and not node.ignored_by_paint_order)
 			):
 				next_depth += 1
 
@@ -1213,6 +1269,8 @@ class DOMTreeSerializer:
 					text_content,
 					purify=bool(component_hints and component_hints.purify),
 				)
+				if editable_href is not None and 'href=' not in attributes_html_str:
+					attributes_html_str = f'{attributes_html_str} href={editable_href}'.strip()
 				if node.is_interactive:
 					image_context = DOMTreeSerializer._get_child_image_context(node, include_image_src=include_image_src)
 					if image_context:
@@ -1311,6 +1369,7 @@ class DOMTreeSerializer:
 							depth,
 							include_image_src=include_image_src,
 							component_hints=component_hints,
+							in_editable=child_in_editable,
 						)
 				if attributes_html_str:
 					line += f' {attributes_html_str}'
@@ -1337,7 +1396,12 @@ class DOMTreeSerializer:
 			# Process shadow DOM children
 			for child in node.children:
 				child_text = DOMTreeSerializer.serialize_tree(
-					child, include_attributes, next_depth, include_image_src=include_image_src, component_hints=component_hints
+					child,
+					include_attributes,
+					next_depth,
+					include_image_src=include_image_src,
+					component_hints=component_hints,
+					in_editable=child_in_editable,
 				)
 				if child_text:
 					formatted_text.append(child_text)
@@ -1357,7 +1421,12 @@ class DOMTreeSerializer:
 			children_start = len(formatted_text)
 			for child in node.children:
 				child_text = DOMTreeSerializer.serialize_tree(
-					child, include_attributes, next_depth, include_image_src=include_image_src, component_hints=component_hints
+					child,
+					include_attributes,
+					next_depth,
+					include_image_src=include_image_src,
+					component_hints=component_hints,
+					in_editable=child_in_editable,
 				)
 				if child_text:
 					formatted_text.append(child_text)

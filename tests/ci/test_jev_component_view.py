@@ -746,3 +746,90 @@ def test_planner_dom_purify_normalizes_volatile_name_nonces_and_omits_new_marker
 	assert '*[40]' in legacy_purified and '*[42]' in legacy_purified
 	assert '*[40]' not in aligned_purified and '*[42]' not in aligned_purified
 	assert '[40]<input' in aligned_purified and '[42]<input' in aligned_purified
+
+
+def test_editable_anchors_expose_safe_href_only_inside_editors():
+	from browser_use.dom.views import EnhancedAXNode, EnhancedAXProperty, NodeType
+
+	def _text(node_id: int, value: str) -> SimplifiedNode:
+		return SimplifiedNode(
+			original_node=_make_node(node_id=node_id, tag_name='#text', node_type=NodeType.TEXT_NODE, node_value=value),
+			children=[],
+		)
+
+	editor_interactive_link = SimplifiedNode(
+		original_node=_make_node(node_id=11, tag_name='a', attributes={'href': 'https://www.zhihu.com/'}),
+		children=[_text(12, '知乎网站')],
+		is_interactive=True,
+		selector_index=11,
+	)
+	editor_non_interactive_link = SimplifiedNode(
+		original_node=_make_node(node_id=13, tag_name='a', attributes={'href': 'https://www.deepseek.com/'}),
+		children=[_text(14, 'DeepSeek')],
+		is_interactive=False,
+	)
+	editor_unsafe_link = SimplifiedNode(
+		original_node=_make_node(node_id=15, tag_name='a', attributes={'href': 'javascript:void(0)'}),
+		children=[_text(16, 'Unsafe')],
+		is_interactive=False,
+	)
+	non_editable_island = SimplifiedNode(
+		original_node=_make_node(node_id=17, tag_name='div', attributes={'contenteditable': 'false'}),
+		children=[
+			SimplifiedNode(
+				original_node=_make_node(node_id=18, tag_name='a', attributes={'href': 'https://island.example/'}),
+				children=[_text(19, 'Island')],
+				is_interactive=True,
+				selector_index=18,
+			)
+		],
+	)
+	editor = SimplifiedNode(
+		original_node=_make_node(node_id=10, tag_name='div', attributes={'contenteditable': 'true', 'role': 'textbox'}),
+		children=[editor_interactive_link, editor_non_interactive_link, editor_unsafe_link, non_editable_island],
+		is_interactive=True,
+		selector_index=10,
+	)
+	outside_link = SimplifiedNode(
+		original_node=_make_node(node_id=20, tag_name='a', attributes={'href': 'https://outside.example/'}),
+		children=[_text(21, 'Outside')],
+		is_interactive=True,
+		selector_index=20,
+	)
+	design_body_node = _make_node(node_id=30, tag_name='body')
+	design_body_node.ax_node = EnhancedAXNode(
+		ax_node_id='30',
+		ignored=False,
+		role='generic',
+		name=None,
+		description=None,
+		properties=[EnhancedAXProperty(name='editable', value='true')],
+		child_ids=None,
+	)
+	design_body = SimplifiedNode(
+		original_node=design_body_node,
+		children=[
+			SimplifiedNode(
+				original_node=_make_node(node_id=31, tag_name='a', attributes={'href': 'mailto:team@example.com'}),
+				children=[_text(32, 'Email')],
+				is_interactive=False,
+			)
+		],
+		is_interactive=True,
+		selector_index=30,
+	)
+	dom = SerializedDOMState(
+		_root=SimplifiedNode(
+			original_node=_make_node(node_id=1, tag_name='div'),
+			children=[editor, outside_link, design_body],
+		),
+		selector_map={},
+	)
+
+	rendered = components.planner_dom(dom, None, False, components.planner_hints({}, keep_indices=True, purify=True))
+	assert '[11]<a href=https://www.zhihu.com/>' in rendered
+	assert '<a href=https://www.deepseek.com/>' in rendered
+	assert '<a href=mailto:team@example.com>' in rendered
+	assert 'javascript:void(0)' not in rendered
+	assert 'https://island.example/' not in rendered
+	assert 'https://outside.example/' not in rendered

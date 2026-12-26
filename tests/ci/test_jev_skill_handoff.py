@@ -424,3 +424,24 @@ def test_mail_and_rich_editor_adapt_gate_toolbar_recipes_behind_edit_rich_text()
 	assert 'A stage may apply the needed toolbar controls before appending' not in sys_prompt
 	assert 'even after a non-step_done review handback' in sys_prompt
 	assert planner_prompt('A stage may apply the needed toolbar controls before appending.')  # smoke check
+
+
+def test_form_filling_adapt_removes_snapshot_params_and_forbids_collect():
+	from browser_use.agent.jev.planner_options import COLLECT_RULE
+
+	assert 'Do not use COLLECT to read form or questionnaire prompts/options' in COLLECT_RULE
+
+	form_raw = SkillSession().opening('', '', [{'name': 'form-filling', 'sections': []}])
+	form_planner = adapt(form_raw, executor=False)
+	form_exec = adapt(form_raw, executor=True)
+	for guide in (form_planner, form_exec):
+		assert 'inspect current browser_state({' not in guide
+		assert 'browser_snapshot(' not in guide
+		assert 'never scroll past the requested range or use COLLECT to read form questions' in guide
+	assert 'verify each completed section in browser_state' in form_planner
+
+	picker_raw = SkillSession().opening('', '', [{'name': 'picker-selection', 'sections': []}])
+	picker_planner = adapt(picker_raw, executor=False)
+	assert 'inspect current browser_state({' not in picker_planner
+	assert 'browser_snapshot(' not in picker_planner
+	assert 'scroll to reveal it' in picker_planner

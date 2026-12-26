@@ -2152,12 +2152,43 @@ class DefaultActionWatchdog(BaseWatchdog):
 		"""Write into the selected editable node. Allow key-event fallback only before any edit."""
 		send, session_id = cdp_session.cdp_client.send, cdp_session.session_id
 
+		def _norm_text(value: str) -> str:
+			return ' '.join(
+				value.replace('\u200b', '')
+				.replace('\u200c', '')
+				.replace('\u200d', '')
+				.replace('\ufeff', '')
+				.replace('\xa0', ' ')
+				.split()
+			)
+
 		async def editor_state(*, restore: bool) -> dict:
 			result = await send.Runtime.callFunctionOn(
 				params={
 					'objectId': object_id,
 					'functionDeclaration': """function(restore) {
-						if (!this.isConnected || !this.isContentEditable) return {};
+						if (!this.isConnected || !this.isContentEditable) {
+							if (!restore && !this.isConnected && this.ownerDocument) {
+								const doc = this.ownerDocument;
+								const sel = doc.getSelection();
+								let replacement = null;
+								if (doc.activeElement && doc.activeElement.isConnected && doc.activeElement.isContentEditable) {
+									replacement = doc.activeElement;
+								} else if (sel && sel.rangeCount > 0 && sel.anchorNode) {
+									let cur = sel.anchorNode.nodeType === Node.ELEMENT_NODE ? sel.anchorNode : sel.anchorNode.parentElement;
+									while (cur && cur.isConnected && !cur.isContentEditable) cur = cur.parentElement;
+									if (cur && cur.isConnected && cur.isContentEditable) replacement = cur;
+								}
+								if (replacement) {
+									return {
+										remounted: true,
+										replacementText: [replacement.textContent || '', replacement.innerText || ''],
+										focused: Boolean(sel && sel.rangeCount > 0 && replacement.contains(sel.anchorNode)),
+									};
+								}
+							}
+							return {};
+						}
 						const doc = this.ownerDocument;
 						const selection = doc.getSelection();
 						let host = this;
@@ -2209,7 +2240,32 @@ class DefaultActionWatchdog(BaseWatchdog):
 			)
 			return result.get('result', {}).get('value', {})
 
-		for i, segment in enumerate(text.split('\n')):
+		async def _rebind_remounted_target() -> str | None:
+			resolved = await send.Runtime.callFunctionOn(
+				params={
+					'objectId': object_id,
+					'functionDeclaration': """function() {
+						const doc = this.ownerDocument;
+						if (!doc) return null;
+						if (doc.activeElement && doc.activeElement.isConnected && doc.activeElement.isContentEditable) {
+							return doc.activeElement;
+						}
+						const sel = doc.getSelection();
+						if (sel && sel.rangeCount > 0 && sel.anchorNode) {
+							let cur = sel.anchorNode.nodeType === Node.ELEMENT_NODE ? sel.anchorNode : sel.anchorNode.parentElement;
+							while (cur && cur.isConnected && !cur.isContentEditable) cur = cur.parentElement;
+							if (cur && cur.isConnected && cur.isContentEditable) return cur;
+						}
+						return null;
+					}""",
+					'returnByValue': False,
+				},
+				session_id=session_id,
+			)
+			return resolved.get('result', {}).get('objectId')
+
+		segments = text.split('\n')
+		for i, segment in enumerate(segments):
 			before = await editor_state(restore=True)
 			if not before.get('focused'):
 				raise BrowserError('Could not place the selection inside the editable target.')
@@ -2228,7 +2284,26 @@ class DefaultActionWatchdog(BaseWatchdog):
 						return False
 					raise BrowserError('The editable target did not keep the inserted text.')
 				if 'text' not in after:
-					raise BrowserError('The editable target changed during input.')
+					rep_texts = after.get('replacementText')
+					seg_norm = _norm_text(segment)
+					landed = (
+						after.get('remounted') is True
+						and isinstance(rep_texts, list)
+						and rep_texts != before.get('text')
+						and any(
+							segment in value or (bool(seg_norm) and seg_norm in _norm_text(value))
+							for value in rep_texts
+							if isinstance(value, str)
+						)
+					)
+					if not landed:
+						raise BrowserError('The editable target changed during input.')
+					if i == len(segments) - 1:
+						return True
+					rebound = await _rebind_remounted_target()
+					if not rebound:
+						raise BrowserError('The editable target changed during input.')
+					object_id = rebound
 		return True
 
 	async def _replace_rich_text(self, object_id: str, cdp_session, text: str, modifiers: int) -> int:

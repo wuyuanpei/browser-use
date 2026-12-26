@@ -16,7 +16,9 @@ COLLECT_RULE = (
 	'COLLECT saves the current viewport text, while browser_state can include other items offscreen. '
 	'Use COLLECT only when the viewport shows requested item details or fields that would be lost after '
 	'scrolling or navigating (skip bare search-result lists, unexpanded stubs, or tag-only posts without '
-	'requested text). For multi-item reading, one stage may expand and COLLECT multiple qualifying items '
+	'requested text). Do not use COLLECT to read form or questionnaire prompts/options you are filling on '
+	'the current page; scroll within the requested question range and read browser_state instead. '
+	'For multi-item reading, one stage may expand and COLLECT multiple qualifying items '
 	'sequentially, and one capture can cover items visible together. Associate an expand control with its '
 	'own item using its container or surrounding text.'
 )

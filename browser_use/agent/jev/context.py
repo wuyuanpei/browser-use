@@ -9,8 +9,10 @@ from urllib.parse import urlsplit
 
 from browser_use.agent.jev import state
 from browser_use.agent.jev.decision import page_text
+from browser_use.agent.jev.evidence_ledger import EvidenceLedger
 from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, new_text_block
 from browser_use.agent.jev.research import Capture
+from browser_use.agent.jev.rules import content_lines
 from browser_use.agent.jev.snapshot import PageFrame, SnapshotResult, complete_frame, exact_reference, render_snapshot
 from browser_use.agent.jev.trace import JevTrace
 from browser_use.agent.jev.views import ActionRecord, Candidate, Observation, SubgoalRun
@@ -34,6 +36,55 @@ def _is_regulatory_link(link: dict[str, Any]) -> bool:
 	except ValueError:
 		return False
 	return bool(host) and any(host == domain or host.endswith('.' + domain) for domain in _REGULATORY_HOSTS)
+
+
+def _rank_capture_links(
+	record: Capture,
+	limit: int = 10,
+	*,
+	seen_links: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
+) -> list[dict[str, str]]:
+	"""Prefer substantive content links over boilerplate navbar links while preserving page order."""
+	indexed: list[tuple[str, dict[str, str]]] = []
+	for idx, link in enumerate(record.links, 1):
+		if _is_regulatory_link(link):
+			continue
+		key = f'{record.id}.{idx}'
+		if title := record.link_titles.get(key):
+			link = {'url': link['url'], 'text': title}
+		indexed.append((key, link))
+	if not indexed:
+		return []
+	if seen_links is None and len(indexed) <= limit:
+		return [link for _, link in indexed]
+	lines = content_lines(record.text)
+	norm_body = ' '.join(' '.join(line.split()) for line in lines)
+	tier_recovered: list[dict[str, str]] = []
+	tier0: list[dict[str, str]] = []
+	tier1: list[dict[str, str]] = []
+	tier2_long: list[dict[str, str]] = []
+	tier2_short: list[dict[str, str]] = []
+	emitted_pairs: set[tuple[str, str]] = set()
+	for key, link in indexed:
+		url = (link.get('url') or '').strip()
+		text = ' '.join((link.get('text') or '').split())
+		pair = (url, text)
+		if pair in emitted_pairs:
+			continue
+		if seen_links is not None and pair in seen_links:
+			continue
+		emitted_pairs.add(pair)
+		if key in record.link_titles:
+			tier_recovered.append(link)
+		elif len(text) >= 12 and text in norm_body:
+			tier0.append(link)
+		elif len(text) >= 6 and text in norm_body:
+			tier1.append(link)
+		elif len(text) >= 10:
+			tier2_long.append(link)
+		else:
+			tier2_short.append(link)
+	return [*tier_recovered, *tier0, *tier1, *tier2_long, *tier2_short][:limit]
 
 
 def _json(value: Any) -> str:
@@ -98,6 +149,9 @@ class _Turn:
 	summaries: dict[str, str | None]
 	trace: JevTrace
 	consecutive_deltas: int = 0
+	evidence_watermark: int = 0
+	seen_capture_links: frozenset[tuple[str, str]] = frozenset()
+	seen_capture_lines: tuple[tuple[str, frozenset[str]], ...] = ()
 
 
 def _reference_new_lines(message: str, original: list[str], fresh: set[str], viewport: str) -> str:
@@ -160,6 +214,13 @@ class PlannerContext:
 		}
 		return [(step, anchor) for step, anchor in self._anchors if step in live_steps]
 
+	def has_live_document(self, document: tuple[str, float, str] | None) -> bool:
+		if document is None:
+			return False
+		if self._previous is not None and self._previous.frame.document == document:
+			return True
+		return any(anchor.document == document for _, anchor in self._live_anchors())
+
 	def has_delegation(self, run_id: str, objective: str) -> bool:
 		prefix = '"result":' + _json(f'Delegated {run_id} to System1: {objective}')[:-1]
 		return any(
@@ -181,6 +242,7 @@ class PlannerContext:
 		trace: JevTrace,
 		step: int,
 		force_full: bool = False,
+		evidence_ledger: EvidenceLedger | None = None,
 	) -> str:
 		previous = self._previous
 		new_handback = handback if handback and (not previous or handback != previous.handback) else None
@@ -268,6 +330,11 @@ class PlannerContext:
 			)
 		)
 		seen = previous.summaries if previous else {}
+		cur_seen_links: set[tuple[str, str]] = set(previous.seen_capture_links) if previous else set()
+		cur_seen_lines: dict[str, set[str]] = (
+			{url: set(url_lines) for url, url_lines in previous.seen_capture_lines} if previous else {}
+		)
+		dedup_captures = evidence_ledger is not None
 		for record in captures:
 			if record.id in seen:
 				if seen[record.id] != record.summary:
@@ -276,15 +343,42 @@ class PlannerContext:
 			if not seen and record is captures[0]:
 				entries.append(_RawEntry(f'Saved capture evidence:\n{COLLECTION_EVIDENCE_PROMPT}\n'))
 			data = record.model_dump(include={'id', 'url', 'title', 'summary'})
+			if dedup_captures and data.get('summary') is None:
+				data.pop('summary', None)
 			if record.scroll_start is not None:
 				data.update(run_id=record.run_id, scroll_start=record.scroll_start, step=record.step)
 				if refs := record.answer_links():
 					data['link_refs'] = {key: link['text'] for key, link in refs.items()}
 			else:
-				data['links'] = [link for link in record.links if not _is_regulatory_link(link)][:10]
+				ranked_links = _rank_capture_links(
+					record,
+					limit=10,
+					seen_links=cur_seen_links if dedup_captures else None,
+				)
+				if ranked_links or not dedup_captures:
+					data['links'] = ranked_links
+				if dedup_captures:
+					for item in ranked_links:
+						u = (item.get('url') or '').strip()
+						t = ' '.join((item.get('text') or '').split())
+						if u:
+							cur_seen_links.add((u, t))
 				if record.link_titles:
-					data['link_refs'] = record.link_titles
+					if dedup_captures:
+						emitted_urls = {item['url'] for item in ranked_links}
+						remaining_refs = {
+							key: title
+							for key, title in record.link_titles.items()
+							if (idx := int(key.split('.')[1]) - 1) >= 0
+							and idx < len(record.links)
+							and record.links[idx]['url'] not in emitted_urls
+						}
+						if remaining_refs:
+							data['link_refs'] = remaining_refs
+					else:
+						data['link_refs'] = record.link_titles
 			text = page_text(record.text)
+			rendered_text = text
 			text_source_step: int | None = None
 			if (
 				previous
@@ -292,7 +386,7 @@ class PlannerContext:
 				and record.step == previous.full_step
 				and previous.frame.document
 				and record.url == previous.frame.document[2]
-				and text == previous.frame.viewport
+				and (previous.frame.viewport == text or previous.frame.viewport.startswith(text + '\n<viewport_links>\n'))
 				and not previous.frame.unsafe
 			):
 				data['text_source'] = f'viewport of observation step {record.step}'
@@ -301,22 +395,66 @@ class PlannerContext:
 				snapshot.mode in ('full', 'compact')
 				and frame.document
 				and record.url == frame.document[2]
-				and text == frame.viewport
+				and (frame.viewport == text or frame.viewport.startswith(text + '\n<viewport_links>\n'))
 				and not frame.unsafe
 			):
 				data['text_source'] = f'viewport of observation step {step}'
 				text_source_step = step
+			elif dedup_captures and self.experiment != 'Source' and data.get('summary'):
+				# Keep bounded text (<=1200 chars) so Planner can verify collected points without blind re-opens,
+				# while AnswerHelper still reads full originals from CaptureStore.
+				base_text = text
+				if prior_lines := cur_seen_lines.get(record.url):
+					non_empty = [line for line in text.splitlines() if line.strip()]
+					new_only = [line for line in non_empty if line.strip() not in prior_lines]
+					if not new_only:
+						base_text = ''
+						data['text_source'] = 'already captured on earlier view of this url'
+					elif len(new_only) < len(non_empty):
+						base_text = '\n'.join(new_only)
+						data['incremental'] = True
+				if base_text:
+					bounded = base_text if len(base_text) <= 1200 else base_text[:1199].rstrip() + '…'
+					rendered_text = bounded
+					data['text'] = bounded
+					data.pop('summary', None)
+				else:
+					rendered_text = ''
 			else:
-				data['text'] = text
+				if dedup_captures and (prior_lines := cur_seen_lines.get(record.url)):
+					non_empty = [line for line in text.splitlines() if line.strip()]
+					new_only = [line for line in non_empty if line.strip() not in prior_lines]
+					if not new_only:
+						data['text_source'] = 'already captured on earlier view of this url'
+						rendered_text = ''
+					elif len(new_only) < len(non_empty):
+						rendered_text = '\n'.join(new_only)
+						data['text'] = rendered_text
+						data['incremental'] = True
+					else:
+						data['text'] = text
+				else:
+					data['text'] = text
+			if dedup_captures:
+				url_bucket = cur_seen_lines.setdefault(record.url, set())
+				for line in text.splitlines():
+					if stripped := line.strip():
+						url_bucket.add(stripped)
 			entries.append(
 				_CaptureEntry(
 					capture_id=record.id,
 					data=data,
-					raw_text=text,
+					raw_text=rendered_text,
 					text_source_step=text_source_step,
 					rendered=_json(data) + '\n',
 				)
 			)
+		prev_watermark = previous.evidence_watermark if previous else 0
+		next_watermark = prev_watermark
+		if evidence_ledger is not None:
+			ev_block, next_watermark = evidence_ledger.render_update(prev_watermark)
+			if ev_block:
+				entries.append(_RawEntry(ev_block + '\n'))
 		turn = ''.join(_entry_text(entry) for entry in entries)
 		# An inspector stale retry or transport timeout can render a new prediction before dispatch.
 		# Never turn the discarded proposal into an action, or base a diff on an unsent observation.
@@ -339,6 +477,9 @@ class PlannerContext:
 			{r.id: r.summary for r in captures},
 			trace,
 			consecutive_deltas=next_deltas,
+			evidence_watermark=next_watermark,
+			seen_capture_links=frozenset(cur_seen_links),
+			seen_capture_lines=tuple((url, frozenset(url_lines)) for url, url_lines in cur_seen_lines.items()),
 		)
 		prefix = ''.join(_entry_text(entry) for entry in self._history)
 		trace.write(

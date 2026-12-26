@@ -41,12 +41,13 @@ from browser_use.agent.jev.backends import (
 )
 from browser_use.agent.jev.checks import CheckGate
 from browser_use.agent.jev.context import EffectBasis, PlannerContext, observed_effect
+from browser_use.agent.jev.evidence_ledger import EvidenceLedger, EvidenceTrigger
 from browser_use.agent.jev.finish_evidence import FinishEvidence, answer_url_counts, required_answer_gap
 from browser_use.agent.jev.helpers import ModelHelpers, checked_finish_answer, has_finish_refs, scrub_finish_refs
 from browser_use.agent.jev.planner_options import PlannerOptions, delegation
 from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, handback_header, render_handback
 from browser_use.agent.jev.research import Capture, CaptureStore
-from browser_use.agent.jev.snapshot import PageFrame, planner_outline
+from browser_use.agent.jev.snapshot import PageFrame, compact_isolated_outline, planner_outline
 from browser_use.agent.jev.trace import JevTrace
 from browser_use.agent.jev.usage import Role, UsageLedger
 from browser_use.agent.jev.views import (
@@ -427,6 +428,15 @@ class JevExecutor:
 			and self.planner_context.experiment == 'Source'
 			and agent.settings.override_system_message is None
 		)
+		raw_w4 = os.environ.get('JEV_WAVE4_COLLECTION')
+		if raw_w4 is not None:
+			w4_enabled = raw_w4.strip().lower() not in ('0', 'false', 'off', '')
+		else:
+			w4_enabled = bool(self.save_current)
+		self.wave4_collection = bool(
+			self.planner_context is not None and agent.settings.override_system_message is None and w4_enabled
+		)
+		self.evidence_ledger = EvidenceLedger()
 		self.finish_recovery = (
 			self.save_current
 			and settings.mode == 'isolated'
@@ -527,6 +537,7 @@ class JevExecutor:
 			component_views=vars(self.input_views),
 			planner_options=vars(self.planner_options),
 			save_current=self.save_current,
+			wave4_collection=self.wave4_collection,
 			planner_context_experiment=self.planner_context.experiment if self.planner_context else None,
 			planner_max_tokens=settings.planner_max_tokens,
 			aligned_max_uncompacted_observations=(
@@ -714,6 +725,7 @@ class JevExecutor:
 		self._first_capture = len(self.captures.records)
 		if self._task_scoped_captures():
 			self.captures.start_task()
+		self.evidence_ledger.start_task()
 		self._failed_finish_basis = None
 		self._planner_actions.clear()
 		self._progress_urls.clear()
@@ -1040,6 +1052,24 @@ class JevExecutor:
 		)
 		return _FinishSaveBasis(target, url, document[1] if document else None, last_action, captures)
 
+	def _bind_evidence(self, record: Capture | None, trigger: EvidenceTrigger) -> bool:
+		if not self.wave4_collection or record is None:
+			return False
+		obj, binding, is_new = self.evidence_ledger.bind(record, trigger=trigger)
+		if is_new:
+			self.trace.write(
+				'evidence_bound',
+				record.step,
+				binding_id=binding.binding_id,
+				object_id=obj.object_id,
+				capture_id=record.id,
+				evidence_revision=obj.evidence_revision,
+				trigger=trigger,
+				url=record.url,
+				chars=len(record.text),
+			)
+		return is_new
+
 	def _retain_viewport(self) -> str | None:
 		"""Save the dispatched Planner's own observation, never a later page or proposed action."""
 		summary = self._routed_observation
@@ -1072,6 +1102,7 @@ class JevExecutor:
 			None,
 		)
 		if saved is not None:
+			self._bind_evidence(saved, 'save_current')
 			if self._finish_evidence is not None:
 				self._finish_evidence.retained = self.step, saved.id
 			return None
@@ -1082,6 +1113,7 @@ class JevExecutor:
 			summarize=False,
 			observation=self.last_observation,
 		)
+		self._bind_evidence(record, 'save_current')
 		if self._finish_evidence is not None:
 			self._finish_evidence.retained = self.step, record.id
 		self.trace.write(
@@ -1108,11 +1140,22 @@ class JevExecutor:
 			if data.get(name) and len(data[name]) > limit:
 				data[name] = data[name][:limit]
 				truncated.append(name)
+		max_cap = 20 if self.wave4_collection else 30
 		data['max_actions'] = (
-			self.settings.default_max_actions if params.max_actions is None else min(30, max(1, params.max_actions))
+			self.settings.default_max_actions if params.max_actions is None else min(max_cap, max(1, params.max_actions))
 		)
 		params = type(params).model_validate(data)
 		identity = '\n'.join(' '.join(s.split()) for s in (params.objective, params.completion))
+		if isinstance(params, SourceDelegateParams) and params.collection_batch:
+			if params.may_submit or params.select_text:
+				return self._refuse(
+					'invalid_batch',
+					'collection_batch is read-only: set may_submit=false and omit select_text.',
+					identity,
+				)
+			if data['max_actions'] > 15:
+				data['max_actions'] = 15
+				params = params.model_copy(update={'max_actions': 15})
 		previous = self.runs[-1] if len(self.runs) > self._first_run else None
 		rejected = bool(
 			previous and previous.identity == identity and previous.handback and previous.handback.reason == 'step_done'
@@ -1252,6 +1295,7 @@ class JevExecutor:
 			review_delegation=_is_review_delegation(previous, rejected),
 			screenshot_declared=declared,
 			rejected_fingerprint=previous.handback.fingerprint if rejected and previous and previous.handback else None,
+			batch_hub_url=url if (isinstance(params, SourceDelegateParams) and params.collection_batch) else None,
 		)
 		self.runs.append(run)
 		self._effects.clear()
@@ -1406,11 +1450,37 @@ class JevExecutor:
 			media_stub = self._detect_media_stub(self._routed_observation, page['text'])
 		except Exception as exc:
 			logger.debug('Could not inspect media stub during collect: %s', exc)
-		record = self.captures.add(run.id if run else None, capture_step, page, observation=obs if self.save_current else None)
+		record = self.captures.add(
+			run.id if run else None,
+			capture_step,
+			page,
+			summarize=not self.wave4_collection,
+			observation=obs if self.save_current else None,
+		)
+		self._bind_evidence(record, 'collect')
 		if action is not None and action.operation == 'COLLECT' and action.status == 'dispatched' and action.step == capture_step:
 			action.capture_saved = True
 		if run is not None:
 			run.new_evidence = True
+		if self.wave4_collection:
+			preview = ' '.join(rules.content_lines(record.text))[:300]
+			if preview:
+				record.summary = preview
+				self.captures.write(record)
+			self.trace.write(
+				'capture',
+				capture_step,
+				capture_id=record.id,
+				url=record.url,
+				chars=len(record.text),
+				file=str(self.captures.path(record)),
+				summary_status=record.summary_status,
+				source='wave4_collect',
+			)
+			return ActionResult(
+				long_term_memory=f'Saved capture {record.id}: {record.url} | {record.title}',
+				metadata={'capture_id': record.id, 'saved_new': True},
+			)
 		payload = record.model_dump(include={'url', 'title', 'text', 'links'})
 		if media_stub:
 			payload['media_stub'] = media_stub
@@ -1623,6 +1693,46 @@ class JevExecutor:
 			)
 		)
 
+	def _format_viewport_links(self, summary: BrowserStateSummary, obs_text: str, limit: int = 8) -> str:
+		raw_links = rules.observed_link_pairs((summary.jev_viewport or {}).get('links', []))
+		if not raw_links or not obs_text.strip():
+			return ''
+		obs = self.last_observation
+		recovered_titles: dict[str, str] = {}
+		if obs is not None and obs.step == self.step and obs.url == summary.url:
+			for cand in obs.candidates.get('CLICK', ()):
+				if cand.kind == 'element' and cand.role == 'link' and cand.href and cand.name:
+					name = ' '.join(cand.name.split())
+					if len(name) >= 10:
+						recovered_titles.setdefault(cand.href, name)
+		norm_body = ' '.join(' '.join(line.split()) for line in rules.content_lines(obs_text))
+		if not norm_body:
+			return ''
+		out: list[str] = []
+		seen_urls: set[str] = set()
+		for item in raw_links:
+			url = (item.get('url') or '').strip()
+			if not url or url in seen_urls or not rules.http_url(url):
+				continue
+			host = (urlsplit(url).hostname or '').lower().rstrip('.')
+			if any(host == d or host.endswith('.' + d) for d in ('beian.miit.gov.cn', 'beian.gov.cn', 'beian.mps.gov.cn')):
+				continue
+			raw_text = ' '.join((item.get('text') or '').split())
+			title = recovered_titles.get(url) or raw_text
+			# If a card link concatenated title + excerpt, try matching its first 18 chars in body.
+			if len(title) < 12:
+				continue
+			if title not in norm_body and title[:18] not in norm_body:
+				continue
+			seen_urls.add(url)
+			label = title if len(title) <= 80 else title[:79] + '…'
+			out.append(f'- {label} | {url}')
+			if len(out) >= limit:
+				break
+		if len(out) < 2:
+			return ''
+		return '<viewport_links>\n' + '\n'.join(out) + '\n</viewport_links>'
+
 	def render_planner_state(self, request: str, agent_state: str, browser_state: str) -> str:
 		context = self.planner_context
 		summary = self._routed_observation
@@ -1631,6 +1741,9 @@ class JevExecutor:
 		document = state.captured_document(summary)
 		url, text = page if page is not None else (summary.url, '')
 		viewport = decision.page_text(text)
+		if self.wave4_collection and not summary.state_error and not summary.jev_alignment_drift:
+			if vlinks := self._format_viewport_links(summary, text):
+				viewport = f'{viewport}\n{vlinks}'
 		if not document or document[2] != url:
 			viewport = f'URL: {url}\n{viewport}'
 			document = None
@@ -1640,7 +1753,9 @@ class JevExecutor:
 			document,
 			unsafe=bool(not page or summary.state_error or summary.jev_alignment_drift or url != summary.url),
 		)
-		if not self.skills and context.experiment == 'Source':
+		if self.wave4_collection and self.settings.mode == 'isolated':
+			frame = compact_isolated_outline(frame)
+		elif not self.skills and context.experiment == 'Source':
 			frame = planner_outline(frame, summary.dom_state.selector_map)
 		if self._finish_evidence is not None:
 			if document and self._routed_target == (self.step, document[0]):
@@ -1656,16 +1771,28 @@ class JevExecutor:
 			header = handback_header(run)
 			if rendered_handback.startswith(header) and context.has_delegation(run.id, run.params.objective):
 				rendered_handback = handback_header(run, reference=True) + rendered_handback[len(header) :]
+		force_full_effects = any(e.get('document_changed') for e in self._effects.values())
+		if (
+			force_full_effects
+			and self.wave4_collection
+			and run
+			and isinstance(run.params, SourceDelegateParams)
+			and run.params.collection_batch
+			and frame.document is not None
+			and context.has_live_document(frame.document)
+		):
+			force_full_effects = False
 		return context.render(
 			request,
 			agent_state,
 			frame,
 			run=run,
 			handback=rendered_handback,
-			force_full=any(e.get('document_changed') for e in self._effects.values()),
+			force_full=force_full_effects,
 			captures=self.captures.records[self._capture_start() :],
 			trace=self.trace,
 			step=self.step,
+			evidence_ledger=self.evidence_ledger if self.wave4_collection else None,
 		)
 
 	def _planner(self, page: tuple[str, str] | None = None) -> RouteResult:
@@ -1944,11 +2071,12 @@ class JevExecutor:
 				+ '\nCompare these destinations before choosing a route. Only use a URL if the page evidence supports the requested navigation.'
 			)
 		if (
-			reason == 'step_done'
-			and obs
-			and self.save_current
+			obs
 			and isinstance(run.params, SourceDelegateParams)
-			and run.params.read_across_scroll
+			and (
+				(self.save_current and reason == 'step_done' and run.params.read_across_scroll)
+				or (self.wave4_collection and run.params.collection_batch)
+			)
 			and not self.agent.sensitive_data
 			and self._routed_observation
 			and not self._routed_observation.state_error
@@ -1957,7 +2085,42 @@ class JevExecutor:
 			and self._routed_target == (obs.step, document[0])
 			and obs.url == self._routed_observation.url == document[2]
 		):
-			self._trace_reading(self.captures.retain_last_view(run.id, obs))
+			last_view = self.captures.retain_last_view(run.id, obs)
+			self._trace_reading(last_view)
+			self._bind_evidence(last_view, 'handback')
+			if (
+				self.wave4_collection
+				and run.params.collection_batch
+				and last_view is None
+				and rules.http_url(obs.url)
+				and rules.content_lines(obs.visible_text)
+				and obs.url != run.batch_hub_url
+				and not self.captures.is_exact_url_covered(obs.url, obs.visible_text)
+			):
+				saved_final = self.captures.add(
+					run.id,
+					obs.step,
+					{'url': obs.url, 'title': obs.title, 'text': obs.visible_text, 'links': obs.links},
+					summarize=False,
+					observation=obs,
+				)
+				preview = ' '.join(rules.content_lines(saved_final.text))[:300]
+				if preview:
+					saved_final.summary = preview
+					self.captures.write(saved_final)
+				run.new_evidence = True
+				self._bind_evidence(saved_final, 'handback')
+				self.trace.write(
+					'capture',
+					obs.step,
+					capture_id=saved_final.id,
+					url=saved_final.url,
+					chars=len(saved_final.text),
+					file=str(self.captures.path(saved_final)),
+					summary_status=saved_final.summary_status,
+					source='collection_batch_handback',
+					run_id=run.id,
+				)
 		self._log_handback(run, result)
 		return self._planner((obs.url, obs.visible_text) if obs else None)
 
@@ -2004,6 +2167,10 @@ class JevExecutor:
 				'no_effect',
 				f'The last {run.no_effect_streak} actions did not change the page. Consider a different route or control.',
 			)
+		if run.batch_stalled_detail:
+			detail = run.batch_stalled_detail
+			run.batch_stalled_detail = None
+			return 'loop_revisit', detail
 		if period := _action_cycle(executed):
 			numbers = [action.n for action in executed[-period * (LOOP_CYCLE_REPEATS - 1) :]]
 			self.trace.write('loop_detected', self.step, run_id=run.id, kind='loop_revisit', period=period, actions=numbers)
@@ -3080,7 +3247,10 @@ class JevExecutor:
 			run.skill_context = self.skills.stage(run, obs)
 		registered = set(agent.tools.registry.registry.actions)
 		research = self.captures.research_state(
-			obs, run.id, first_capture=self._first_capture if self._task_scoped_captures() else None
+			obs,
+			run.id,
+			first_capture=self._first_capture if self._task_scoped_captures() else None,
+			collected_objects=self.evidence_ledger.summary_for_system1() if self.wave4_collection else None,
 		)
 		enter_field = self._enter_field(browser_state_summary, obs)
 		clicks, pruning_stats = await pruning.prune_click_targets(
@@ -3687,10 +3857,10 @@ class JevExecutor:
 			record.page_changed = effect.page_changed
 		else:
 			record.page_changed = obs.fingerprint != record.fingerprint_before
+		scroll_bound = False
 		if (
-			self.save_current
-			and isinstance(run.params, SourceDelegateParams)
-			and run.params.read_across_scroll
+			isinstance(run.params, SourceDelegateParams)
+			and ((self.save_current and run.params.read_across_scroll) or (self.wave4_collection and run.params.collection_batch))
 			and not self.agent.sensitive_data
 			and record.status == 'executed_ok'
 			and previous
@@ -3707,11 +3877,102 @@ class JevExecutor:
 			and rules.http_url(previous.url)
 		):
 			scroll = record.scroll_effect
-			if scroll and scroll.measurable and scroll.page_changed and not scroll.url_changed and scroll.target_key:
+			is_read_across = run.params.read_across_scroll
+			skip_hub_scroll = bool(
+				self.wave4_collection
+				and run.params.collection_batch
+				and not is_read_across
+				and run.batch_hub_url
+				and previous.url == run.batch_hub_url
+				and self.evidence_ledger.revision_for(previous.url)[1] > 0
+			)
+			if (
+				not skip_hub_scroll
+				and scroll
+				and scroll.measurable
+				and scroll.page_changed
+				and not scroll.url_changed
+				and scroll.target_key
+			):
 				saved = self.captures.retain_scroll(run.id, scroll.target_key, previous, obs)
 				self._trace_reading(saved)
+				scroll_bound = self._bind_evidence(saved, 'scroll')
 			elif record.operation == 'COLLECT':
 				self.captures.continue_reading(run.id, previous, obs)
+		if (
+			self.wave4_collection
+			and isinstance(run.params, SourceDelegateParams)
+			and run.params.collection_batch
+			and not self.agent.sensitive_data
+			and previous
+			and previous.step == record.step
+			and not previous.state_error
+		):
+			obj_key_before, rev_before = self.evidence_ledger.revision_for(previous.url)
+			pre_leave_bound = False
+			doc_after = state.captured_document(summary)
+			left_page = bool(
+				record.status == 'executed_ok'
+				and record.operation in ('CLICK', 'GO_BACK', 'SWITCH_TAB')
+				and (
+					obs.url != previous.url
+					or record.operation == 'SWITCH_TAB'
+					or (
+						self._effect_basis
+						and self._effect_basis.document
+						and doc_after
+						and self._effect_basis.document != doc_after
+					)
+				)
+			)
+			if (
+				left_page
+				and rules.http_url(previous.url)
+				and rules.content_lines(previous.visible_text)
+				and previous.url != run.batch_hub_url
+				and not self.captures.is_exact_url_covered(previous.url, previous.visible_text)
+			):
+				saved_prev = self.captures.add(
+					run.id,
+					previous.step,
+					{'url': previous.url, 'title': previous.title, 'text': previous.visible_text, 'links': previous.links},
+					summarize=False,
+					observation=previous,
+				)
+				preview = ' '.join(rules.content_lines(saved_prev.text))[:300]
+				if preview:
+					saved_prev.summary = preview
+					self.captures.write(saved_prev)
+				run.new_evidence = True
+				pre_leave_bound = self._bind_evidence(saved_prev, 'pre_leave')
+				self.trace.write(
+					'capture',
+					previous.step,
+					capture_id=saved_prev.id,
+					url=saved_prev.url,
+					chars=len(saved_prev.text),
+					file=str(self.captures.path(saved_prev)),
+					summary_status=saved_prev.summary_status,
+					source='collection_batch_pre_leave',
+					run_id=run.id,
+				)
+			_, rev_after = self.evidence_ledger.revision_for(previous.url)
+			if (
+				not record.page_changed
+				and obs.url == previous.url
+				and not pre_leave_bound
+				and not scroll_bound
+				and not record.capture_saved
+			):
+				req_sig = ' '.join(run.params.objective.split())[:80]
+				route = f'{record.operation}:{record.target_key or record.url_after or ""}'
+				visit_key = (obj_key_before, req_sig, rev_before, route)
+				count = run.batch_route_visits.get(visit_key, 0) + 1
+				run.batch_route_visits[visit_key] = count
+				if count >= 2 and rev_after == rev_before:
+					run.batch_stalled_detail = (
+						f'Collection batch revisited {obj_key_before} via {route} without new evidence (rev={rev_before}).'
+					)
 		if record.operation == 'SELECT' and target and target.index is not None and record.status == 'executed_ok':
 			selected_field = self._selected_field
 			self._selected_field = None

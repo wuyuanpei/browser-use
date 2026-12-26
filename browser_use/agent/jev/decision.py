@@ -26,6 +26,7 @@ from browser_use.agent.jev.views import (
 	JevModel,
 	Observation,
 	Operation,
+	SourceDelegateParams,
 	SubgoalRun,
 	System1Reply,
 	TextMode,
@@ -117,9 +118,12 @@ def offered_operations(
 	collect_available: bool = False,
 	enter_field: Candidate | None = None,
 ) -> list[Operation]:
+	is_batch = isinstance(run.params, SourceDelegateParams) and run.params.collection_batch
 	availability = {
 		'GO_BACK': obs.can_go_back,
-		'PRESS_ENTER': enter_field is not None,
+		'PRESS_ENTER': enter_field is not None and not is_batch,
+		'TYPE_TEXT': not is_batch,
+		'SELECT': not is_batch,
 		'COLLECT': collect_available,
 		'STEP_DONE': gate.mode('completion') != 'enforce' or not completion_blocked(obs, run),
 	}
@@ -186,7 +190,8 @@ def build_state(
 ) -> dict[str, Any]:
 	state: dict[str, Any] = {}
 	if research and any(
-		research.get(k) for k in ('collect_available', 'collected_pages', 'earlier_views', 'scroll_storage_full')
+		research.get(k)
+		for k in ('collect_available', 'collected_pages', 'collected_objects', 'earlier_views', 'scroll_storage_full')
 	):
 		state['research'] = research
 	state['page'] = {'url': obs.url, 'title': obs.title, 'scroll': obs.scroll, 'text': page_text(obs.visible_text)}
@@ -211,6 +216,8 @@ def build_state(
 		subgoal['review_note'] = params.review_note
 	if params.select_text:
 		subgoal['selected_text'] = params.select_text
+	if isinstance(params, SourceDelegateParams) and params.collection_batch:
+		subgoal['collection_batch'] = True
 	executed = run.executed_actions
 	subgoal.update(actions_used=len(executed), max_actions=run.max_actions)
 	if run.skill_context:

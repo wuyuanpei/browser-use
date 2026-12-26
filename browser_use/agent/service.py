@@ -626,7 +626,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 		if self._jev is not None:
 			extend_system_message = self._jev.planner_options.extend_prompt(
-				extend_system_message, save_current=self._jev.save_current
+				extend_system_message,
+				save_current=self._jev.save_current,
+				wave4_collection=self._jev.wave4_collection,
 			)
 		self._message_manager = MessageManager(
 			task=self.task,

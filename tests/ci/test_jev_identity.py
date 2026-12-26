@@ -664,3 +664,260 @@ def test_native_self_compose_with_populated_chip_and_masked_sender_139_mail():
 	)
 	blk_over = identity.check_pre_send_recipient(goal, obs_after_self, send, executed_actions=[act_self, act_overwrite])
 	assert blk_over is not None and blk_over.source == 'unresolved'
+
+
+def test_native_self_compose_survives_new_tab_excursion_and_blocks_cross_tab_leak():
+	"""Bug #81 regression: checking a link in a new tab and switching back to the same compose tab preserves 发给自己."""
+	goal = '帮我打开139邮箱发送邮件。主题写奥创邮件。正文插入链接https://www.deepseek.com/。发给我自己当前的139邮箱。'
+	send = _send_btn()
+	self_btn = Candidate(key='3824', kind='element', index=3824, role='div', name='发给自己')
+	inbox_url = 'https://appmail.mail.10086.cn/m7/index.html?sid=1#/mailList'
+	compose_url = 'https://appmail.mail.10086.cn/m7/index.html?sid=1#/compose?date=1798274970988&id=0.0mkczxntdl4n'
+	ext_url = 'https://www.deepseek.com/en/'
+	obs_compose = _obs(
+		'收件人： 18918720807<18918720807@139.com>\n主题 奥创邮件\n发件人： 189...<189****0807@139.com>\n发给自己',
+		step=43,
+		url=compose_url,
+		title='139邮箱',
+		clicks=[send, self_btn],
+		inputs=[_recipient_input('')],
+	)
+
+	def _scoped(act: ActionRecord, target_id: str | None) -> ActionRecord:
+		if target_id is None:
+			return act
+		return act.model_copy(update={'target_node_scope': (target_id, 'frame-1', 10)})
+
+	for tab_scope in ('C6241E78CDA74728F0F713342E2A52D1', None):
+		act_open = _scoped(
+			_action(1, 'CLICK', '[154] button "写信"', url_before=inbox_url, url_after=compose_url),
+			tab_scope,
+		)
+		act_self = _scoped(
+			_action(2, 'CLICK', '[3824] div "发给自己"', url_before=compose_url, url_after=compose_url),
+			tab_scope,
+		)
+		act_check_link = _scoped(
+			_action(3, 'CLICK', '[5208] link "检测此链接"', url_before=compose_url, url_after=ext_url),
+			tab_scope,
+		)
+		act_ext_back = ActionRecord(
+			n=4,
+			step=24,
+			run_id='sg3',
+			operation='GO_BACK',
+			target_key=None,
+			target_label=None,
+			bu_action={'go_back': {}},
+			fingerprint_before='fp4',
+			url_before=ext_url,
+			url_after='https://www.deepseek.com/',
+			status='executed_ok',
+		)
+		act_switch_back = ActionRecord(
+			n=5,
+			step=25,
+			run_id='sg3',
+			operation='CLICK',
+			target_key='tab:1',
+			target_label='[tab:1] browser tab "139邮箱" https://appmail.mail.10086.cn/m7/index.html',
+			bu_action={'switch': {'tab_id': '52D1'}},
+			fingerprint_before='fp5',
+			url_before='https://www.deepseek.com/',
+			url_after=compose_url,
+			status='executed_ok',
+		)
+		act_confirm = _scoped(
+			_action(6, 'CLICK', '[5214] link "确定"', url_before=compose_url, url_after=compose_url),
+			tab_scope,
+		)
+		actions = [act_open, act_self, act_check_link, act_ext_back, act_switch_back, act_confirm]
+		assert identity.check_pre_send_recipient(goal, obs_compose, send, executed_actions=actions) is None
+
+		# Overwriting recipient manually after returning from tab excursion MUST still block.
+		act_bad_to = _scoped(
+			_action(
+				7,
+				'TYPE_TEXT',
+				'[10] textbox "收件人"',
+				text='18999990807@139.com',
+				url_before=compose_url,
+				url_after=compose_url,
+			),
+			tab_scope,
+		)
+		blk_after_excursion = identity.check_pre_send_recipient(goal, obs_compose, send, executed_actions=[*actions, act_bad_to])
+		assert blk_after_excursion is not None and blk_after_excursion.source == 'unresolved'
+
+	# Security invariant 1: leaving Tab 1 compose to inbox and switching to a DIFFERENT compose Tab 2 MUST block.
+	for t1_scope in ('TAB_ONE_000000000000000000001111', None):
+		act_self_t1 = _scoped(
+			_action(1, 'CLICK', '[3824] div "发给自己"', url_before=compose_url, url_after=compose_url),
+			t1_scope,
+		)
+		act_leave_t1 = _scoped(
+			_action(2, 'CLICK', '[160] div "收件箱"', url_before=compose_url, url_after=inbox_url),
+			t1_scope,
+		)
+		act_switch_t2 = ActionRecord(
+			n=3,
+			step=10,
+			run_id='sg2',
+			operation='CLICK',
+			target_key='tab:2',
+			target_label='[tab:2] browser tab "139邮箱"',
+			bu_action={'switch': {'tab_id': '2222'}},
+			fingerprint_before='fp3',
+			url_before=inbox_url,
+			url_after=compose_url,
+			status='executed_ok',
+		)
+		blk_cross_tab = identity.check_pre_send_recipient(
+			goal, obs_compose, send, executed_actions=[act_self_t1, act_leave_t1, act_switch_t2]
+		)
+		assert blk_cross_tab is not None and blk_cross_tab.source == 'unresolved'
+
+	# Security invariant 2: clicking Send on Tab 1 (-> sendSuccess) and switching to another compose Tab 2 MUST block.
+	act_sent_t1 = _scoped(
+		_action(
+			2,
+			'CLICK',
+			'[3489] button "发送"',
+			url_before=compose_url,
+			url_after='https://appmail.mail.10086.cn/m7/index.html?sid=1#/sendSuccess?tid=1',
+		),
+		'TAB_ONE_000000000000000000001111',
+	)
+	act_switch_after_send = ActionRecord(
+		n=3,
+		step=10,
+		run_id='sg2',
+		operation='CLICK',
+		target_key='tab:2',
+		target_label='[tab:2] browser tab "139邮箱"',
+		bu_action={'switch': {'tab_id': '2222'}},
+		fingerprint_before='fp3',
+		url_before='https://appmail.mail.10086.cn/m7/index.html?sid=1#/sendSuccess?tid=1',
+		url_after=compose_url,
+		status='executed_ok',
+	)
+	blk_after_send_switch = identity.check_pre_send_recipient(
+		goal,
+		obs_compose,
+		send,
+		executed_actions=[
+			_scoped(
+				_action(1, 'CLICK', '[3824] div "发给自己"', url_before=compose_url, url_after=compose_url),
+				'TAB_ONE_000000000000000000001111',
+			),
+			act_sent_t1,
+			act_switch_after_send,
+		],
+	)
+	assert blk_after_send_switch is not None and blk_after_send_switch.source == 'unresolved'
+
+	# Security invariant 3: switching directly from Compose Tab 1 (where 发给自己 ran) to blank Compose Tab 2 MUST block.
+	for t1_scope in ('TAB_ONE_000000000000000000001111', None):
+		act_self_t1 = _scoped(
+			_action(1, 'CLICK', '[3824] div "发给自己"', url_before=compose_url, url_after=compose_url),
+			t1_scope,
+		)
+		act_switch_compose_t2 = ActionRecord(
+			n=2,
+			step=5,
+			run_id='sg2',
+			operation='CLICK',
+			target_key='tab:2',
+			target_label='[tab:2] browser tab "139邮箱"',
+			bu_action={'switch': {'tab_id': '2222'}},
+			fingerprint_before='fp2',
+			url_before=compose_url,
+			url_after=compose_url,
+			status='executed_ok',
+		)
+		blk_two_compose_tabs = identity.check_pre_send_recipient(
+			goal, obs_compose, send, executed_actions=[act_self_t1, act_switch_compose_t2]
+		)
+		assert blk_two_compose_tabs is not None and blk_two_compose_tabs.source == 'unresolved'
+
+
+async def test_planner_start_tab_return_preserves_native_self_compose(tmp_path: Path):
+	"""Planner start_tab return after a new-tab excursion also preserves the compose session at Send time."""
+	goal = '帮我打开139邮箱发送邮件。发给我自己当前的139邮箱。'
+	compose_url = 'https://appmail.mail.10086.cn/m7/index.html?sid=1#/compose?date=1&id=0.1'
+	ext_url = 'https://www.deepseek.com/en/'
+	send = _send_btn()
+	self_btn = Candidate(key='3824', kind='element', index=3824, role='div', name='发给自己')
+	obs_compose = _obs(
+		'收件人： 18918720807<18918720807@139.com>\n主题 奥创邮件\n发件人： 189...<189****0807@139.com>\n发给自己',
+		step=10,
+		url=compose_url,
+		title='139邮箱',
+		clicks=[send, self_btn],
+		inputs=[_recipient_input('')],
+	)
+	act_self = _action(1, 'CLICK', '[3824] div "发给自己"', step=3, url_before=compose_url, url_after=compose_url).model_copy(
+		update={'run_id': 'sg1', 'target_node_scope': ('C6241E78CDA74728F0F713342E2A52D1', 'f1', 3824)}
+	)
+	act_ext = _action(2, 'CLICK', '[5208] link "检测此链接"', step=5, url_before=compose_url, url_after=ext_url).model_copy(
+		update={'run_id': 'sg2', 'target_node_scope': ('C6241E78CDA74728F0F713342E2A52D1', 'f1', 5208)}
+	)
+	run1 = SubgoalRun(
+		id='sg1',
+		params=DelegateSubgoalParams(objective='Self', completion='Chip', reason='Self'),
+		identity='id1',
+		max_actions=10,
+		started_step=1,
+		start_url=compose_url,
+		start_site='10086.cn',
+		actions=[act_self],
+	)
+	run2 = SubgoalRun(
+		id='sg2',
+		params=DelegateSubgoalParams(objective='Link', completion='Link', reason='Link'),
+		identity='id2',
+		max_actions=10,
+		started_step=4,
+		start_url=compose_url,
+		start_site='10086.cn',
+		actions=[act_ext],
+	)
+	run3 = SubgoalRun(
+		id='sg3',
+		params=DelegateSubgoalParams(objective='Send mail', completion='Sent', reason='Send', may_submit=True, start_tab='52D1'),
+		identity='id3',
+		max_actions=10,
+		started_step=6,
+		start_url=compose_url,
+		start_site='10086.cn',
+		actions=[],
+	)
+
+	executor = JevExecutor.__new__(JevExecutor)
+	ex: Any = cast(Any, executor)
+	ex.observations = [obs_compose]
+	ex.captures = CaptureStore(tmp_path / 'captures', 'agent-1')
+	ex.planner_context = None
+	ex.save_current = False
+	ex._task_start_step = 0
+	ex._first_capture = 0
+	ex._first_action = 0
+	ex._first_run = 0
+	ex.runs = [run1, run2, run3]
+	ex.task_actions = [act_self, act_ext]
+	ex.skills = None
+	ex.agent = SimpleNamespace(task=goal, sensitive_data=None, state=SimpleNamespace(n_steps=10))
+	ex.trace = SimpleNamespace(write=lambda *a, **kw: None)
+	ex.gate = SimpleNamespace(evaluate=lambda *a, **kw: False, is_off=lambda *a, **kw: True)
+	ex.helpers = SimpleNamespace(text=AsyncMock(return_value=None))
+	ex.settings = SimpleNamespace(min_operation_probability=0.5)
+
+	send_choice = decision.Decision(
+		operation='CLICK',
+		target=send,
+		operation_probability=0.95,
+		target_probability=0.95,
+		operation_score=0.95,
+	)
+	stop, _ = await executor._action_check(run3, obs_compose, send_choice)
+	assert stop is None

@@ -602,27 +602,123 @@ def _compose_route_key(url: str | None) -> str:
 	return cleaned.rstrip('/')
 
 
+def compose_route_key(url: str | None) -> str:
+	"""Public wrapper around compose route normalization."""
+	return _compose_route_key(url)
+
+
+def _url_origin(url: str | None) -> tuple[str, str]:
+	if not url:
+		return '', ''
+	parts = urlsplit(url.strip())
+	return parts.scheme.lower(), parts.netloc.lower()
+
+
+def _action_is_tab_switch(act: ActionRecord) -> bool:
+	if 'switch' in act.bu_action:
+		return True
+	if act.target_key and act.target_key.startswith('tab:'):
+		return True
+	return bool(act.target_label and act.target_label.startswith('[tab:'))
+
+
+def _action_tab_id(act: ActionRecord) -> str | None:
+	if 'switch' in act.bu_action:
+		tab_id = act.bu_action.get('switch', {}).get('tab_id')
+		if isinstance(tab_id, str) and tab_id:
+			return tab_id[-4:]
+	if act.target_node_scope and act.target_node_scope[0]:
+		return act.target_node_scope[0][-4:]
+	return None
+
+
 def _current_compose_session_actions(executed_actions: Sequence[ActionRecord], current_url: str) -> list[ActionRecord]:
-	"""Return executed_ok actions strictly scoped to the current compose session."""
+	"""Return executed_ok actions strictly scoped to the current compose session.
+
+	Preserves the compose session across temporary tab excursions (e.g. clicking a link preview
+	that opens a new tab and switching back to the same compose tab), while still resetting on
+	Send, GO_BACK on the compose tab, fresh Compose navigation, or cross-tab compose mismatches.
+	"""
 	cur = _compose_route_key(current_url)
+	cur_origin = _url_origin(current_url)
 	session_rev: list[ActionRecord] = []
+	in_tab_excursion = False
+	require_matching_tab_id = False
+	active_tab_id: str | None = None
+
 	for act in reversed(executed_actions):
 		if act.status != 'executed_ok':
 			continue
+		after = _compose_route_key(act.url_after)
+		before = _compose_route_key(act.url_before)
+		is_switch = _action_is_tab_switch(act)
+		act_tab = _action_tab_id(act)
+
+		if in_tab_excursion:
+			if not cur:
+				break
+			if after == cur:
+				if active_tab_id and act_tab and act_tab != active_tab_id:
+					continue
+				if require_matching_tab_id and (not active_tab_id or act_tab != active_tab_id):
+					continue
+				in_tab_excursion = False
+				require_matching_tab_id = False
+			elif before == cur and after != cur:
+				if _action_is_send_click(act) or act.operation == 'GO_BACK':
+					break
+				if active_tab_id and act_tab and act_tab != active_tab_id:
+					continue
+				if is_switch:
+					if require_matching_tab_id and (not active_tab_id or act_tab != active_tab_id):
+						continue
+					in_tab_excursion = False
+					require_matching_tab_id = False
+					continue
+				same_tab_proven = bool(active_tab_id and act_tab and act_tab == active_tab_id)
+				external_link = (
+					not require_matching_tab_id
+					and act_tab is None
+					and bool(cur_origin[1])
+					and _url_origin(act.url_after) != cur_origin
+				)
+				if same_tab_proven or external_link:
+					in_tab_excursion = False
+					require_matching_tab_id = False
+					continue
+				break
+			else:
+				continue
+
 		if _action_is_send_click(act) or act.operation == 'GO_BACK':
 			break
 		if cur:
-			after = _compose_route_key(act.url_after)
-			before = _compose_route_key(act.url_before)
 			if after and after != cur:
 				break
 			if act.operation == 'TYPE_TEXT' and not after and before and before != cur:
 				break
+		if active_tab_id and act_tab and act_tab != active_tab_id:
+			continue
+		if active_tab_id is None and act_tab is not None:
+			active_tab_id = act_tab
+		if is_switch and cur:
+			if before and before != cur:
+				in_tab_excursion = True
+				require_matching_tab_id = False
+				continue
+			if before == cur:
+				# Switched directly from another compose tab into this compose tab: only earlier
+				# actions proven to belong to active_tab_id can belong to this compose session.
+				if active_tab_id is None:
+					break
+				in_tab_excursion = True
+				require_matching_tab_id = True
+				continue
 		session_rev.append(act)
 		if _action_is_fresh_compose_click(act):
 			break
-		if cur and act.url_before and _compose_route_key(act.url_before) != cur:
-			# This action navigated into the current compose URL; exclude everything from earlier pages.
+		if cur and before and before != cur:
+			# This non-switch action navigated into the current compose URL; exclude everything from earlier pages.
 			break
 	session_rev.reverse()
 	return session_rev

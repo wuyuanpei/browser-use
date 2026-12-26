@@ -225,7 +225,7 @@ async def test_outbound_schema_audit_via_schema_optimizer(
 
 
 # ---------------------------------------------------------------------------
-# 2. Real runtime checks in always/off: run_config, Source, resolve_source_body, stagnation
+# 2. Real runtime checks in always/off: run_config, Source, stagnation
 # ---------------------------------------------------------------------------
 
 

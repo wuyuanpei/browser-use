@@ -615,6 +615,45 @@ class JevExecutor:
 	def _task_scoped_actions(self) -> list[ActionRecord]:
 		return self.task_actions[self._first_action :] if self._task_scoped_captures() else self.task_actions
 
+	def _compose_session_actions(self) -> list[ActionRecord]:
+		"""Task-scoped actions interleaved with Planner start_tab returns for pre-send compose session checks."""
+		actions = self._task_scoped_actions()
+		runs: list[SubgoalRun] = list(getattr(self, 'runs', ()))
+		first_run = getattr(self, '_first_run', 0) if self._task_scoped_captures() else 0
+		scoped_runs = runs[first_run:]
+		if not any(r.params.start_tab and r.start_url for r in scoped_runs):
+			return actions
+		merged: list[ActionRecord] = []
+		last_url = ''
+		for r in scoped_runs:
+			if (
+				r.params.start_tab
+				and r.start_url
+				and last_url
+				and identity.compose_route_key(last_url) != identity.compose_route_key(r.start_url)
+			):
+				merged.append(
+					ActionRecord(
+						n=0,
+						step=r.started_step,
+						run_id=r.id,
+						operation='CLICK',
+						target_key=f'tab:{r.params.start_tab}',
+						target_label=f'[tab:{r.params.start_tab}] browser tab',
+						bu_action={'switch': {'tab_id': r.params.start_tab}},
+						fingerprint_before='',
+						url_before=last_url,
+						url_after=r.start_url,
+						status='executed_ok',
+					)
+				)
+				last_url = r.start_url
+			for act in r.actions:
+				merged.append(act)
+				if act.status == 'executed_ok' and (act.url_after or act.url_before):
+					last_url = act.url_after or act.url_before
+		return merged
+
 	def _task_observation_start(self) -> int:
 		return self._task_start_step if self._task_scoped_captures() else 0
 
@@ -2112,7 +2151,7 @@ class JevExecutor:
 				self.agent.task,
 				obs,
 				target,
-				executed_actions=self._task_scoped_actions(),
+				executed_actions=self._compose_session_actions(),
 				history_obs=self._task_observations(),
 			)
 			if send_block is not None:

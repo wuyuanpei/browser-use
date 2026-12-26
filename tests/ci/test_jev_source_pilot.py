@@ -4,14 +4,13 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
-from pydantic import ValidationError
 
 from browser_use.agent.jev.views import JevSettings
 from tests.ci.conftest import create_mock_llm
 from tests.ci.jev_support import FakeJev, serve_page
 from tests.ci.jev_support import jev_browser as _browser  # noqa: F401
 from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
-from tests.ci.test_jev_agent_integration import finish, make_agent, planner_action, subgoal
+from tests.ci.test_jev_agent_integration import make_agent, planner_action, subgoal
 
 
 def settings(httpserver, tmp_path):
@@ -342,54 +341,8 @@ def test_saved_card_skips_unconfirmed_titles(tmp_path, conflict):
 	assert 'link_titles' not in record.model_dump()
 
 
-async def test_rich_body_uses_the_editor_paste_handler(httpserver, tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_COST_PILOT', 'Rich')
-	url = serve_page(
-		httpserver,
-		'/write',
-		"""
-		<div aria-label="Body" contenteditable="true" role="textbox" style="height:200px"></div>
-		<script>
-		document.querySelector('div').onpaste = function(event) {
-			event.preventDefault();
-			this.innerHTML = event.clipboardData.getData('text/html');
-		};
-		</script>""",
-	)
-	fake = FakeJev(httpserver, [{'operation': 'TYPE_TEXT', 'target': 'Body'}, {'operation': 'STEP_DONE'}])
-	blocks = [
-		{
-			'spans': [
-				{'text': 'Plain '},
-				{'text': 'Strong', 'bold': True, 'italic': True, 'font_family': '楷体', 'font_size_pt': 15, 'color': '#ff6600'},
-			]
-		},
-		{'kind': 'bullet', 'spans': [{'text': 'First'}]},
-		{'kind': 'bullet', 'spans': [{'text': '<img src=x>'}]},
-	]
-	agent = make_agent(
-		f'Visit {url} and type Plain Strong with emphasis, then a list.',
-		[subgoal('Fill Body', 'Text present', formatted_body=blocks, requires_action=True), finish()],
-		settings(httpserver, tmp_path),
-	)
-	history = await agent.run(max_steps=6)
-	assert not fake.errors and history.is_successful()
-	assert len(fake.requests) == 2
-	assert agent._jev is not None
-	assert 'paste_body' in agent._jev.task_actions[0].bu_action
-	assert agent._jev.task_actions[0].verified is True
-	assert '<img src=x>' in fake.requests[-1]['state']['page']['text']
-	obs = agent._jev.last_observation
-	assert obs is not None
-	editor_format = obs.editor_format
-	assert editor_format is not None
-	assert all(t in editor_format for t in ('Strong', 'bold', 'italic', 'First', '楷体', '20px', 'orange'))
-	assert 'formatted_body' in json.dumps(agent.PlannerAgentOutput.model_json_schema())
-
-
 async def test_source_saves_viewports_without_unseen_dom_text(httpserver, tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
-	monkeypatch.setenv('JEV_EXECUTION_FEEDBACK', '1')
 	url = serve_page(
 		httpserver,
 		'/long-article',
@@ -419,61 +372,6 @@ async def test_source_saves_viewports_without_unseen_dom_text(httpserver, tmp_pa
 	assert any('Earlier introduction' in page['text'] for page in pages)
 	assert any('Visible continuation' in page['text'] for page in pages)
 	assert all('Additional rendered detail' not in page['text'] for page in pages)
-
-
-def test_rich_styles_accept_only_typed_values():
-	from browser_use.agent.jev.views import TextSpan
-
-	for invalid in ({'color': 'url(x)'}, {'font_size_pt': -1}, {'font_family': 'Arial"; background: url(x)'}):
-		with pytest.raises(ValidationError):
-			TextSpan.model_validate({'text': 'Hello', **invalid})
-
-
-async def test_styled_readback_tracks_the_right_occurrence(jev_browser, httpserver):
-	from browser_use.agent.jev import state
-	from browser_use.agent.jev.views import TextBlock, TextSpan
-	from tests.ci.jev_support import browser_eval
-
-	url = serve_page(
-		httpserver,
-		'/styles',
-		'<div id="ed" role="textbox" contenteditable="true">same<span style="color:#ff6600">sa<i>me</i></span></div>',
-	)
-	await jev_browser.navigate_to(url)
-	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
-	node = next(n for n in summary.dom_state.selector_map.values() if n.attributes.get('id') == 'ed')
-	blocks = [TextBlock(spans=[TextSpan(text='same'), TextSpan(text='same', color='#ff6600')])]
-	assert await state.read_formatted_input(jev_browser, node, blocks) == ('samesame', True)
-	await browser_eval(jev_browser, """document.getElementById('ed').innerHTML='<span style="color:#ff6600">same</span>same'""")
-	assert await state.read_formatted_input(jev_browser, node, blocks) == ('samesame', False)
-	await browser_eval(jev_browser, """document.getElementById('ed').textContent='samesame'""")
-	assert await state.read_formatted_input(jev_browser, node, blocks) == ('samesame', False)
-
-
-async def test_paste_refuses_a_changed_editor_and_ignores_unhandled_paste(jev_browser, httpserver):
-	from browser_use.agent.jev import state
-	from browser_use.agent.jev.views import TextBlock, TextSpan
-	from tests.ci.jev_support import browser_eval
-
-	url = serve_page(
-		httpserver,
-		'/guard',
-		"""
-		<div id="ed" role="textbox" contenteditable="true" aria-label="Body" style="height:100px"></div>
-		<script>window.pastes=0; document.addEventListener('paste', () => window.pastes++);</script>
-	""",
-	)
-	await jev_browser.navigate_to(url)
-	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
-	node = next(n for n in summary.dom_state.selector_map.values() if n.attributes.get('id') == 'ed')
-	blocks = [TextBlock(spans=[TextSpan(text='New content')])]
-	assert not await state.paste_empty_editor(jev_browser, node, blocks)
-	assert await browser_eval(jev_browser, 'window.pastes') == 1
-	assert await browser_eval(jev_browser, "document.getElementById('ed').innerText") == ''
-	await browser_eval(jev_browser, """document.getElementById('ed').textContent='Other draft'""")
-	assert not await state.paste_empty_editor(jev_browser, node, blocks)
-	assert await browser_eval(jev_browser, 'window.pastes') == 1
-	assert await browser_eval(jev_browser, "document.getElementById('ed').innerText") == 'Other draft'
 
 
 async def test_listener_ids_deep_and_legacy_paths_are_equivalent():
@@ -560,7 +458,7 @@ def test_only_aligned_matching_viewports_can_be_saved(tmp_path):
 	assert executor._finish_evidence.retained == (2, executor.captures.records[0].id)
 
 
-def test_source_and_rich_body_schemas_stay_local_to_opted_in_agents(httpserver, tmp_path, monkeypatch):
+def test_source_schemas_stay_local_to_opted_in_agents(httpserver, tmp_path, monkeypatch):
 	from tests.ci.test_jev_agent_integration import action_names
 
 	opts = settings(httpserver, tmp_path)
@@ -570,45 +468,34 @@ def test_source_and_rich_body_schemas_stay_local_to_opted_in_agents(httpserver, 
 	assert action_names(reader.PlannerDoneAgentOutput) == {'finish'}
 	reader_schema = json.dumps(reader._planner_output_format().model_json_schema())
 	assert 'read_across_scroll' in reader_schema and 'save_current' in reader_schema
-	assert 'source_body' not in reader_schema
-
-	monkeypatch.setenv('JEV_COST_PILOT', 'RichSource')
-	writer = make_agent('Write', [], opts, tools=reader.tools)
-	writer_schema = json.dumps(writer._planner_output_format().model_json_schema())
-	assert 'source_body' in writer_schema
-	assert 'save_current' not in writer_schema and 'read_across_scroll' not in writer_schema
 
 	monkeypatch.delenv('JEV_COST_PILOT')
-	ordinary = make_agent('Default', [], opts, tools=writer.tools)
+	ordinary = make_agent('Default', [], opts, tools=reader.tools)
 	ordinary_schema = json.dumps(ordinary._planner_output_format().model_json_schema())
-	assert all(field not in ordinary_schema for field in ('source_body', 'save_current', 'read_across_scroll'))
-	assert 'paste_body' not in action_names(ordinary.AgentOutput)
-	off = make_agent('Native', [], None, tools=writer.tools)
-	assert not {'delegate_subgoal', 'edit_rich_text', 'finish', 'paste_body'} & action_names(off.AgentOutput)
+	assert all(field not in ordinary_schema for field in ('save_current', 'read_across_scroll'))
+	off = make_agent('Native', [], None, tools=reader.tools)
+	assert not {'delegate_subgoal', 'edit_rich_text', 'finish'} & action_names(off.AgentOutput)
 
 
 @pytest.mark.parametrize(
-	'pilot,mode,feedback,recovery,expected',
+	'pilot,mode,recovery,expected',
 	[
-		('Source', 'aligned', '1', '0', (True, False)),
-		('Source', 'aligned', '0', '1', (False, True)),
-		('Source', 'aligned', '1', '1', (True, True)),
-		('RichSource', 'aligned', '1', '1', (True, False)),
-		('Source', 'legacy', '1', '1', (False, False)),
-		('Source', 'aligned', '0', '0', (False, False)),
+		('Source', 'aligned', '0', False),
+		('Source', 'aligned', '1', True),
+		('D', 'aligned', '1', False),
+		('Source', 'legacy', '1', False),
 	],
 )
-def test_execution_experiment_isolation(httpserver, tmp_path, monkeypatch, pilot, mode, feedback, recovery, expected):
+def test_finish_recovery_experiment_isolation(httpserver, tmp_path, monkeypatch, pilot, mode, recovery, expected):
 	monkeypatch.setenv('JEV_COST_PILOT', pilot)
-	monkeypatch.setenv('JEV_EXECUTION_FEEDBACK', feedback)
 	monkeypatch.setenv('JEV_FINISH_RECOVERY', recovery)
 	opts = settings(httpserver, tmp_path).model_copy(update={'context_mode': mode})
 	agent = make_agent('Check', [], opts)
 	assert agent._jev is not None
-	assert (agent._jev.execution_feedback, agent._jev.finish_recovery) == expected
+	assert agent._jev.finish_recovery == expected
 	config = next(
 		e
 		for line in (tmp_path / 'trace.jsonl').read_text(encoding='utf-8').splitlines()
 		if (e := json.loads(line))['event'] == 'run_config'
 	)
-	assert (config['execution_feedback'], config['finish_recovery']) == expected
+	assert config['finish_recovery'] == expected

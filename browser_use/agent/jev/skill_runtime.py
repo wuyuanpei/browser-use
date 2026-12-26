@@ -125,6 +125,11 @@ def planner_prompt(prompt: str) -> str:
 			'',
 		)
 		.replace(
+			' A stage may apply the needed toolbar controls before appending. If typing already left the caret at the end, '
+			'avoid clicking the editor again before the append, since that can discard the active formatting.',
+			'',
+		)
+		.replace(
 			'- For rich-text formatting or a list, activate the appropriate editor control and verify the resulting format. '
 			'Typed Markdown characters are insufficient unless the editor visibly converts them. To start a list below existing prose, '
 			'include the newline with the preceding text stage, then choose the list control on the new line.\n',
@@ -138,11 +143,12 @@ def planner_prompt(prompt: str) -> str:
 <skill_protocol>
 Use the supplied skills as guidance under the user request. Use the actual action schema. Never submit without permission.
 Omit skill_refs to inherit, or copy IDs from Loaded references. Numbered instructions within a section are not section IDs.
-ALWAYS use edit_rich_text (never delegate_subgoal) to compose, clear/replace, append, or format a rich-text body (fonts,
-sizes, colors, lists, links, tables) while preserving the user's prescribed wording, except for the toolbar fallback below.
+ALWAYS use edit_rich_text (never delegate_subgoal) FIRST to compose, clear/replace, append, or format a rich-text body (fonts,
+sizes, colors, lists, links, tables—even when the task mentions inserting a link/list or a site skill describes toolbar controls)
+while preserving the user's prescribed wording; choose edit_rich_text over delegate_subgoal even after a non-step_done review handback.
 Keep plain fields (recipient, subject, checkboxes) in separate delegate_subgoal calls; TYPE_TEXT inserts literal text.
-Only if edit_rich_text fails on a plain textarea, readback shows dropped styles, or the task explicitly requires a named
-toolbar control, use delegate_subgoal(select_text=...) for the exact existing phrase and operate the toolbar in that stage.
+Use delegate_subgoal(select_text=...) for the exact existing phrase and operate the editor toolbar ONLY as fallback after
+edit_rich_text fails on a plain textarea or its readback reports stripped/remapped styles.
 Verify the resulting formatting, links and tables.
 skill_load(name or query) adds missing knowledge or searches. skill_run(macro,args) navigates using a loaded template.
 When several editors are visible, use skill_element select_text with the intended editor index and exact phrase before delegating toolbar clicks.
@@ -168,12 +174,18 @@ def invented_markup(text: str, task: str) -> bool:
 def _editor_guide(text: str, executor: bool) -> str:
 	"""Project rich-fill examples onto the PR #25 actions without altering the knowledge files."""
 	body = 'return to Planner for edit_rich_text' if executor else 'use edit_rich_text with supported HTML'
+	example_body = (
+		'Return to Planner for edit_rich_text.'
+		if executor
+		else 'ALWAYS use edit_rich_text with supported HTML (paragraphs, lists, links, tables, inline styles) in one step instead of delegating body composition to System1.'
+	)
 	selection = (
 		'request a new toolbar stage with Planner selection'
 		if executor
 		else 'use delegate_subgoal(select_text=...) for the toolbar stage'
 	)
-	text = re.sub(r'Example rich fill:\n(?:[ \t]+[^\n]*\n)+', body + '.\n', text)
+	text = text.replace('Use a specific editor control when the user asks for it. ', '')
+	text = re.sub(r'Example rich fill:\n(?:[ \t]+[^\n]*\n)+', example_body + '\n', text)
 	text = _RICH_FILL.sub(body, text)
 	text = text.replace('write with ' + body, body)
 	text = re.sub(r'\x60browser_select_text\([^\n]*?\)\x60', selection, text)
@@ -190,6 +202,15 @@ def _editor_guide(text: str, executor: bool) -> str:
 	)
 	text = re.sub(r'To insert text at an exact spot,[^\n]*', insertion, text)
 	text = re.sub(r'\x60browser_screenshot\([^\n]*?\)\x60', 'a delegated screenshot request', text)
+	text = text.replace(
+		'For a toolbar hyperlink, include the intended display text in the initial body, with all surrounding content already in place. '
+		'Select exactly the display text (keep the range selected), then open the link control. '
+		'If a rich fill kept the text but dropped its href, use that same range.',
+		'Only when Planner delegates a toolbar hyperlink fallback with the display text selected: open the link control.'
+		if executor
+		else 'Only as toolbar fallback if edit_rich_text readback kept the display text but dropped its href: '
+		'keep all surrounding content in place, use delegate_subgoal(select_text=...) on the exact display text, then open the link control.',
+	)
 	# Site instructions may describe toolbar workarounds for features an editor
 	# used to strip. Use them only when this edit's readback shows the loss.
 	text = re.sub(
@@ -205,6 +226,36 @@ def _editor_guide(text: str, executor: bool) -> str:
 	text = text.replace(
 		"Insert links with the toolbar's link function when the task asks for a link",
 		"If a link is stripped in readback, use the toolbar's link function",
+	)
+	text = text.replace(
+		'Set 三号, 楷体 and other named fonts/sizes with the toolbar dropdowns. The site remaps inline styles; dropdown options appear only after opening.',
+		'Only when Planner delegates a toolbar fallback for remapped named fonts/sizes (such as 三号, 楷体), use the toolbar dropdowns; dropdown options appear only after opening.'
+		if executor
+		else 'Compose the body (text, links, lists, styles) with edit_rich_text first. Only if edit_rich_text readback reports remapped named fonts/sizes (such as 三号, 楷体), use delegate_subgoal(select_text=...) with the toolbar dropdowns; dropdown options appear only after opening.',
+	)
+	text = text.replace(
+		'To use the toolbar link dialog, search the outline for 插入链接, select the display text if present, then click 插入链接.',
+		'Only when Planner delegates a toolbar link fallback, click 插入链接 with the display text selected.'
+		if executor
+		else 'Only if edit_rich_text readback reports a dropped link, use delegate_subgoal(select_text=...) on the display text and click 插入链接.',
+	)
+	text = text.replace(
+		'For a toolbar hyperlink, open 插入 in the compose toolbar and choose the menu item labelled 链接.',
+		'Only when Planner delegates a toolbar link fallback, open 插入 in the compose toolbar and choose the menu item labelled 链接.'
+		if executor
+		else 'Compose links via edit_rich_text first; only if readback drops the link, use delegate_subgoal(select_text=...), open 插入 in the compose toolbar and choose the menu item labelled 链接.',
+	)
+	text = text.replace(
+		'Font size menu opens on hover: browser_hover the 字号 button, then click the size. Clicking the button does not open it.',
+		'When using the toolbar font size fallback, the font size menu opens on hover: browser_hover the 字号 button, then click the size. Clicking the button does not open it.'
+		if executor
+		else 'Only if edit_rich_text readback remaps a font size, the toolbar font size menu opens on hover: browser_hover the 字号 button, then click the size. Clicking the button does not open it.',
+	)
+	text = text.replace(
+		'新浪 labels the link dialog 插入/删除链接 or 插入链接.',
+		'When using the toolbar link fallback, 新浪 labels the link dialog 插入/删除链接 or 插入链接.'
+		if executor
+		else 'Only if edit_rich_text readback drops a link, 新浪 labels the toolbar link dialog 插入/删除链接 or 插入链接.',
 	)
 	text = text.replace('\x60<a href>\x60', 'link destinations')
 	text = re.sub(r' For a newly composed,[^\n]*?has been used\.', '', text)
@@ -358,7 +409,7 @@ class SkillRuntime:
 		refs = run.skill_refs
 		if refs == []:
 			return {}
-		rich = bool(getattr(run.params, 'formatted_body', None)) or any(c.rich_text for c in obs.candidates.get('TYPE_TEXT', []))
+		rich = any(c.rich_text for c in obs.candidates.get('TYPE_TEXT', []))
 		if refs is None:
 			refs = [
 				ref

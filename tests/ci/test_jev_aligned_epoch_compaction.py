@@ -283,7 +283,7 @@ def test_two_frame_huge_page_never_compacts(tmp_path):
 
 # (d) Stale retry idempotency before compaction AND immediately on the post-compaction turn.
 def test_stale_retry_idempotency_before_and_after_compaction(tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_COST_PILOT', 'exact')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	trace_path = tmp_path / 'retry.jsonl'
 	trace = JevTrace(trace_path, 'agent')
 	ctx = PlannerContext(max_uncompacted_observations=4, keep_recent_observations=2)
@@ -557,7 +557,7 @@ async def test_on_new_task_retains_compaction_settings_and_run_config_records_th
 # (g) Orphan delta and reference observations with step < cutoff_step are collapsed alongside full/compact,
 # agent_history is 100% preserved, next committed turn is forced full, and trace event records accurate counts.
 def test_orphan_delta_and_reference_collapsed_history_preserved_and_next_turn_forced_full(tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_COST_PILOT', 'exact')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	trace_path = tmp_path / 'orphans.jsonl'
 	trace = JevTrace(trace_path, 'agent')
 	ctx = PlannerContext(max_uncompacted_observations=4, keep_recent_observations=2)
@@ -826,3 +826,64 @@ async def test_env_var_fallback_enables_compaction_and_settings_override_env(tmp
 	finally:
 		await agent_explicit.eventbus.stop(clear=True, timeout=3)
 		await agent_explicit._jev.aclose()
+
+
+@pytest.mark.parametrize('mode', ['delta', 'reference'])
+def test_epoch_compaction_materializes_kept_multi_anchor_dependencies(tmp_path, mode):
+	trace = JevTrace(tmp_path / f'multi_anchor_{mode}.jsonl', 'agent')
+	ctx = PlannerContext(max_uncompacted_observations=4, keep_recent_observations=2)
+	shared_doc = _doc(1, 'https://example.test/list')
+
+	def _list_frame(tag: str, *, tweak: str | None = None) -> PageFrame:
+		rows = [f'[{i}]<button name="{tag}-btn-{i}" />' for i in range(40)]
+		if tweak is not None:
+			rows[10] = f'[10]<button name="{tweak}" />'
+		dom = 'Current tab: 1234\nInteractive elements:\n' + '\n'.join(rows)
+		return PageFrame(dom, f'Viewport {tag}', shared_doc)
+
+	f1 = _list_frame('section-a')
+	f2 = _list_frame('section-b')
+	f3 = _list_frame('section-c')
+	f4 = _list_frame('section-a', tweak='section-a-updated') if mode == 'delta' else f1
+	f5 = _list_frame('section-d')
+
+	for step, frame in ((1, f1), (2, f2), (3, f3), (4, f4), (5, f5)):
+		rendered = ctx.render(
+			'Browse list\n',
+			'state\n',
+			frame,
+			run=None,
+			handback=None if step == 1 else f'hb-{step}',
+			captures=[],
+			trace=trace,
+			step=step,
+		)
+		if step == 4:
+			if mode == 'delta':
+				assert 'Apply unified diff to observation step 1 expanded BU lines.' in rendered
+			else:
+				assert 'identical to full observation step 1.' in rendered
+		ctx.commit(None, [ActionResult(extracted_content=f'step-{step}')])
+
+	assert ctx.compaction_count == 1
+	prompt = ctx.render(
+		'Browse list\n',
+		'state\n',
+		_list_frame('section-e'),
+		run=None,
+		handback='hb-6',
+		captures=[],
+		trace=trace,
+		step=6,
+	)
+	assert '<observation step="1" omitted="epoch_compaction"' in prompt
+	assert 'observation step 1' not in prompt
+	obs4_start = prompt.index('<observation step="4">')
+	obs4_end = prompt.index('</observation>', obs4_start)
+	obs4_body = prompt[obs4_start:obs4_end]
+	if mode == 'delta':
+		assert 'name="section-a-updated"' in obs4_body
+		assert 'name="section-a-btn-39"' in obs4_body
+	else:
+		assert 'name="section-a-btn-0"' in obs4_body
+		assert 'name="section-a-btn-39"' in obs4_body

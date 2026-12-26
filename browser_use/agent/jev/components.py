@@ -73,6 +73,35 @@ def relations(nodes: dict[int, EnhancedDOMTreeNode], *, controls: Iterable[Candi
 			for field in ('table_row', 'table_column', 'field_hint', 'icon_hint'):
 				if field in control.context:
 					facts.setdefault(key, {})[field] = control.context[field]
+		else:
+			# Derive field_hint and icon_hint deterministically on non-delegation turns too so
+			# aligned DOM snapshots do not flip-flop attributes between System1 and Planner turns.
+			attrs = node.attributes
+			tag = node.tag_name
+			kind = attrs.get('type', 'text').lower() if tag == 'input' else None
+			content_editable = 'contenteditable' in attrs and attrs['contenteditable'].lower() != 'false'
+			node_states = state._states(node)
+			editable = (
+				kind != 'password'
+				and not (node_states.get('disabled') or node_states.get('readonly'))
+				and (
+					tag == 'textarea'
+					or kind in state._TEXT_INPUTS
+					or node_states.get('editable')
+					or content_editable
+					or (tag != 'select' and role in {'textbox', 'searchbox'})
+				)
+			)
+			label, _ = state.describe_name(node)
+			placeholder = state._short(attrs.get('placeholder'), 80) or None
+			if (editable or tag == 'select') and (field_hint := state._field_hint(node, label, placeholder)):
+				facts.setdefault(key, {})['field_hint'] = field_hint
+			elif not label and not editable:
+				descendants = list(state._descendants(node))
+				if state._has_icon_indicator(node, descendants) and (
+					icon_hint := state._extract_semantic_icon_hint(node, descendants)
+				):
+					facts.setdefault(key, {})['icon_hint'] = icon_hint
 		if role not in (
 			'radio',
 			'checkbox',
@@ -365,8 +394,8 @@ def planner_dom(
 			{},
 			keep_indices=rendering.keep_indices,
 			render_row=rendering.render_row,
-			preserve_href=rendering.preserve_href,
 			purify=rendering.purify,
+			omit_new_marker=rendering.omit_new_marker,
 		)
 	return DOMTreeSerializer.serialize_tree(dom._root, attributes, include_image_src=image_src, component_hints=rendering)
 
@@ -377,8 +406,8 @@ def planner_hints(
 	*,
 	compact_rows: bool = False,
 	keep_indices: bool = False,
-	preserve_href: bool = False,
 	purify: bool = False,
+	omit_new_marker: bool = False,
 ) -> ComponentRendering:
 	effective_purify = purify
 	hints: dict[int, str] = {}
@@ -395,8 +424,8 @@ def planner_hints(
 		covered or {},
 		keep_indices=keep_indices,
 		render_row=_compact_row if compact_rows and not keep_indices else None,
-		preserve_href=preserve_href,
 		purify=effective_purify,
+		omit_new_marker=omit_new_marker,
 	)
 
 

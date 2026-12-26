@@ -607,9 +607,6 @@ def test_planner_dom_purify_drops_only_conservative_noise_and_keeps_semantics():
 	unpurified = components.planner_dom(dom, None, False, components.planner_hints(facts, purify=False))
 	purified = components.planner_dom(dom, None, False, components.planner_hints(facts, purify=True))
 	indexed = components.planner_dom(dom, None, False, components.planner_hints(facts, keep_indices=True, purify=True))
-	preserved_href = components.planner_dom(
-		dom, ['href'], False, components.planner_hints(facts, preserve_href=True, purify=False)
-	)
 
 	assert unpurified.count('<svg>') == 2
 	assert 'autocomplete=off' in unpurified and 'aria-autocomplete=none' in unpurified
@@ -634,5 +631,118 @@ def test_planner_dom_purify_drops_only_conservative_noise_and_keeps_semantics():
 	assert '<svg aria-label=Close>' in indexed
 	assert 'autocomplete=off' not in indexed and 'aria-autocomplete=none' not in indexed
 	assert 'field_hint="el-id-3142-18"' not in indexed and 'group="Dates"' in indexed and 'field_hint="search-query"' in indexed
-	# preserve_href=True keeps untruncated href values.
-	assert long_href in preserved_href
+
+
+def test_relations_derives_deterministic_field_and_icon_hints_without_controls():
+	dest_input = _make_node(
+		node_id=30,
+		tag_name='input',
+		attributes={'type': 'text', 'id': 'destinationInput', 'placeholder': 'Destination'},
+	)
+	svg_child = _make_node(node_id=32, tag_name='svg')
+	dropdown_div = _make_node(
+		node_id=31,
+		tag_name='div',
+		attributes={'class': 'split-btn-right'},
+		children=[svg_child],
+	)
+	svg_child.parent_node = dropdown_div
+	labeled_svg = _make_node(node_id=34, tag_name='svg')
+	labeled_btn = _make_node(
+		node_id=33,
+		tag_name='button',
+		attributes={'aria-label': 'Send', 'class': 'split-btn-right'},
+		children=[labeled_svg],
+	)
+	labeled_svg.parent_node = labeled_btn
+
+	nodes = {10: dest_input, 11: dropdown_div, 12: labeled_btn}
+	no_controls = components.relations(nodes)
+	assert no_controls[10] == {'field_hint': 'destinationInput'}
+	assert no_controls[11] == {'icon_hint': 'dropdown'}
+	assert 12 not in no_controls
+
+	controls = [
+		Candidate(
+			key='10', index=10, kind='element', role='textbox', name='Destination', context={'field_hint': 'destinationInput'}
+		),
+		Candidate(key='11', index=11, kind='element', role='div', name='', context={'icon_hint': 'dropdown'}),
+		Candidate(key='12', index=12, kind='element', role='button', name='Send'),
+	]
+	assert components.relations(nodes, controls=controls) == no_controls
+
+
+def test_planner_dom_purify_normalizes_volatile_name_nonces_and_omits_new_marker():
+	radio_a = SimplifiedNode(
+		original_node=_make_node(
+			node_id=40,
+			tag_name='input',
+			attributes={'type': 'radio', 'name': '473-q-0-abcd', 'value': 'o-0-abcd'},
+		),
+		children=[],
+		is_interactive=True,
+		selector_index=40,
+		is_new=True,
+	)
+	radio_b = SimplifiedNode(
+		original_node=_make_node(
+			node_id=41,
+			tag_name='input',
+			attributes={'type': 'radio', 'name': '50-q-0-abcd', 'value': 'o-0-abcd'},
+		),
+		children=[],
+		is_interactive=True,
+		selector_index=41,
+		is_new=False,
+	)
+	auto_name = SimplifiedNode(
+		original_node=_make_node(
+			node_id=42,
+			tag_name='input',
+			attributes={'type': 'text', 'name': 'el-id-3142-18', 'placeholder': 'Code'},
+		),
+		children=[],
+		is_interactive=True,
+		selector_index=42,
+		is_new=True,
+	)
+	semantic_name = SimplifiedNode(
+		original_node=_make_node(
+			node_id=43,
+			tag_name='input',
+			attributes={'type': 'text', 'name': 'email', 'placeholder': 'Email'},
+		),
+		children=[],
+		is_interactive=True,
+		selector_index=43,
+		is_new=False,
+	)
+	dom = SerializedDOMState(
+		_root=SimplifiedNode(
+			original_node=_make_node(node_id=1, tag_name='div'),
+			children=[radio_a, radio_b, auto_name, semantic_name],
+		),
+		selector_map={},
+	)
+
+	legacy_purified = components.planner_dom(
+		dom, None, False, components.planner_hints({}, keep_indices=True, purify=True, omit_new_marker=False)
+	)
+	aligned_purified = components.planner_dom(
+		dom, None, False, components.planner_hints({}, keep_indices=True, purify=True, omit_new_marker=True)
+	)
+	raw_unpurified = components.planner_dom(
+		dom, None, False, components.planner_hints({}, keep_indices=True, purify=False, omit_new_marker=False)
+	)
+
+	# Both randomized render-nonce prefixes normalize to the same logical group name under purify=True.
+	assert '473-q-0-abcd' not in aligned_purified and '50-q-0-abcd' not in aligned_purified
+	assert aligned_purified.count('name=q-0-abcd') == 2
+	assert 'el-id-3142-18' not in aligned_purified
+	assert 'name=email' in aligned_purified
+	# Unpurified preserves raw names verbatim.
+	assert 'name=473-q-0-abcd' in raw_unpurified and 'name=el-id-3142-18' in raw_unpurified
+	# aligned omits transient * marker while legacy preserves it.
+	assert '*[40]' in legacy_purified and '*[42]' in legacy_purified
+	assert '*[40]' not in aligned_purified and '*[42]' not in aligned_purified
+	assert '[40]<input' in aligned_purified and '[42]<input' in aligned_purified

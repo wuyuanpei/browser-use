@@ -52,6 +52,8 @@ class _ObservationEntry:
 	url: str
 	text: str
 	compacted: bool = False
+	anchor_step: int | None = None
+	frame: PageFrame | None = None
 
 
 @dataclass
@@ -82,6 +84,7 @@ def _frame_url(frame: PageFrame) -> str:
 
 
 _MAX_CONSECUTIVE_DELTAS = 4
+_MAX_ANCHORS = 6
 
 
 @dataclass(frozen=True)
@@ -143,10 +146,19 @@ class PlannerContext:
 		self.page: tuple[str, str] | None = None
 		self.reminders: list[str] = []
 		self._history: list[_HistoryEntry] = []
+		self._anchors: list[tuple[int, PageFrame]] = []
 		self._previous: _Turn | None = None
 		self._pending: _Turn | None = None
 		self._last_compacted_prefix_chars: int | None = None
 		self._force_next_full: bool = False
+
+	def _live_anchors(self) -> list[tuple[int, PageFrame]]:
+		live_steps = {
+			entry.step
+			for entry in self._history
+			if isinstance(entry, _ObservationEntry) and not entry.compacted and entry.mode in ('full', 'compact')
+		}
+		return [(step, anchor) for step, anchor in self._anchors if step in live_steps]
 
 	def has_delegation(self, run_id: str, objective: str) -> bool:
 		prefix = '"result":' + _json(f'Delegated {run_id} to System1: {objective}')[:-1]
@@ -184,17 +196,47 @@ class PlannerContext:
 		)
 		effective_force_full = force_full or self._force_next_full
 		snapshot: SnapshotResult | None = None
+		matched_anchor_full_step: int | None = None
+		referenced_anchor_step: int | None = None
+		live_anchors = (
+			self._live_anchors() if (not effective_force_full and previous is not None and not failed_execution) else []
+		)
 		if not effective_force_full and previous is not None and not failed_execution:
 			if previous.full_step is not None:
 				snapshot = exact_reference(frame, previous.frame, previous.full_step, full=True)
+				if snapshot is not None:
+					referenced_anchor_step = previous.full_step
 			else:
 				snapshot = exact_reference(frame, previous.frame, previous.step, full=False)
+				if snapshot is not None:
+					referenced_anchor_step = previous.step
+			if snapshot is None and allow_delta:
+				for anchor_step, anchor_frame in reversed(live_anchors):
+					if anchor_step == previous.step or anchor_step == previous.full_step:
+						continue
+					if anchor_frame.document != frame.document:
+						continue
+					if (ref := exact_reference(frame, anchor_frame, anchor_step, full=True)) is not None:
+						snapshot = ref
+						matched_anchor_full_step = anchor_step
+						referenced_anchor_step = anchor_step
+						break
 		if snapshot is None:
 			snapshot = render_snapshot(
 				frame,
 				previous.frame if previous else None,
 				force_full=effective_force_full or (previous is not None and not allow_delta),
 			)
+			if snapshot.mode == 'delta' and previous is not None:
+				referenced_anchor_step = previous.step
+			if allow_delta and not effective_force_full and previous is not None and not failed_execution:
+				for anchor_step, anchor_frame in reversed(live_anchors):
+					if anchor_step == previous.step or anchor_frame.document != frame.document:
+						continue
+					candidate = render_snapshot(frame, anchor_frame, allow_delta=True, anchor_step=anchor_step)
+					if candidate.mode == 'delta' and len(candidate.text) < len(snapshot.text):
+						snapshot = candidate
+						referenced_anchor_step = anchor_step
 		if (
 			run
 			and stop
@@ -214,12 +256,15 @@ class PlannerContext:
 			entries.append(_RawEntry(agent_state))
 		if new_handback:
 			entries.append(_RawEntry(new_handback + '\n'))
+		compaction_enabled = self.max_uncompacted_observations is not None or self.max_prefix_chars is not None
 		entries.append(
 			_ObservationEntry(
 				step=step,
 				mode=snapshot.mode,
 				url=_frame_url(frame),
 				text=f'<observation step="{step}">\n{snapshot.text}\n</observation>\n',
+				anchor_step=referenced_anchor_step,
+				frame=frame if (compaction_enabled and referenced_anchor_step is not None) else None,
 			)
 		)
 		seen = previous.summaries if previous else {}
@@ -279,7 +324,7 @@ class PlannerContext:
 			next_full_step: int | None = step
 			next_deltas = 0
 		elif snapshot.mode == 'reference' and previous is not None:
-			next_full_step = previous.full_step
+			next_full_step = matched_anchor_full_step if matched_anchor_full_step is not None else previous.full_step
 			next_deltas = previous.consecutive_deltas
 		else:
 			next_full_step = None
@@ -320,6 +365,8 @@ class PlannerContext:
 		self._previous, self._pending = self._pending, None
 		self._force_next_full = False
 		self._history.extend(self._previous.entries)
+		if self._previous.full_step == self._previous.step and complete_frame(self._previous.frame):
+			self._anchors = [*self._anchors[-(_MAX_ANCHORS - 1) :], (self._previous.step, self._previous.frame)]
 		# Keep Planner's own memory, including constraints and verification. System1 operations
 		# will enter once in the handback, after the next observation has checked their effects.
 		memory = output.memory if output else None
@@ -364,6 +411,16 @@ class PlannerContext:
 		for obs in to_collapse:
 			obs.text = f'<observation step="{obs.step}" omitted="epoch_compaction" url={_json(obs.url)} />\n'
 			obs.compacted = True
+			obs.anchor_step = None
+			obs.frame = None
+		for obs in obs_entries:
+			if not obs.compacted and obs.anchor_step is not None and obs.anchor_step < cutoff_step and obs.frame is not None:
+				materialized = render_snapshot(obs.frame, None, force_full=True)
+				obs.text = f'<observation step="{obs.step}">\n{materialized.text}\n</observation>\n'
+				obs.mode = materialized.mode
+				obs.anchor_step = None
+				obs.frame = None
+		self._anchors = [(step, anchor) for step, anchor in self._anchors if step >= cutoff_step]
 		materialized_captures = 0
 		for entry in self._history:
 			if isinstance(entry, _CaptureEntry) and entry.text_source_step is not None and entry.text_source_step < cutoff_step:

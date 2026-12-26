@@ -12,12 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validat
 from browser_use.agent.jev.views import (
 	CandidatePipeline,
 	EffectiveCandidatePipeline,
-	ignore_legacy_vision_escalation,
 	resolve_candidate_pipeline,
 )
 
 PROVIDER = 'browser_use'
-_LEGACY_SETTING_UNSET = object()
 DEFAULT_RUN_TIMEOUT_SECONDS = 345
 ExecutionMode = Literal['direct', 'isolated', 'collaborative']
 JevLatencyBundle = Literal['off', 'phase1']
@@ -101,11 +99,6 @@ class RunSettings(BaseModel):
 
 	def jev_probability_options(self) -> dict[str, float]:
 		return self.model_dump(include=set(JEV_PROBABILITY_ENV), exclude_none=True)
-
-	@model_validator(mode='before')
-	@classmethod
-	def _ignore_legacy_settings(cls, data: Any) -> Any:
-		return ignore_legacy_vision_escalation(data)
 
 	@model_validator(mode='after')
 	def _check_context(self) -> Self:
@@ -221,12 +214,9 @@ def runtime_settings(
 	screenshot_mode=False,
 	*,
 	screenshot_policy=None,
-	vision_escalation=_LEGACY_SETTING_UNSET,
 	candidate_pipeline=None,
 	model_profile=None,
 ) -> RunSettings:
-	if vision_escalation is not _LEGACY_SETTING_UNSET:
-		ignore_legacy_vision_escalation({'vision_escalation': vision_escalation})
 	mode = 'direct' if mode is None else mode
 	if mode not in ('direct', 'isolated', 'collaborative'):
 		raise ValueError('execution_mode must be direct, isolated, or collaborative')

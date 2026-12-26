@@ -38,7 +38,7 @@ def test_opt_in_only(monkeypatch, tmp_path):
 
 async def test_live_delegation_and_supplement(jev_browser, httpserver, tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_SKILLS', '1')
-	monkeypatch.setenv('JEV_COST_PILOT', 'RichSource')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	monkeypatch.setenv('JEV_PLANNER_PREFIX', '1')
 	url = serve_page(
 		httpserver,
@@ -366,7 +366,7 @@ async def test_editor_operations(jev_browser, httpserver, tmp_path, monkeypatch)
 	await ex.aclose()
 
 
-@pytest.mark.parametrize(('pilot', 'view'), [('Source', None), ('outline', None), ('outline', 'off')])
+@pytest.mark.parametrize(('pilot', 'view'), [('Source', None), ('Source', 'off')])
 async def test_skills_preserve_element_indices_with_component_view_and_outline(httpserver, tmp_path, monkeypatch, pilot, view):
 	monkeypatch.setenv('JEV_SKILLS', '1')
 	monkeypatch.setenv('JEV_COST_PILOT', pilot)

@@ -44,9 +44,6 @@ class SystemPrompt:
 		jev_compact_output: bool = False,
 		jev_component_view: bool = False,
 		jev_save_current: bool = False,
-		jev_execution_feedback: bool = False,
-		jev_formatted_input: bool = False,
-		jev_rich_source: bool = False,
 		jev_skills: bool = False,
 		jev_finish_answer: bool = False,
 	):
@@ -67,45 +64,7 @@ class SystemPrompt:
 		else:
 			self._load_prompt_template()
 			prompt = self.prompt_template.format(max_actions=self.max_actions_per_step)
-			if jev_mode == 'isolated' and jev_rich_source:
-				prompt = (
-					prompt.replace(
-						'Group all fields of one form or dialog into one subgoal.',
-						'Group plain fields of one form or dialog into one subgoal.',
-					)
-					.replace(
-						'inputs: every value System1 must type or select,',
-						'inputs: except for source_body, every value System1 must type or select,',
-					)
-					.replace(
-						'Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.',
-						'For an empty rich editor, delegate its complete body once in source_body. Omit inputs for this stage. '
-						'Put each prescribed passage unchanged in quote. Use text only for newly composed content or an addition '
-						'after the quote. Style substrings with marks without splitting or rewriting the passage. Include one '
-						'block per paragraph or list item. Example: [{"quote":"Our next meeting","text":" tomorrow",'
-						'"marks":[{"text":"meeting","bold":true}]},{"kind":"bullet","quote":"Agenda"}]. '
-						'Delegate plain fields separately. Check the result against the original task.',
-					)
-					.replace(
-						'For rich-text formatting or a list, activate the appropriate editor control and verify the resulting format.',
-						'Use toolbar controls for existing content or unsupported formats.',
-					)
-				)
-			elif jev_mode == 'isolated' and jev_formatted_input:
-				prompt = prompt.replace(
-					'Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.',
-					'For a new empty rich editor, delegate its body alone using formatted_body. System1 types it once '
-					'as a formatted paste. Put the complete body in blocks, a paragraph with individual text spans for '
-					'bold, italic, color (#RRGGBB), font_size_pt and font_family, then a bullet or number block per list item. '
-					'Apply shared formatting to every affected span. Example: '
-					'[{"kind":"paragraph","spans":[{"text":"Title","bold":true}]},{"kind":"bullet","spans":[{"text":"Item"}]}]. '
-					'Use literal text, never Markdown or HTML. State only the typing outcome in the objective. '
-					'Delegate plain fields separately. Verify the resulting text and format.',
-				).replace(
-					'For rich-text formatting or a list, activate the appropriate editor control and verify the resulting format.',
-					'Use toolbar controls for existing content or unsupported formats.',
-				)
-			elif jev_mode == 'isolated':
+			if jev_mode == 'isolated':
 				prompt = (
 					prompt.replace(
 						'- Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.\n',
@@ -131,13 +90,6 @@ class SystemPrompt:
 				from browser_use.agent.jev.prompts import source_prompt
 
 				prompt = source_prompt(prompt)
-				if jev_execution_feedback:
-					prompt += (
-						'\nFor collection stages, pass outstanding requirements in remaining_requirements and relevant '
-						'saved page IDs in evidence_ids. Recheck each requirement against the original task at handback. '
-						'Match evidence to its object and source. Count distinct requested items, never captures or '
-						'aggregate labels in place of individual records. If evidence is missing, seek it or report the gap.'
-					)
 			if jev_mode == 'collaborative':
 				from browser_use.agent.jev.prompts import COLLABORATIVE_EXTENSION
 

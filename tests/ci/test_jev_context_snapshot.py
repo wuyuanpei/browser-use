@@ -121,3 +121,12 @@ def test_page_info_scroll_produces_lossless_delta_and_component_hints_rows_compa
 	comp_result = render_snapshot(comp_frame, None)
 	assert comp_result.mode == 'compact' and comp_result.reason == 'indexed_rows'
 	assert '\t*[70]input value=before' in comp_result.text
+
+
+def test_render_snapshot_supports_explicit_anchor_step_instruction():
+	edited = replace(PAGE, browser_state=BROWSER.replace('[70]<input value=before', '[70]<input value=after'))
+	result = render_snapshot(edited, PAGE, anchor_step=26)
+	assert result.mode == 'delta' and result.reason == 'local_change'
+	assert 'Apply unified diff to observation step 26 expanded BU lines.' in result.text
+	assert _replay(PAGE.browser_state, result.text, 'browser_state') == edited.browser_state
+	assert _replay(PAGE.viewport, result.text, 'viewport') == edited.viewport

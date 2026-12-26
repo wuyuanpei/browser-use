@@ -1,5 +1,6 @@
 # @file purpose: Serializes enhanced DOM trees to string format for LLM consumption
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -45,6 +46,10 @@ SVG_ELEMENTS = {
 }
 
 
+_AUTO_NAME_ID_RE = re.compile(r'^el-id-\d+(?:-\d+)*$')
+_VOLATILE_NAME_NONCE_RE = re.compile(r'^\d+-(q-\d+-[A-Za-z0-9_-]+)$')
+
+
 @dataclass(frozen=True)
 class ComponentRendering:
 	"""Executable selectors and non-actionable observations have separate namespaces."""
@@ -53,8 +58,8 @@ class ComponentRendering:
 	covered: dict[int, str]
 	keep_indices: bool = False
 	render_row: Callable[[SimplifiedNode, list[str]], str | None] | None = None
-	preserve_href: bool = False
 	purify: bool = False
+	omit_new_marker: bool = False
 
 
 class DOMTreeSerializer:
@@ -1159,7 +1164,9 @@ class DOMTreeSerializer:
 				# Add interactive marker if clickable
 				if node.is_interactive:
 					assert node.selector_index is not None
-					new_prefix = '*' if node.is_new else ''
+					new_prefix = (
+						'' if (component_hints is not None and component_hints.omit_new_marker) else ('*' if node.is_new else '')
+					)
 					line += (
 						new_prefix
 						if component_hints is not None and not component_hints.keep_indices
@@ -1170,7 +1177,6 @@ class DOMTreeSerializer:
 					node.original_node,
 					include_attributes,
 					'',
-					preserve_href=bool(component_hints and component_hints.preserve_href),
 					purify=bool(component_hints and component_hints.purify),
 				)
 				if (
@@ -1205,7 +1211,6 @@ class DOMTreeSerializer:
 					node.original_node,
 					include_attributes,
 					text_content,
-					preserve_href=bool(component_hints and component_hints.preserve_href),
 					purify=bool(component_hints and component_hints.purify),
 				)
 				if node.is_interactive:
@@ -1263,12 +1268,14 @@ class DOMTreeSerializer:
 					)
 					shadow_prefix = '|SHADOW(closed)|' if has_closed_shadow else '|SHADOW(open)|'
 
+				new_prefix = (
+					'' if (component_hints is not None and component_hints.omit_new_marker) else ('*' if node.is_new else '')
+				)
 				if should_show_scroll and not node.is_interactive:
 					# Scrollable container but not clickable
 					line = f'{depth_str}{shadow_prefix}|scroll element|<{node.original_node.tag_name}'
 				elif node.is_interactive:
 					assert node.selector_index is not None
-					new_prefix = '*' if node.is_new else ''
 					scroll_prefix = '|scroll element[' if should_show_scroll else '['
 					line = f'{depth_str}{shadow_prefix}{new_prefix}{scroll_prefix}{node.selector_index}]<{node.original_node.tag_name}'
 				elif node.original_node.tag_name.upper() == 'IFRAME':
@@ -1294,7 +1301,7 @@ class DOMTreeSerializer:
 						and not should_show_scroll
 						and not is_any_scrollable
 						and not shadow_prefix
-						and not node.is_new
+						and not new_prefix
 						and len(node.children) == 1
 						and node.original_node.tag_name in ('div', 'span', 'p')
 					):
@@ -1416,7 +1423,6 @@ class DOMTreeSerializer:
 		include_attributes: list[str],
 		text: str,
 		*,
-		preserve_href: bool = False,
 		purify: bool = False,
 	) -> str:
 		"""Build the attributes string for an element."""
@@ -1612,6 +1618,11 @@ class DOMTreeSerializer:
 				del attributes_to_include['autocomplete']
 			if attributes_to_include.get('aria-autocomplete', '').lower() == 'none':
 				del attributes_to_include['aria-autocomplete']
+			if (name_val := attributes_to_include.get('name')) is not None:
+				if _AUTO_NAME_ID_RE.fullmatch(name_val):
+					del attributes_to_include['name']
+				elif nonce_match := _VOLATILE_NAME_NONCE_RE.fullmatch(name_val):
+					attributes_to_include['name'] = nonce_match.group(1)
 
 		attrs_to_remove_if_text_matches = ['aria-label', 'placeholder', 'title']
 		for attr in attrs_to_remove_if_text_matches:
@@ -1624,7 +1635,7 @@ class DOMTreeSerializer:
 			# Format attributes, wrapping empty values in quotes for clarity
 			formatted_attrs = []
 			for key, value in attributes_to_include.items():
-				capped_value = value if (preserve_href and key == 'href') else cap_text_length(value, 100)
+				capped_value = cap_text_length(value, 100)
 				# Show empty values as key='' instead of key=
 				if not capped_value:
 					formatted_attrs.append(f"{key}=''")

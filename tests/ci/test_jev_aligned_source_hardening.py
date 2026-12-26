@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import pytest
 from pydantic import ValidationError
 
-from browser_use.agent.jev import components, decision
+from browser_use.agent.jev import components
 from browser_use.agent.jev.context import PlannerContext
 from browser_use.agent.jev.finish_evidence import FinishEvidence
 from browser_use.agent.jev.research import Capture
@@ -20,20 +20,11 @@ from browser_use.agent.jev.views import (
 	ActionRecord,
 	DelegateSubgoalParams,
 	DelegateSubgoalParamsSmart,
-	FormattedDelegateParams,
-	FormattedDelegateParamsSmart,
 	Handback,
 	JevSettings,
-	ResolvedBodyParams,
-	RichSourceDelegateParams,
-	RichSourceDelegateParamsSmart,
-	SourceBlock,
 	SourceDelegateParams,
 	SourceDelegateParamsSmart,
-	SourceProgressDelegateParams,
-	SourceProgressDelegateParamsSmart,
 	SubgoalRun,
-	TextSpan,
 )
 from browser_use.agent.prompts import AgentMessagePrompt
 from browser_use.agent.views import ActionResult, AgentStepInfo
@@ -129,17 +120,9 @@ def _make_step_run(step: int, *, executed: bool = True) -> SubgoalRun:
 
 
 def test_reverse_smart_inheritance_mro_and_validators():
-	non_smart_classes: list[type[DelegateSubgoalParams]] = [
-		FormattedDelegateParams,
-		RichSourceDelegateParams,
-		SourceDelegateParams,
-		SourceProgressDelegateParams,
-	]
+	non_smart_classes: list[type[DelegateSubgoalParams]] = [SourceDelegateParams]
 	smart_pairs: list[tuple[type[DelegateSubgoalParams], type[DelegateSubgoalParamsSmart]]] = [
-		(FormattedDelegateParams, FormattedDelegateParamsSmart),
-		(RichSourceDelegateParams, RichSourceDelegateParamsSmart),
 		(SourceDelegateParams, SourceDelegateParamsSmart),
-		(SourceProgressDelegateParams, SourceProgressDelegateParamsSmart),
 	]
 
 	for cls in non_smart_classes:
@@ -182,70 +165,14 @@ def test_reverse_smart_inheritance_mro_and_validators():
 		with pytest.raises(ValidationError, match='select_occurrence'):
 			smart_cls.model_validate({'objective': 'A', 'completion': 'B', 'reason': 'C', 'select_occurrence': -2})
 
-	# RichSourceDelegateParamsSmart keeps RichSourceDelegateParams's custom inputs description
-	assert (
-		'Omit when using source_body' in RichSourceDelegateParamsSmart.model_json_schema()['properties']['inputs']['description']
-	)
-
-	# ResolvedBodyParams inherits from FormattedDelegateParamsSmart
-	assert issubclass(ResolvedBodyParams, FormattedDelegateParamsSmart)
-	assert issubclass(ResolvedBodyParams, FormattedDelegateParams)
-	assert issubclass(ResolvedBodyParams, DelegateSubgoalParamsSmart)
-
-	# SourceProgress validators preserved on both non-Smart and Smart variants
-	for progress_cls in (SourceProgressDelegateParams, SourceProgressDelegateParamsSmart):
-		null_progress = progress_cls.model_validate(
-			{
-				'objective': 'Collect items',
-				'completion': 'Done',
-				'reason': 'Verify',
-				'remaining_requirements': None,
-				'evidence_ids': None,
-			}
-		)
-		assert null_progress.remaining_requirements == []
-		assert null_progress.evidence_ids == []
-		with pytest.raises(ValidationError) as exc_info:
-			progress_cls.model_validate(
-				{
-					'objective': 'Collect items',
-					'completion': 'Done',
-					'reason': 'Verify',
-					'remaining_requirements': ['a' * 120, 'b' * 120, 'c' * 120, 'd'],
-				}
-			)
-		assert exc_info.value.errors(include_input=False)[0]['type'] == 'requirements_total_length'
-
 
 @pytest.mark.parametrize('policy', ['always', 'off', 'smart'])
 @pytest.mark.parametrize(
-	('pilot', 'feedback', 'skills', 'expected_fields', 'forbidden_fields'),
+	('pilot', 'skills', 'expected_fields', 'forbidden_fields'),
 	[
-		('D', '0', '0', set(), {'save_current', 'read_across_scroll', 'formatted_body', 'source_body', 'skill_refs'}),
-		('Source', '0', '0', {'save_current', 'read_across_scroll'}, {'remaining_requirements', 'formatted_body', 'source_body'}),
-		(
-			'Source',
-			'1',
-			'0',
-			{'save_current', 'read_across_scroll', 'remaining_requirements', 'evidence_ids'},
-			{'formatted_body', 'source_body'},
-		),
-		('Rich', '0', '0', {'formatted_body'}, {'source_body', 'save_current', 'read_across_scroll'}),
-		('RichSource', '0', '0', {'source_body'}, {'formatted_body', 'save_current', 'read_across_scroll'}),
-		(
-			'Source',
-			'0',
-			'1',
-			{'save_current', 'read_across_scroll', 'skill_refs'},
-			{'formatted_body', 'source_body'},
-		),
-		(
-			'Source',
-			'1',
-			'1',
-			{'save_current', 'read_across_scroll', 'remaining_requirements', 'evidence_ids', 'skill_refs'},
-			{'formatted_body', 'source_body'},
-		),
+		('D', '0', set(), {'save_current', 'read_across_scroll', 'skill_refs'}),
+		('Source', '0', {'save_current', 'read_across_scroll'}, {'skill_refs'}),
+		('Source', '1', {'save_current', 'read_across_scroll', 'skill_refs'}, set()),
 	],
 )
 async def test_outbound_schema_audit_via_schema_optimizer(
@@ -253,13 +180,11 @@ async def test_outbound_schema_audit_via_schema_optimizer(
 	monkeypatch,
 	policy: Literal['always', 'off', 'smart'],
 	pilot: str,
-	feedback: str,
 	skills: str,
 	expected_fields: set[str],
 	forbidden_fields: set[str],
 ):
 	monkeypatch.setenv('JEV_COST_PILOT', pilot)
-	monkeypatch.setenv('JEV_EXECUTION_FEEDBACK', feedback)
 	monkeypatch.setenv('JEV_SKILLS', skills)
 	agent = make_agent(
 		'Audit outbound schema',
@@ -300,7 +225,7 @@ async def test_outbound_schema_audit_via_schema_optimizer(
 
 
 # ---------------------------------------------------------------------------
-# 2. Real runtime checks in always/off: run_config, Source, resolve_source_body, stagnation
+# 2. Real runtime checks in always/off: run_config, Source, stagnation
 # ---------------------------------------------------------------------------
 
 
@@ -311,15 +236,13 @@ async def test_outbound_schema_audit_via_schema_optimizer(
 		'policy',
 		'planner_max_tokens',
 		'expected_save_current',
-		'expected_formatted_input',
 		'expected_experiment',
 	),
 	[
-		('aligned', 'Source', 'always', 2048, True, False, 'Source'),
-		('aligned', 'Source', 'off', 4096, True, False, 'Source'),
-		('aligned', 'Rich', 'always', None, False, True, 'Rich'),
-		('aligned', 'RichSource', 'off', 1024, False, True, 'RichSource'),
-		('legacy', 'Source', 'always', 2048, False, False, None),
+		('aligned', 'Source', 'always', 2048, True, 'Source'),
+		('aligned', 'Source', 'off', 4096, True, 'Source'),
+		('aligned', 'D', 'always', None, False, 'D'),
+		('legacy', 'Source', 'always', 2048, False, None),
 	],
 )
 async def test_run_config_audit_fields_across_modes_and_policies(
@@ -330,11 +253,9 @@ async def test_run_config_audit_fields_across_modes_and_policies(
 	policy: Literal['always', 'off', 'smart'],
 	planner_max_tokens: int | None,
 	expected_save_current: bool,
-	expected_formatted_input: bool,
 	expected_experiment: str | None,
 ):
 	monkeypatch.setenv('JEV_COST_PILOT', pilot)
-	monkeypatch.delenv('JEV_EXECUTION_FEEDBACK', raising=False)
 	monkeypatch.delenv('JEV_SKILLS', raising=False)
 	trace_path = tmp_path / 'trace.jsonl'
 	agent = make_agent(
@@ -351,49 +272,15 @@ async def test_run_config_audit_fields_across_modes_and_policies(
 	assert agent._jev is not None
 	try:
 		assert agent._jev.save_current is expected_save_current
-		assert agent._jev.formatted_input is expected_formatted_input
 		events = [json.loads(line) for line in trace_path.read_text(encoding='utf-8').splitlines()]
 		run_config = next(e for e in events if e['event'] == 'run_config')
 		assert run_config['save_current'] is expected_save_current
-		assert run_config['formatted_input'] is expected_formatted_input
 		assert run_config['planner_context_experiment'] == expected_experiment
 		assert run_config['planner_max_tokens'] == planner_max_tokens
 		assert run_config['screenshot_policy'] == policy
 	finally:
 		await agent.eventbus.stop(clear=True, timeout=3)
 		await agent._jev.aclose()
-
-
-def test_resolve_source_body_supports_non_smart_and_smart_params():
-	task = 'Write "Quarterly summary" with bold Quarterly.'
-	blocks = [SourceBlock(quote='Quarterly summary', marks=[TextSpan(text='Quarterly', bold=True)])]
-
-	non_smart = RichSourceDelegateParams(
-		objective='Fill body',
-		completion='Body written',
-		reason='Compose report',
-		source_body=blocks,
-	)
-	resolved_non_smart = decision.resolve_source_body(non_smart, task)
-	assert isinstance(resolved_non_smart, ResolvedBodyParams)
-	assert resolved_non_smart.source_text == 'Quarterly summary'
-	assert resolved_non_smart.formatted_body is not None
-	assert resolved_non_smart.screenshot_required is None
-	assert resolved_non_smart.screenshot_reason is None
-
-	smart = RichSourceDelegateParamsSmart(
-		objective='Fill body',
-		completion='Body written',
-		reason='Compose report',
-		source_body=blocks,
-		screenshot_required=True,
-		screenshot_reason='Verify editor toolbar alignment',
-	)
-	resolved_smart = decision.resolve_source_body(smart, task)
-	assert isinstance(resolved_smart, ResolvedBodyParams)
-	assert resolved_smart.source_text == 'Quarterly summary'
-	assert resolved_smart.screenshot_required is True
-	assert resolved_smart.screenshot_reason == 'Verify editor toolbar alignment'
 
 
 @pytest.mark.parametrize('policy', ['always', 'off', 'smart'])
@@ -432,7 +319,6 @@ async def test_source_runtime_save_current_and_read_across_scroll_without_smart(
 	httpserver, tmp_path, monkeypatch, policy: Literal['always', 'off']
 ):
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
-	monkeypatch.delenv('JEV_EXECUTION_FEEDBACK', raising=False)
 	monkeypatch.delenv('JEV_SKILLS', raising=False)
 
 	intro_url = serve_page(httpserver, '/intro', '<h1>Intro evidence</h1><p>Initial note</p>')
@@ -670,7 +556,7 @@ def test_context_text_source_modes_and_compact_branch1(tmp_path, monkeypatch):
 	viewport_1 = 'Visible compact viewport line 1'
 
 	# (a) compact frame: branch-2 text_source on step 1, branch-1 text_source on step 2, and exact_reference from compact
-	monkeypatch.setenv('JEV_COST_PILOT', 'exact')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	ctx_compact = PlannerContext()
 	cap_step1_live = Capture(
 		id='p1',
@@ -875,7 +761,7 @@ def test_context_regulatory_link_filter_before_limit_and_non_mutating(tmp_path):
 
 
 def test_compact_dom_contract_component_views_and_purified_rows(tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_COST_PILOT', 'exact')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 
 	# Part A: PR #27 component view rendered from real SerializedDOMState
 	dom = _sample_dom_state()

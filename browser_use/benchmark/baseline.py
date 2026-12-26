@@ -27,7 +27,6 @@ from .engine import MAX_STEPS, VIEWPORT, BrowserMode, BrowserUnavailable, Browse
 from .evaluation import attempt_status, build_context, evaluate_frozen, freeze_context, outcome_statistics
 from .metrics import MODEL_ROLES, count_jev_choices, summarize_model_timing
 from .models import (
-	_LEGACY_SETTING_UNSET,
 	DEBUG_PROFILE,
 	DEFAULT_RUN_TIMEOUT_SECONDS,
 	FINAL_REPORT_PROFILE,
@@ -341,7 +340,6 @@ class BaselineManager:
 		*,
 		screenshot_mode=False,
 		screenshot_policy=None,
-		vision_escalation=_LEGACY_SETTING_UNSET,
 		candidate_pipeline=None,
 		model_profile=None,
 		before_start=None,
@@ -354,7 +352,6 @@ class BaselineManager:
 			screenshot_policy=screenshot_policy,
 			candidate_pipeline=candidate_pipeline,
 			model_profile=model_profile,
-			**({'vision_escalation': vision_escalation} if vision_escalation is not _LEGACY_SETTING_UNSET else {}),
 		)
 		settings = settings.model_copy(update={'time_limit_seconds': self.timeout})
 		config = settings.system1_config()

@@ -36,7 +36,6 @@ from browser_use.agent.jev.views import (
 	ScrollEffect,
 	ScrollObservation,
 	ScrollRegion,
-	TextBlock,
 )
 from browser_use.browser.session import BrowserSession
 from browser_use.browser.views import BrowserStateSummary
@@ -704,116 +703,6 @@ async def _read_node_value(
 	except Exception as exc:
 		logger.debug('Could not read live text for node %s: %s', node.backend_node_id, type(exc).__name__)
 		return None
-
-
-async def paste_empty_editor(browser: BrowserSession, node: EnhancedDOMTreeNode, blocks: list[TextBlock]) -> bool:
-	"""Use the editor's paste handler. Never touch the system clipboard or replace existing content."""
-	result = await _read_node_value(
-		browser,
-		node,
-		r"""function(blocks) {
-			const doc = this.ownerDocument, win = doc.defaultView;
-			const empty = () => this.isConnected && this.isContentEditable && !this.parentElement?.isContentEditable &&
-				!this.textContent.replace(/[\u200b\ufeff]/g, '') &&
-				!this.querySelector('img,video,audio,canvas,iframe,table,hr,[contenteditable="false"]');
-			if (!empty()) return '';
-			const fragment = doc.createElement('div'), lines = [];
-			let list = null;
-			for (const block of blocks) {
-				const tag = block.kind === 'bullet' ? 'ul' : block.kind === 'number' ? 'ol' : null;
-				if (!tag) list = null;
-				else if (list?.localName !== tag) {
-					list = doc.createElement(tag);
-					fragment.append(list);
-				}
-				const row = doc.createElement(list ? 'li' : 'p');
-				for (const span of block.spans) {
-					let parent = row;
-					if (span.color || span.font_size_pt || span.font_family) {
-						parent = parent.appendChild(doc.createElement('span'));
-						if (span.color) parent.style.color = span.color;
-						if (span.font_size_pt) parent.style.fontSize = span.font_size_pt + 'pt';
-						if (span.font_family) parent.style.fontFamily = '"' + span.font_family + '"';
-					}
-					for (const tag of [span.bold && 'strong', span.italic && 'em']) {
-						if (tag) parent = parent.appendChild(doc.createElement(tag));
-					}
-					parent.append(doc.createTextNode(span.text));
-				}
-				lines.push(row.textContent);
-				(list || fragment).append(row);
-			}
-			const data = new win.DataTransfer();
-			data.setData('text/plain', lines.join('\n'));
-			data.setData('text/html', fragment.innerHTML);
-			this.focus({preventScroll:true});
-			if (!empty() || doc.activeElement !== this) return '';
-			const event = new win.ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true});
-			this.dispatchEvent(event);
-			return event.defaultPrevented || this.textContent.trim() ? 'sent' : '';
-		}""",
-		[{'value': [block.model_dump() for block in blocks]}],
-	)
-	return result == 'sent'
-
-
-async def read_formatted_input(
-	browser: BrowserSession, node: EnhancedDOMTreeNode, blocks: list[TextBlock]
-) -> tuple[str | None, bool]:
-	"""Check the rendered runs on the original target, including editors that split or merge spans."""
-	raw = await _read_node_value(
-		browser,
-		node,
-		r"""function(blocks) {
-			if (!this.isConnected) return null;
-			const doc = this.ownerDocument, win = doc.defaultView;
-			const clean = s => s.replace(/[\s\u200b-\u200d\ufeff]/g, '');
-			const walker = doc.createTreeWalker(this, win.NodeFilter.SHOW_TEXT);
-			const probe = doc.createElement('span');
-			let node, text = '', offset = 0, style;
-			const matches = () => {
-				for (const block of blocks) {
-					let item = null;
-					for (const span of block.spans) {
-						const expected = clean(span.text);
-						if (span.color) probe.style.color = span.color;
-						for (let pos = 0; pos < expected.length;) {
-							while (offset === text.length) {
-								node = walker.nextNode();
-								if (!node) return false;
-								text = clean(node.data);
-								offset = 0;
-								style = win.getComputedStyle(node.parentElement);
-							}
-							const count = Math.min(text.length - offset, expected.length - pos);
-							if (text.slice(offset, offset + count) !== expected.slice(pos, pos + count)) return false;
-							if (span.bold && !(parseInt(style.fontWeight, 10) >= 600)) return false;
-							if (span.italic && !/^(italic|oblique)/.test(style.fontStyle)) return false;
-							if (span.color && style.color !== probe.style.color) return false;
-							if (span.font_size_pt && Math.abs(parseFloat(style.fontSize) - span.font_size_pt * 4 / 3) > 0.05) return false;
-							const font = style.fontFamily.split(',')[0].replace(/["']/g, '').trim();
-							if (span.font_family && font.toLowerCase() !== span.font_family.trim().toLowerCase()) return false;
-							if (block.kind !== 'paragraph') {
-								const li = node.parentElement.closest('li');
-								if (!li || !this.contains(li) || (item && item !== li)) return false;
-								if (li.parentElement?.localName !== (block.kind === 'bullet' ? 'ul' : 'ol')) return false;
-								item = li;
-							}
-							pos += count;
-							offset += count;
-						}
-					}
-				}
-				return true;
-			};
-			return JSON.stringify([this.innerText, matches()]);
-		}""",
-		[{'value': [block.model_dump() for block in blocks]}],
-	)
-	if not raw:
-		return None, False
-	text, matched = json.loads(raw)
-	return text, matched
 
 
 async def typed_target_value(browser: BrowserSession, node: EnhancedDOMTreeNode) -> str | None:

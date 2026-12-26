@@ -59,7 +59,7 @@ def test_missing_wrong_and_empty_refs():
 @pytest.fixture
 def executor(tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_SKILLS', '1')
-	monkeypatch.setenv('JEV_COST_PILOT', 'RichSource')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	agent = make_agent(
 		'Insert the link Example with destination https://example.org/ into the article.',
 		[],
@@ -275,7 +275,7 @@ async def test_disabled_skills_preserve_literal_route(tmp_path, monkeypatch):
 	await off_ex.aclose()
 
 
-@pytest.mark.parametrize('pilot', ['RichSource', 'Source', 'D'])
+@pytest.mark.parametrize('pilot', ['Source', 'D'])
 async def test_rich_editor_skill_wire_contract(tmp_path, monkeypatch, pilot):
 	monkeypatch.setenv('JEV_SKILLS', '1')
 	monkeypatch.setenv('JEV_COST_PILOT', pilot)
@@ -373,16 +373,54 @@ async def test_rich_editor_skill_wire_contract(tmp_path, monkeypatch, pilot):
 	await ex.aclose()
 
 
-def test_skill_disabled_rich_source_keeps_original_compatibility(tmp_path, monkeypatch):
-	monkeypatch.delenv('JEV_SKILLS', raising=False)
-	monkeypatch.setenv('JEV_COST_PILOT', 'RichSource')
-	agent = make_agent(
-		'Format body',
-		[],
-		JevSettings(
-			jev_api_key='offline', context_mode='aligned', screenshot_policy='smart', trace_path=tmp_path / 'trace.jsonl'
-		),
+def test_mail_and_rich_editor_adapt_gate_toolbar_recipes_behind_edit_rich_text():
+	from browser_use.agent.jev.skill_runtime import planner_prompt
+	from browser_use.agent.prompts import SystemPrompt
+
+	for skill_name in ('mail-139', 'qq-mail', 'sina-mail', 'rich-text-editor'):
+		raw = SkillSession().opening('', '', [{'name': skill_name, 'sections': [1]}])
+		planner_guide = adapt(raw, executor=False)
+		exec_guide = adapt(raw, executor=True)
+		assert '<a href' not in planner_guide and '<a href' not in exec_guide
+		assert '<strong>' not in planner_guide and '<strong>' not in exec_guide
+
+	m139_raw = SkillSession().opening('', '', [{'name': 'mail-139', 'sections': [1]}])
+	m139_planner = adapt(m139_raw, executor=False)
+	assert 'edit_rich_text' in m139_planner
+	assert 'The site remaps inline styles' not in m139_planner
+	assert 'To use the toolbar link dialog' not in m139_planner
+	assert 'Only if edit_rich_text readback reports a dropped link' in m139_planner
+	assert '显示文字' in m139_planner and '链接到' in m139_planner and '确定' in m139_planner
+	m139_exec = adapt(m139_raw, executor=True)
+	assert 'Only when Planner delegates a toolbar link fallback' in m139_exec
+	assert 'The site remaps inline styles' not in m139_exec
+
+	qq_planner = adapt(SkillSession().opening('', '', [{'name': 'qq-mail', 'sections': [1]}]), executor=False)
+	assert 'Compose links via edit_rich_text first; only if readback drops the link' in qq_planner
+	assert 'For a toolbar hyperlink, open 插入' not in qq_planner
+
+	sina_planner = adapt(SkillSession().opening('', '', [{'name': 'sina-mail', 'sections': [1]}]), executor=False)
+	assert 'Only if edit_rich_text readback drops a link' in sina_planner
+	assert 'Only if edit_rich_text readback remaps a font size' in sina_planner
+
+	rt_planner = adapt(SkillSession().opening('', '', [{'name': 'rich-text-editor', 'sections': [1]}]), executor=False)
+	assert 'Use a specific editor control when the user asks for it.' not in rt_planner
+	assert 'ALWAYS use edit_rich_text with supported HTML' in rt_planner
+	assert 'Only as toolbar fallback if edit_rich_text readback kept the display text but dropped its href' in rt_planner
+
+	sys_prompt = str(
+		SystemPrompt(
+			use_thinking=True,
+			flash_mode=False,
+			jev_mode='isolated',
+			jev_component_view=True,
+			jev_skills=True,
+			jev_finish_answer=True,
+		)
+		.get_system_message()
+		.content
 	)
-	tools = agent.tools.registry.registry.actions
-	assert 'source_body' in tools['delegate_subgoal'].param_model.model_fields and 'paste_body' in tools
-	assert 'source_body' in agent._message_manager.system_prompt.content
+	assert 'or the task explicitly requires a named' not in sys_prompt
+	assert 'A stage may apply the needed toolbar controls before appending' not in sys_prompt
+	assert 'even after a non-step_done review handback' in sys_prompt
+	assert planner_prompt('A stage may apply the needed toolbar controls before appending.')  # smoke check

@@ -27,9 +27,9 @@ def test_render_snapshot_does_not_double_wrap_trailing_newline_browser_state():
 	assert '[1]<button>Submit' in rendered.text
 
 
-async def test_skills_with_outline_experiment_preserves_numeric_indices(monkeypatch, tmp_path):
+async def test_skills_with_source_experiment_preserves_numeric_indices(monkeypatch, tmp_path):
 	monkeypatch.setenv('JEV_SKILLS', '1')
-	monkeypatch.setenv('JEV_COST_PILOT', 'outline')
+	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
 	agent = make_agent(
 		'Click the button', [], JevSettings(jev_api_key='test', context_mode='aligned', trace_path=tmp_path / 'trace.jsonl')
 	)
@@ -231,39 +231,47 @@ async def test_aligned_new_task_scopes_task_actions_for_system1_state(tmp_path):
 
 
 async def test_finish_only_missing_action_retry_feedback_mentions_only_finish(tmp_path):
-	seen_feedback: list[str] = []
+	for causeless in (False, True):
+		seen_feedback: list[str] = []
 
-	class RetryLLM:
-		model = 'fake'
-		provider = 'fake'
-		name = 'fake'
-		calls = 0
+		class RetryLLM:
+			model = 'fake'
+			provider = 'fake'
+			name = 'fake'
+			calls = 0
 
-		async def ainvoke(self, messages, output_format=None, **kwargs):
-			self.calls += 1
-			if self.calls == 1:
-				raise ModelOutputFormatError('action: missing')
-			seen_feedback.append(str(messages[-1].content))
-			assert output_format is not None
-			out = output_format.model_validate(
-				{
-					'thinking': 'finish now',
-					'evaluation_previous_goal': 'ok',
-					'memory': 'done',
-					'next_goal': 'finish',
-					'action': [{'finish': {'success': True, 'reason': 'Done'}}],
-				}
-			)
-			return ChatInvokeCompletion(completion=out, usage=None)
+			async def ainvoke(self, messages, output_format=None, **kwargs):
+				self.calls += 1
+				assert output_format is not None
+				if self.calls == 1:
+					if causeless:
+						raise ModelOutputFormatError('raw secret leaked payload')
+					try:
+						output_format.model_validate({})
+					except Exception as exc:
+						raise ModelOutputFormatError('action: missing') from exc
+				seen_feedback.append(str(messages[-1].content))
+				out = output_format.model_validate(
+					{
+						'thinking': 'finish now',
+						'evaluation_previous_goal': 'ok',
+						'memory': 'done',
+						'next_goal': 'finish',
+						'action': [{'finish': {'success': True, 'reason': 'Done'}}],
+					}
+				)
+				return ChatInvokeCompletion(completion=out, usage=None)
 
-	agent = make_agent('Wrap up', [], JevSettings(jev_api_key='test', trace_path=tmp_path / 'trace.jsonl'))
-	agent.llm = RetryLLM()  # type: ignore[assignment]
-	assert agent._jev is not None
-	agent._jev.finish_only = True
-	try:
-		await agent._get_model_output_with_retry([UserMessage(content='State')])
-		assert len(seen_feedback) == 1
-		assert '{"action":[{"finish":{...}}]}' in seen_feedback[0]
-		assert 'delegate_subgoal' not in seen_feedback[0]
-	finally:
-		await agent._jev.aclose()
+		agent = make_agent('Wrap up', [], JevSettings(jev_api_key='test', trace_path=tmp_path / f'trace_{causeless}.jsonl'))
+		agent.llm = RetryLLM()  # type: ignore[assignment]
+		assert agent._jev is not None
+		agent._jev.finish_only = True
+		try:
+			await agent._get_model_output_with_retry([UserMessage(content='State')])
+			assert len(seen_feedback) == 1
+			assert '{"action":[{"finish":{...}}]}' in seen_feedback[0]
+			assert 'delegate_subgoal' not in seen_feedback[0]
+			if causeless:
+				assert 'raw secret leaked payload' not in seen_feedback[0]
+		finally:
+			await agent._jev.aclose()

@@ -1089,22 +1089,12 @@ async def test_rich_text_generic_hint_ignores_auxiliary_iframe_and_warns_empty_l
 	assert res4.ok and res4.text_verified, res4.summary_text
 	assert '续写AI' in await browser_eval(jev_browser, "document.getElementById('webaiIframe').contentDocument.body.innerText")
 
-	# System prompt enforces strong edit_rich_text routing while keeping Rich/RichSource template anchors intact
+	# System prompt enforces strong edit_rich_text routing
 	default_sys = str(SystemPrompt(use_thinking=True, flash_mode=False, jev_mode='isolated').get_system_message().content)
 	assert 'Enable the required rich-text formatting before entering' not in default_sys
 	assert 'ALWAYS use edit_rich_text (not delegate_subgoal)' in default_sys
 	assert 'Rich-text body item inside "action": {"edit_rich_text":' in default_sys
 	assert 'delegate_subgoal, edit_rich_text, or finish' in default_sys
-	rich_sys = str(
-		SystemPrompt(use_thinking=True, flash_mode=False, jev_mode='isolated', jev_formatted_input=True)
-		.get_system_message()
-		.content
-	)
-	assert 'formatted_body' in rich_sys
-	rich_source_sys = str(
-		SystemPrompt(use_thinking=True, flash_mode=False, jev_mode='isolated', jev_rich_source=True).get_system_message().content
-	)
-	assert 'source_body' in rich_source_sys
 
 	# Bare https:// rejected by _safe_href
 	from browser_use.agent.jev.rich_text import _safe_href

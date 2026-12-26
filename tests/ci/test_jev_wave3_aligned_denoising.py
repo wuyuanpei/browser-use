@@ -3,7 +3,7 @@
 import json
 import re
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -831,3 +831,129 @@ async def test_aligned_d_pilot_no_two_turn_document_changed_contagion_and_dedups
 	finally:
 		await agent.eventbus.stop(clear=True, timeout=3)
 		await ex.aclose()
+
+
+async def test_aligned_wires_omit_new_marker_and_populates_latest_new_text_under_d(tmp_path, monkeypatch):
+	monkeypatch.delenv('BROWSER_USE_JEV_COMPONENT_VIEW', raising=False)
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
+	from browser_use.agent.jev.views import DelegateSubgoalParams, SubgoalRun
+	from browser_use.browser.views import BrowserStateSummary, TabInfo
+	from browser_use.dom.views import EnhancedDOMTreeNode, NodeType, SerializedDOMState, SimplifiedNode
+
+	modes: tuple[tuple[Literal['aligned', 'legacy'], bool], ...] = (('aligned', True), ('legacy', False))
+	for mode, expect_omit in modes:
+		agent = Agent(
+			task='Check new marker wiring',
+			llm=create_mock_llm([]),
+			jev=JevSettings(
+				context_mode=mode,
+				mode='isolated',
+				screenshot_policy='smart',
+				jev_api_key='test-key',
+				trace_path=tmp_path / f'{mode}.jsonl',
+				capture_dir=tmp_path / f'cap-{mode}',
+			),
+		)
+		ex = agent._jev
+		assert ex is not None
+		try:
+			node = EnhancedDOMTreeNode(
+				node_id=2,
+				backend_node_id=2,
+				node_type=NodeType.ELEMENT_NODE,
+				node_name='BUTTON',
+				node_value='',
+				attributes={'aria-label': 'Go'},
+				is_scrollable=False,
+				is_visible=True,
+				absolute_position=None,
+				target_id='target-1',
+				frame_id=None,
+				session_id=None,
+				content_document=None,
+				shadow_root_type=None,
+				shadow_roots=None,
+				parent_node=None,
+				children_nodes=[],
+				ax_node=None,
+				snapshot_node=None,
+			)
+			snode = SimplifiedNode(original_node=node, children=[], is_interactive=True, selector_index=2, is_new=True)
+			root = SimplifiedNode(original_node=node, children=[snode])
+			summary = BrowserStateSummary(
+				dom_state=SerializedDOMState(_root=root, selector_map={2: node}),
+				url='https://example.test/',
+				title='Test',
+				tabs=[TabInfo(url='https://example.test/', title='Test', target_id='target-1')],
+				jev_viewport={
+					'url': 'https://example.test/',
+					'target_id': 'target-1',
+					'document': 10.0,
+					'text': 'Go',
+					'links': [],
+				},
+			)
+			captured_hints: list[Any] = []
+			orig_create = agent._message_manager.create_state_messages
+
+			def _spy_create(*args, **kwargs):
+				captured_hints.append(kwargs.get('component_hints'))
+				return orig_create(*args, **kwargs)
+
+			monkeypatch.setattr(agent._message_manager, 'create_state_messages', _spy_create)
+			ex._routed_observation = summary
+			ex._routed_target = (1, 'target-1')
+			if ex.planner_context is not None:
+				ex.planner_context.page = ('https://example.test/', 'Go')
+			agent._pending_state_message_kwargs = {'browser_state_summary': summary, 'model_output': None, 'result': None}
+			# Exercise the exact wiring branch in _get_next_action before LLM call.
+			monkeypatch.setattr(agent, '_get_model_output_with_retry', AsyncMock(side_effect=RuntimeError('stop-after-wire')))
+			monkeypatch.setattr(ex, 'route', AsyncMock(return_value=SimpleNamespace(model_output=None, context_messages=[])))
+			with pytest.raises(RuntimeError, match='stop-after-wire'):
+				await agent._get_next_action(summary)
+			assert len(captured_hints) == 1 and captured_hints[0] is not None
+			assert captured_hints[0].omit_new_marker is expect_omit
+			if mode == 'aligned':
+				# Verify route() populates planner_context.latest_new_text on JEV_COST_PILOT=D (not just exact/AB).
+				from browser_use.agent.jev import state as jev_state
+				from browser_use.agent.jev.views import Observation
+
+				assert ex.planner_context is not None
+				run = SubgoalRun(
+					id='sg1',
+					params=DelegateSubgoalParams(objective='Click Go', completion='Done', reason='Test'),
+					identity='click-go',
+					max_actions=3,
+					started_step=1,
+					start_url='https://example.test/',
+					start_site='example.test',
+				)
+				run.start_lines = ['Old header']
+				ex.runs.append(run)
+				agent.state.n_steps = 2
+				fake_obs = Observation(
+					step=2,
+					url='https://example.test/',
+					title='Test',
+					scroll={},
+					visible_text='Old header\nFresh confirmation line',
+					links=[],
+					candidates={'CLICK': [], 'TYPE_TEXT': []},
+					tabs=[],
+					can_go_back=False,
+					is_pdf=False,
+					state_error=None,
+					fingerprint='fp-2',
+				)
+				monkeypatch.setattr(jev_state, 'observe', AsyncMock(return_value=fake_obs))
+				monkeypatch.setattr(
+					ex, '_handback_after_drain', AsyncMock(return_value=SimpleNamespace(model_output=None, context_messages=[]))
+				)
+				monkeypatch.setattr(ex, '_precheck', lambda *_a, **_kw: ('step_done', 'done'))
+				monkeypatch.setattr(ex, 'route', type(ex).route.__get__(ex))
+				agent.browser_session = cast(Any, SimpleNamespace(agent_focus_target_id='target-1'))
+				await ex.route(agent, summary)
+				assert ex.planner_context.latest_new_text == (2, {'Fresh confirmation line'})
+		finally:
+			await agent.eventbus.stop(clear=True, timeout=3)
+			await ex.aclose()

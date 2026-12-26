@@ -1415,6 +1415,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 					compact_rows=self._jev.input_views.compact_rows,
 					keep_indices=self._jev.skills is not None,
 					purify=self._jev.input_views.purify_planner_dom,
+					omit_new_marker=self._jev.planner_context is not None,
 				)
 			if self._jev is not None:
 				if self._jev.planner_context is not None:

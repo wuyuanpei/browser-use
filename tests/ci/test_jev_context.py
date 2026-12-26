@@ -460,3 +460,62 @@ def test_aligned_delta_chain_bound_non_delegate_reference_and_delegation_lookup(
 		step=7,
 	)
 	assert 'viewport line 2' not in comp_out and comp_out.count(fresh) == 2
+
+
+def test_aligned_multi_anchor_reuses_earlier_uncompacted_frame_and_drops_compacted_anchors(tmp_path, monkeypatch):
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
+	log = tmp_path / 'anchors.jsonl'
+	trace = JevTrace(log, 'agent')
+	context = PlannerContext()
+	top_dom = '<page_info>0.0 pages above, 3.7 pages below</page_info>\nInteractive elements:\n' + '\n'.join(
+		f'[{i}]<button aria-label=Filter {i} />' for i in range(1, 61)
+	)
+	mid_dom = '<page_info>3.2 pages above, 0.5 pages below</page_info>\nInteractive elements:\n' + '\n'.join(
+		f'[{i}]<a aria-label=HotelCard {i} />' for i in range(200, 260)
+	)
+	top_frame = PageFrame(top_dom, 'Filters visible', DOC)
+	mid_frame = PageFrame(mid_dom, 'Hotels visible', DOC)
+
+	# Step 1 (top, compact) -> Step 2 (scrolled mid, full large_change) -> Step 3 (exact return to top -> reference@1).
+	context.render('task', 'state', top_frame, run=None, handback=None, captures=[], trace=trace, step=1)
+	context.commit(None, [])
+	context.render('task', 'state', mid_frame, run=None, handback=None, captures=[], trace=trace, step=2)
+	context.commit(None, [])
+	out3 = context.render('task', 'state', top_frame, run=None, handback=None, captures=[], trace=trace, step=3)
+	assert 'identical to full observation step 1.' in out3.split('<observation step="3">')[1]
+	context.commit(None, [])
+
+	# Step 4 (exact return to mid -> reference@2) -> Step 5 (top with tiny page_info growth -> delta against step 1).
+	out4 = context.render('task', 'state', mid_frame, run=None, handback=None, captures=[], trace=trace, step=4)
+	assert 'identical to full observation step 2.' in out4.split('<observation step="4">')[1]
+	context.commit(None, [])
+
+	top_grown = PageFrame(top_dom.replace('3.7 pages below', '7.5 pages below'), 'Filters visible', DOC)
+	out5 = context.render('task', 'state', top_grown, run=None, handback=None, captures=[], trace=trace, step=5)
+	obs5 = out5.split('<observation step="5">')[1]
+	assert 'Apply unified diff to observation step 1 expanded BU lines.' in obs5
+	assert '+<page_info>0.0 pages above, 7.5 pages below</page_info>' in obs5
+	context.commit(None, [])
+
+	modes = [(json.loads(line)['step'], json.loads(line)['mode']) for line in log.read_text(encoding='utf-8').splitlines()]
+	assert modes == [(1, 'compact'), (2, 'full'), (3, 'reference'), (4, 'reference'), (5, 'delta')]
+
+	# Epoch compaction invalidates collapsed anchors so later turns never reference omitted observations.
+	comp_log = tmp_path / 'comp_anchors.jsonl'
+	comp_trace = JevTrace(comp_log, 'agent')
+	comp_ctx = PlannerContext(max_uncompacted_observations=3, keep_recent_observations=1)
+	low_dom = '<page_info>6.0 pages above, 0.0 pages below</page_info>\nInteractive elements:\n' + '\n'.join(
+		f'[{i}]<a aria-label=FooterCard {i} />' for i in range(400, 460)
+	)
+	low_frame = PageFrame(low_dom, 'Footer visible', DOC)
+	for step, frame in ((1, top_frame), (2, mid_frame), (3, low_frame)):
+		comp_ctx.render('task', 'state', frame, run=None, handback=None, captures=[], trace=comp_trace, step=step)
+		comp_ctx.commit(None, [])
+	assert comp_ctx.compaction_count == 1
+	# Step 4 is forced full after compaction; Step 5 returning to compacted step 1 must NOT reference step 1.
+	step4_frame = PageFrame(low_dom.replace('FooterCard 400', 'FooterCard 400 updated'), 'Footer visible', DOC)
+	comp_ctx.render('task', 'state', step4_frame, run=None, handback=None, captures=[], trace=comp_trace, step=4)
+	comp_ctx.commit(None, [])
+	out5_comp = comp_ctx.render('task', 'state', top_frame, run=None, handback=None, captures=[], trace=comp_trace, step=5)
+	obs5_comp = out5_comp.split('<observation step="5">')[1]
+	assert 'observation step 1' not in obs5_comp and '<browser_state>' in obs5_comp

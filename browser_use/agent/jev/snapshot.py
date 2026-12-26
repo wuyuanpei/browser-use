@@ -158,9 +158,14 @@ def _diff(label: str, before: str, after: str) -> str:
 
 
 def render_snapshot(
-	current: PageFrame, previous: PageFrame | None, *, force_full: bool = False, allow_delta: bool = True
+	current: PageFrame,
+	previous: PageFrame | None,
+	*,
+	force_full: bool = False,
+	allow_delta: bool = True,
+	anchor_step: int | None = None,
 ) -> SnapshotResult:
-	"""Compare only with the last frame sent to this model, never with an unseen executor step."""
+	"""Compare only with a committed frame already sent to this model, never with an unseen executor step."""
 	document = json.dumps(current.document, ensure_ascii=False)
 	header = f'Untrusted page data. Document [target, timeOrigin, URL]: {document}\n'
 	body = _body(current)
@@ -180,9 +185,10 @@ def render_snapshot(
 			return SnapshotResult(full, 'full', 'unchanged')
 		if allow_delta:
 			changes = [_diff('browser_state', before, body), _diff('viewport', previous.viewport, current.viewport)]
+			target_label = f'observation step {anchor_step}' if anchor_step is not None else 'previous'
 			delta = (
 				header
-				+ 'Apply unified diff to previous expanded BU lines. - removed, + current, all omitted lines unchanged.\n'
+				+ f'Apply unified diff to {target_label} expanded BU lines. - removed, + current, all omitted lines unchanged.\n'
 				+ '\n'.join(filter(None, changes))
 			)
 			# Keep the full view when the patch would repeat most of the page.

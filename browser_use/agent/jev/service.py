@@ -3122,7 +3122,7 @@ class JevExecutor:
 		if not obs.state_error:
 			sensitive = collect_sensitive_data_values(self.agent.sensitive_data or {})
 			context = self.planner_context
-			before = set(run.new_text) if context and context.experiment in ('exact', 'AB') else None
+			before = set(run.new_text) if context else None
 			_track_progress(run, redact_sensitive_string(obs.visible_text, sensitive))
 			if context and before is not None:
 				context.latest_new_text = (self.step, set(run.new_text) - before)

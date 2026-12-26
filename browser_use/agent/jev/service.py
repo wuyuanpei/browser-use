@@ -115,7 +115,8 @@ _NO_PROGRESS_STOPS = frozenset(
 _LOOP_HANDBACKS = frozenset({'loop_revisit', 'loop_repeat', 'repeated_action', 'no_effect'})
 _VISION_REQUEST_CHAR_BUDGET = 55_000
 _INCREMENT_CONTROL = re.compile(
-	r'^(?:[+−<>‹›«»-]|加|减)$|下一页|上一页|展开|更多|撤销|重做|\b(?:next|prev(?:ious)?|more|undo|redo)\b', re.I
+	r'^(?:[+−<>‹›«»-]|加|减)$|下一页|上一页|下个月|上个月|下一月|上一月|下一年|上一年|换一批|展开|更多|撤销|重做|\b(?:next|prev(?:ious)?|more|undo|redo)\b',
+	re.I,
 )
 _PAGE_NUMBER_CONTROL = re.compile(r'^(?:\d{1,4}|[pP]\d{1,4}|[←→])$|(?:go\s+to\s+)?\bpage\s*\d{1,4}\b|第\s*\d{1,4}\s*页', re.I)
 
@@ -305,6 +306,25 @@ def _state_chain(actions: list[ActionRecord], *, progress: bool = False) -> list
 	return states
 
 
+def _scroll_oscillation(actions: list[ActionRecord]) -> bool:
+	if len(actions) < 4:
+		return False
+	tail = actions[-4:]
+	ops = [action.operation for action in tail]
+	if ops not in (
+		['SCROLL_DOWN', 'SCROLL_UP', 'SCROLL_DOWN', 'SCROLL_UP'],
+		['SCROLL_UP', 'SCROLL_DOWN', 'SCROLL_UP', 'SCROLL_DOWN'],
+	):
+		return False
+	targets = {action.target_key for action in tail}
+	if len(targets) != 1:
+		return False
+	base_url = tail[0].url_before
+	if not all(action.url_before == base_url and (action.url_after is None or action.url_after == base_url) for action in tail):
+		return False
+	return True
+
+
 def _action_cycle(actions: list[ActionRecord]) -> int | None:
 	if not actions:
 		return None
@@ -316,7 +336,7 @@ def _action_cycle(actions: list[ActionRecord]) -> int | None:
 		# pagination / increment buttons (Next, Next, Next, Next) are never falsely flagged.
 		period = _cycle_period(_state_chain(actions, progress=True), intents, min_period=2, require_distinct_intents=True)
 	if period is None:
-		return None
+		return 2 if _scroll_oscillation(actions) else None
 	pattern = actions[-period * (LOOP_CYCLE_REPEATS - 1) :]
 	if {action.operation for action in pattern} == {'SCROLL_UP', 'SCROLL_DOWN'}:
 		return period
@@ -372,6 +392,22 @@ def _repeated_intent(
 		return matches
 	if not (target_name and _INCREMENT_CONTROL.search(target_name)) and _count_revisits('progress_before', 'progress_after') >= 2:
 		return matches
+	if (
+		operation == 'CLICK'
+		and not (target_name and (_INCREMENT_CONTROL.search(target_name) or _PAGE_NUMBER_CONTROL.search(target_name)))
+		and len(actions) >= LOOP_REPEAT_CLICK - 1
+	):
+		tail = actions[-(LOOP_REPEAT_CLICK - 1) :]
+		base_url = tail[0].url_before
+		if all(
+			(a.operation, a.target_signature, a.text) == (operation, target, text)
+			and a.url_before == base_url
+			and (a.url_after is None or a.url_after == base_url)
+			and not a.capture_saved
+			and not (a.target_key or '').startswith('tab:')
+			for a in tail
+		):
+			return tail
 	return []
 
 
@@ -1733,6 +1769,22 @@ class JevExecutor:
 			return ''
 		return '<viewport_links>\n' + '\n'.join(out) + '\n</viewport_links>'
 
+	@staticmethod
+	def _format_iframe_status(summary: BrowserStateSummary) -> str:
+		raw_stats = (summary.jev_viewport or {}).get('iframeStats')
+		if not isinstance(raw_stats, list) or not raw_stats:
+			return ''
+		stats = [item for item in raw_stats if isinstance(item, dict) and (item.get('lines') or 0) > 0]
+		if not stats:
+			return ''
+		total_images = sum(int(item.get('images') or 0) for item in stats)
+		if all(bool(item.get('complete')) for item in stats):
+			img_note = f'{total_images} image(s)' if total_images > 0 else 'no images'
+			return f'<iframe_status>visible [iframe] text is complete (no vertical overflow, {img_note})</iframe_status>'
+		if all(bool(item.get('atBottom')) for item in stats):
+			return '<iframe_status>visible [iframe] reached bottom (no further downward scroll)</iframe_status>'
+		return ''
+
 	def render_planner_state(self, request: str, agent_state: str, browser_state: str) -> str:
 		context = self.planner_context
 		summary = self._routed_observation
@@ -1744,6 +1796,8 @@ class JevExecutor:
 		if self.wave4_collection and not summary.state_error and not summary.jev_alignment_drift:
 			if vlinks := self._format_viewport_links(summary, text):
 				viewport = f'{viewport}\n{vlinks}'
+			if iframe_status := self._format_iframe_status(summary):
+				viewport = f'{viewport}\n{iframe_status}'
 		if not document or document[2] != url:
 			viewport = f'URL: {url}\n{viewport}'
 			document = None
@@ -2175,6 +2229,25 @@ class JevExecutor:
 			numbers = [action.n for action in executed[-period * (LOOP_CYCLE_REPEATS - 1) :]]
 			self.trace.write('loop_detected', self.step, run_id=run.id, kind='loop_revisit', period=period, actions=numbers)
 			return 'loop_revisit', f'The page keeps returning to the same evidence in a {period}-action cycle.'
+		if (
+			self.wave4_collection
+			and not getattr(run.params, 'read_across_scroll', False)
+			and not getattr(run.params, 'collection_batch', False)
+			and len(executed) >= 6
+		):
+			tail_scroll = executed[-6:]
+			base_url = tail_scroll[0].url_before
+			if all(
+				action.operation == 'SCROLL_DOWN'
+				and not action.capture_saved
+				and action.url_before == base_url
+				and (action.url_after is None or action.url_after == base_url)
+				for action in tail_scroll
+			):
+				return (
+					'action_budget',
+					'System1 scrolled down 6 times in a row without clicking or collecting. Review browser_state or issue a targeted next step.',
+				)
 		discarded = sum(1 for action in run.actions if action.status == 'discarded')
 		if discarded >= 3:
 			return (

@@ -226,3 +226,22 @@ async def test_native_planner_feedback_after_invalid_json(monkeypatch, tmp_path,
 	assert [r['raw_text'] for r in failures] == (['broken'] if corrected else ['broken', 'broken again'])
 	assert [r['planner_feedback_retry'] for r in failures] == ([True] if corrected else [True, False])
 	assert [r['prompt_tokens'] for r in rows if r['event'] == 'llm_call'] == [10, 30 if corrected else None]
+
+
+@pytest.mark.parametrize('raw', ['{"value":7}}', '{"value":7}]}', '{"value":7}  ]} '])
+@pytest.mark.parametrize('json_mode', [False, True])
+async def test_salvages_extra_trailing_brackets_in_tool_and_json_mode(monkeypatch, raw, json_mode):
+	model, create = model_with(monkeypatch, [response(raw, json_mode=json_mode)])
+	reply = await model.ainvoke(
+		[],
+		output_format=Answer,
+		response_format={'type': 'json_object'} if json_mode else None,
+	)
+	assert reply.completion == Answer(value=7)
+	create.assert_awaited_once()
+
+
+async def test_trailing_bracket_salvage_rejects_second_object(monkeypatch):
+	model, _ = model_with(monkeypatch, [response('{"value":7}{"value":8}')])
+	with pytest.raises(ModelOutputFormatError):
+		await model.ainvoke([], output_format=Answer)

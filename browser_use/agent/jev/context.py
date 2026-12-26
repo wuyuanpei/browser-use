@@ -386,7 +386,10 @@ class PlannerContext:
 				and record.step == previous.full_step
 				and previous.frame.document
 				and record.url == previous.frame.document[2]
-				and (previous.frame.viewport == text or previous.frame.viewport.startswith(text + '\n<viewport_links>\n'))
+				and (
+					previous.frame.viewport == text
+					or previous.frame.viewport.startswith((text + '\n<viewport_links>\n', text + '\n<iframe_status>'))
+				)
 				and not previous.frame.unsafe
 			):
 				data['text_source'] = f'viewport of observation step {record.step}'
@@ -395,7 +398,10 @@ class PlannerContext:
 				snapshot.mode in ('full', 'compact')
 				and frame.document
 				and record.url == frame.document[2]
-				and (frame.viewport == text or frame.viewport.startswith(text + '\n<viewport_links>\n'))
+				and (
+					frame.viewport == text
+					or frame.viewport.startswith((text + '\n<viewport_links>\n', text + '\n<iframe_status>'))
+				)
 				and not frame.unsafe
 			):
 				data['text_source'] = f'viewport of observation step {step}'

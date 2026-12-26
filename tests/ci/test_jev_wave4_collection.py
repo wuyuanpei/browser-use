@@ -446,3 +446,146 @@ def test_planner_context_pilot_d_bounds_capture_text_without_blinding_planner(tm
 	assert '…"' in msg
 	assert '"summary":' not in msg
 	assert len(cap.text) == len(long_body)  # Full original preserved in CaptureStore for AnswerHelper.
+
+
+def test_loop_guards_catch_scroll_oscillation_and_repeated_non_increment_click():
+	from browser_use.agent.jev.service import _action_cycle, _repeated_intent
+	from browser_use.agent.jev.views import ActionRecord
+
+	def rec(
+		n: int,
+		op: str,
+		*,
+		key: str = 'page',
+		sig: str | None = None,
+		url_before: str = 'https://example.org/feed',
+		url_after: str | None = 'https://example.org/feed',
+	) -> ActionRecord:
+		return ActionRecord(
+			n=n,
+			step=n,
+			run_id='sg1',
+			operation=op,  # type: ignore[arg-type]
+			target_key=key,
+			bu_action={'scroll': {'down': op == 'SCROLL_DOWN'}} if op.startswith('SCROLL_') else {'click': {'index': 10}},
+			fingerprint_before=f'fp-{n}',
+			url_before=url_before,
+			url_after=url_after,
+			state_before=f's-{n}',
+			state_after=f's-{n + 1}',
+			progress_before=f'p-{n}',
+			progress_after=f'p-{n + 1}',
+			target_signature=sig,
+			status='executed_ok',
+		)
+
+	osc = [
+		rec(1, 'SCROLL_DOWN'),
+		rec(2, 'SCROLL_UP'),
+		rec(3, 'SCROLL_DOWN'),
+		rec(4, 'SCROLL_UP'),
+	]
+	assert _action_cycle(osc) == 2
+	one_way = [rec(i, 'SCROLL_DOWN') for i in range(1, 5)]
+	assert _action_cycle(one_way) is None
+
+	same_btn = [rec(i, 'CLICK', key='268', sig='button|打开用户主页') for i in range(1, 4)]
+	assert len(_repeated_intent(same_btn, 'CLICK', 'button|打开用户主页', None, target_name='打开用户主页')) == 3
+	# Pagination / calendar controls remain allowed even with distinct states.
+	next_month = [rec(i, 'CLICK', key='300', sig='button|下个月') for i in range(1, 4)]
+	assert _repeated_intent(next_month, 'CLICK', 'button|下个月', None, target_name='下个月') == []
+
+
+async def test_wave4_iframe_completeness_marker_preserves_visible_text(browser_session, httpserver):
+	from browser_use.agent.jev import state
+	from browser_use.agent.jev.service import JevExecutor
+	from browser_use.browser.views import BrowserStateSummary
+	from browser_use.dom.views import SerializedDOMState
+
+	iframe_url = serve_page(
+		httpserver,
+		'/mail-body',
+		'<p><a href="https://example.org/ref">https://example.org/ref</a></p><ol><li>Alice</li><li>Bob</li></ol>',
+	)
+	page_url = serve_page(
+		httpserver,
+		'/mail-reader',
+		f'<h1>Subject: Test</h1><iframe src="{iframe_url}" style="width:500px;height:260px;border:0"></iframe>',
+	)
+	await browser_session.navigate_to(page_url)
+	vp = await state.read_visible_text(browser_session)
+	assert '[iframe] https://example.org/ref' in vp['text']
+	assert '[iframe] Alice' in vp['text']
+	assert '<iframe_status>' not in vp['text']
+	stats = vp.get('iframeStats')
+	assert isinstance(stats, list) and len(stats) == 1
+	assert stats[0]['complete'] is True and stats[0]['images'] == 0
+
+	summary = BrowserStateSummary(
+		dom_state=SerializedDOMState(_root=None, selector_map={}),
+		url=page_url,
+		title='Mail',
+		tabs=[],
+		jev_viewport=vp,
+	)
+	marker = JevExecutor._format_iframe_status(summary)
+	assert marker == '<iframe_status>visible [iframe] text is complete (no vertical overflow, no images)</iframe_status>'
+
+
+def test_wave4_consecutive_scroll_down_guard_hands_back_at_six(tmp_path):
+	from browser_use.agent.jev.views import ActionRecord, DelegateSubgoalParams
+
+	agent = make_agent(
+		'Browse list',
+		[],
+		JevSettings(
+			context_mode='aligned', screenshot_policy='smart', jev_api_key='local-test', trace_path=tmp_path / 'trace.jsonl'
+		),
+	)
+	executor = agent._jev
+	assert executor is not None
+	executor.wave4_collection = True
+	run = SubgoalRun(
+		id='sg1',
+		params=DelegateSubgoalParams(objective='Browse list', completion='Items seen', reason='check'),
+		identity='browse\nitems',
+		max_actions=20,
+		started_step=1,
+		start_url='https://example.org/hotels',
+		start_site='example.org',
+	)
+	obs = _obs('https://example.org/hotels', 'Hotel list', step=7)
+	for i in range(1, 6):
+		run.actions.append(
+			ActionRecord(
+				n=i,
+				step=i,
+				run_id='sg1',
+				operation='SCROLL_DOWN',
+				target_key='page',
+				bu_action={'scroll': {'down': True}},
+				fingerprint_before=f'fp-{i}',
+				url_before='https://example.org/hotels',
+				url_after='https://example.org/hotels',
+				status='executed_ok',
+			)
+		)
+	assert executor._precheck(run, obs) is None
+	run.actions.append(
+		ActionRecord(
+			n=6,
+			step=6,
+			run_id='sg1',
+			operation='SCROLL_DOWN',
+			target_key='page',
+			bu_action={'scroll': {'down': True}},
+			fingerprint_before='fp-6',
+			url_before='https://example.org/hotels',
+			url_after='https://example.org/hotels',
+			status='executed_ok',
+		)
+	)
+	stop = executor._precheck(run, obs)
+	assert stop is not None and stop[0] == 'action_budget' and 'scrolled down 6 times' in stop[1]
+	executor.wave4_collection = False
+	assert executor._precheck(run, obs) is None

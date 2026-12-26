@@ -607,9 +607,6 @@ def test_planner_dom_purify_drops_only_conservative_noise_and_keeps_semantics():
 	unpurified = components.planner_dom(dom, None, False, components.planner_hints(facts, purify=False))
 	purified = components.planner_dom(dom, None, False, components.planner_hints(facts, purify=True))
 	indexed = components.planner_dom(dom, None, False, components.planner_hints(facts, keep_indices=True, purify=True))
-	preserved_href = components.planner_dom(
-		dom, ['href'], False, components.planner_hints(facts, preserve_href=True, purify=False)
-	)
 
 	assert unpurified.count('<svg>') == 2
 	assert 'autocomplete=off' in unpurified and 'aria-autocomplete=none' in unpurified
@@ -634,8 +631,6 @@ def test_planner_dom_purify_drops_only_conservative_noise_and_keeps_semantics():
 	assert '<svg aria-label=Close>' in indexed
 	assert 'autocomplete=off' not in indexed and 'aria-autocomplete=none' not in indexed
 	assert 'field_hint="el-id-3142-18"' not in indexed and 'group="Dates"' in indexed and 'field_hint="search-query"' in indexed
-	# preserve_href=True keeps untruncated href values.
-	assert long_href in preserved_href
 
 
 def test_relations_derives_deterministic_field_and_icon_hints_without_controls():

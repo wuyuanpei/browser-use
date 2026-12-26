@@ -643,9 +643,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				jev_screenshot_policy=active_jev.screenshot_policy if active_jev is not None else 'off',
 				jev_component_view=self._jev is not None and self._jev.input_views.planner,
 				jev_save_current=self._jev is not None and self._jev.save_current,
-				jev_execution_feedback=self._jev is not None and self._jev.execution_feedback,
-				jev_formatted_input=self._jev is not None and self._jev.formatted_input and not self._jev.skills,
-				jev_rich_source=self._jev is not None and self._jev.rich_source and not self._jev.skills,
 				jev_skills=self._jev is not None and bool(self._jev.skills),
 				jev_finish_answer=self._jev is not None and self._jev._finish_answer,
 				jev_compact_output=self._use_compact_planner_output(),
@@ -2011,14 +2008,14 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 					path = path[:2] + path[3:]
 				field = '.'.join(map(str, path)) or 'response'
 				detail = f'{field}: {kind}'
-				if kind in {'requirements_total_length', 'too_long', 'too_short', 'string_too_long', 'string_too_short'}:
+				if kind in {'too_long', 'too_short', 'string_too_long', 'string_too_short'}:
 					ctx = issue.get('ctx', {})
 					short = kind.endswith('too_short')
 					limit = ctx.get('min_length' if short else 'max_length')
 					if type(limit) is int:
 						actual = ctx.get('actual_length')
 						count = f'got {actual}, ' if type(actual) is int else ''
-						unit = 'characters' if kind == 'requirements_total_length' or kind.startswith('string_') else 'items'
+						unit = 'characters' if kind.startswith('string_') else 'items'
 						detail += f' ({count}{"minimum" if short else "maximum"} {limit} {unit})'
 				details.append(detail)
 			return '; '.join(list(dict.fromkeys(details))[:5])[:500]
@@ -2039,11 +2036,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				with planner_feedback_scope():
 					model_output = await self.get_model_output(messages)
 			except (ValidationError, ModelProviderError) as error:
-				problem = (
-					self._planner_format_error(error, isolated=self._isolated_jev() and self._jev.execution_feedback)
-					if self._jev is not None
-					else None
-				)
+				problem = self._planner_format_error(error, isolated=self._isolated_jev()) if self._jev is not None else None
 				if self._jev is not None and isinstance(error, ModelOutputFormatError):
 					await self._jev.usage.record_format_error(
 						self._jev.step,
@@ -2080,9 +2073,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 					reason = 'No next action returned by LLM!'
 			self.logger.warning(reason)
 			feedback = f'{reason} Return a valid JSON action matching the action schema.'
-			if self._jev is not None and self._jev.finish_only and 'finish_only' in reason:
-				terminal = 'finish' if self._isolated_jev() else 'done'
-				feedback += f' Call only "{terminal}" now (e.g. {{"action":[{{"{terminal}":{{...}}}}]}}).'
 			if self._isolated_jev() and 'action: missing' in reason:
 				if self._jev is not None and self._jev.finish_only:
 					feedback += (
@@ -2094,6 +2084,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 						' Keep your decision and parameters. Nest the parameters under the matching tool in the action array: '
 						'{"action":[{"delegate_subgoal":{...}}]} or {"action":[{"finish":{...}}]}.'
 					)
+			elif self._jev is not None and self._jev.finish_only:
+				terminal = 'finish' if self._isolated_jev() else 'done'
+				feedback += f' Call only "{terminal}" now (e.g. {{"action":[{{"{terminal}":{{...}}}}]}}).'
 			messages = input_messages + [UserMessage(content=feedback)]
 
 		failure_action = (

@@ -2,7 +2,6 @@
 
 import json
 from collections import Counter, defaultdict
-from collections.abc import Collection
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -13,11 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from browser_use.agent.jev.planner_options import COLLECT_RULE
 from browser_use.agent.jev.rules import content_lines, document_key, http_url, observed_link_pairs
-from browser_use.agent.jev.views import NEW_TEXT_MAX_CHARS, PAGE_TEXT_LIMIT, Observation, SourceProgressDelegateParams, SubgoalRun
-
-
-def valid_evidence_ids(refs: list[str], available_ids: Collection[str]) -> list[str]:
-	return [ref for ref in dict.fromkeys(refs) if ref in available_ids]
+from browser_use.agent.jev.views import NEW_TEXT_MAX_CHARS, PAGE_TEXT_LIMIT, Observation, SubgoalRun
 
 
 class Capture(BaseModel):
@@ -242,47 +237,16 @@ class CaptureStore:
 		preview = ' '.join(content_lines(record.text))[:200]
 		return preview or None
 
-	def _evidence_progress(
-		self, obs: Observation, params: SourceProgressDelegateParams, records: list[Capture], *, known_url: bool, aligned: bool
-	) -> dict:
-		remaining = [item for requirement in params.remaining_requirements if (item := requirement.strip())]
-		known_url = known_url and not obs.state_error and http_url(obs.url)
-		valid = {r.id: r for r in records}
-		refs = valid_evidence_ids(params.evidence_ids, valid)
-		# Explicit references take precedence. Favor the current URL among unrequested captures.
-		recent = sorted(reversed(valid.values()), key=lambda r: known_url and r.url != obs.url)
-		ids = list(dict.fromkeys([*refs, *(r.id for r in recent)]))[:4]
-		sources = []
-		for ref in ids:
-			record = valid[ref]
-			relation = 'unknown'
-			if known_url:
-				if record.url != obs.url:
-					relation = 'other_url'
-				elif aligned and record.title == obs.title and record.text == obs.visible_text:
-					relation = 'current_view'
-				else:
-					relation = 'same_url_unverified'
-			sources.append({'id': ref, 'step': record.step, 'relation': relation})
-		return {
-			**({'remaining_requirements': remaining} if remaining else {}),
-			**({'evidence_ids': refs} if refs else {}),
-			**({'sources': sources} if sources else {}),
-		}
-
 	def research_state(
 		self,
 		obs: Observation,
 		run_id: str | None = None,
 		*,
-		progress: SourceProgressDelegateParams | None = None,
 		first_capture: int | None = None,
-		known_url: bool = False,
-		aligned: bool = False,
 	) -> dict | None:
 		available = self.available(obs)
 		full = run_id is not None and self._scroll_full_run == run_id
-		scoped = first_capture is not None or progress is not None
+		scoped = first_capture is not None
 		records = self.records
 		if scoped:
 			records = [
@@ -294,10 +258,7 @@ class CaptureStore:
 				and urlsplit(r.url).username is None
 				and not any(ch.isspace() or ord(ch) < 32 for ch in r.url)
 			]
-		evidence = (
-			self._evidence_progress(obs, progress, records, known_url=known_url, aligned=aligned) if progress is not None else {}
-		)
-		if not available and not records and not full and not evidence:
+		if not available and not records and not full:
 			return None
 		pages = []
 		chain = self._scroll_chain
@@ -330,7 +291,6 @@ class CaptureStore:
 					item['summary'] = preview
 			pages.append(item)
 		return {
-			**({'evidence_progress': evidence} if evidence else {}),
 			**({'earlier_views': reading} if reading else {}),
 			**({'scroll_storage_full': True} if full else {}),
 			'collect_available': available,

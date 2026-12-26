@@ -58,7 +58,6 @@ class ComponentRendering:
 	covered: dict[int, str]
 	keep_indices: bool = False
 	render_row: Callable[[SimplifiedNode, list[str]], str | None] | None = None
-	preserve_href: bool = False
 	purify: bool = False
 	omit_new_marker: bool = False
 
@@ -1178,7 +1177,6 @@ class DOMTreeSerializer:
 					node.original_node,
 					include_attributes,
 					'',
-					preserve_href=bool(component_hints and component_hints.preserve_href),
 					purify=bool(component_hints and component_hints.purify),
 				)
 				if (
@@ -1213,7 +1211,6 @@ class DOMTreeSerializer:
 					node.original_node,
 					include_attributes,
 					text_content,
-					preserve_href=bool(component_hints and component_hints.preserve_href),
 					purify=bool(component_hints and component_hints.purify),
 				)
 				if node.is_interactive:
@@ -1426,7 +1423,6 @@ class DOMTreeSerializer:
 		include_attributes: list[str],
 		text: str,
 		*,
-		preserve_href: bool = False,
 		purify: bool = False,
 	) -> str:
 		"""Build the attributes string for an element."""
@@ -1639,7 +1635,7 @@ class DOMTreeSerializer:
 			# Format attributes, wrapping empty values in quotes for clarity
 			formatted_attrs = []
 			for key, value in attributes_to_include.items():
-				capped_value = value if (preserve_href and key == 'href') else cap_text_length(value, 100)
+				capped_value = cap_text_length(value, 100)
 				# Show empty values as key='' instead of key=
 				if not capped_value:
 					formatted_attrs.append(f"{key}=''")

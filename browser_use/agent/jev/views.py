@@ -1,19 +1,14 @@
 """Public Jev configuration and shared decision, observation, and execution records."""
 
 import json
-import logging
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SkipValidation, field_validator, model_validator
-from pydantic_core import PydanticCustomError
 
 from browser_use.dom.views import EnhancedDOMTreeNode
 from browser_use.llm.base import BaseChatModel
-
-logger = logging.getLogger(__name__)
 
 PAGE_TEXT_LIMIT = 6_000
 VISIBLE_TEXT_LIMIT = 50_000
@@ -80,14 +75,6 @@ def _parse_checks(value: Any) -> Any:
 	return {'default': value} if isinstance(value, str) else value
 
 
-def ignore_legacy_vision_escalation(data: Any) -> Any:
-	if isinstance(data, Mapping) and 'vision_escalation' in data:
-		logger.warning('Ignoring removed vision_escalation setting.')
-		data = dict(data)
-		data.pop('vision_escalation')
-	return data
-
-
 CandidatePipeline = Literal['pr5', 'extended']
 EffectiveCandidatePipeline = Literal['pr5', 'extended', 'pr5_with_regions']
 
@@ -141,15 +128,11 @@ class JevSettings(JevModel):
 	verify_typed_text: bool = True
 	checks: Annotated[JevChecks, BeforeValidator(_parse_checks)] = Field(default_factory=JevChecks)
 	risky_action_labels: list[str] | None = None
-	# latency & token optimization switches (safe lossless Phase 1 switches default-on;
-	# lossy viewport/DOM trims stay default-off)
+	# latency & token optimization switches (safe lossless Phase 1 switches default-on)
 	reuse_state_after_delegate: bool = True
 	prune_planner_dom_attributes: bool = True
-	dedup_planner_viewport: bool = False
 	compact_planner_output: bool = True
 	planner_max_tokens: int | None = Field(default=2048, gt=0, le=32768)
-	trim_answer_dom: bool = False
-	compact_answer_dom: bool = False
 	record_latency_metrics: bool = True
 	# aligned context bounded epoch compaction (default off)
 	aligned_max_uncompacted_observations: int | None = Field(
@@ -167,15 +150,8 @@ class JevSettings(JevModel):
 		return {
 			'reuse_state_after_delegate': True,
 			'prune_planner_dom_attributes': True,
-			# Keep Current viewport by default in Phase 1: live validation showed viewport text
-			# carries lines absent from serialized DOM (mail headers, rich-text body, feed cards).
-			'dedup_planner_viewport': False,
 			'compact_planner_output': True,
 			'planner_max_tokens': 2048,
-			# Keep final_browser_observation in answer LLM payload when answer runs so below-the-fold
-			# rendered DOM facts remain verifiable alongside viewport-only captures/last_page.
-			'trim_answer_dom': False,
-			'compact_answer_dom': False,
 			'record_latency_metrics': True,
 		}
 
@@ -185,11 +161,8 @@ class JevSettings(JevModel):
 		return {
 			'reuse_state_after_delegate': False,
 			'prune_planner_dom_attributes': False,
-			'dedup_planner_viewport': False,
 			'compact_planner_output': False,
 			'planner_max_tokens': None,
-			'trim_answer_dom': False,
-			'compact_answer_dom': False,
 			'record_latency_metrics': False,
 		}
 
@@ -200,7 +173,6 @@ class JevSettings(JevModel):
 	@model_validator(mode='before')
 	@classmethod
 	def _disabled_settings(cls, data: Any) -> Any:
-		data = ignore_legacy_vision_escalation(data)
 		if isinstance(data, dict) and data.get('mode') == 'off':
 			if data.get('context_mode', 'legacy') != 'legacy':
 				raise ValueError('Aligned context requires isolated mode')
@@ -386,86 +358,6 @@ class FinishParams(JevModel):
 	)
 
 
-class TextSpan(JevModel):
-	text: str = Field(min_length=1, max_length=2000, pattern=r'^[^\r\n]+$')
-	bold: bool = False
-	italic: bool = False
-	color: str | None = Field(default=None, pattern=r'^#[0-9a-fA-F]{6}$')
-	font_size_pt: float | None = Field(default=None, gt=0, le=200, strict=True)
-	font_family: str | None = Field(default=None, pattern=r'^[\p{L}\p{N}][\p{L}\p{N} _-]{0,63}$')
-
-
-class TextBlock(JevModel):
-	kind: Literal['paragraph', 'bullet', 'number'] = 'paragraph'
-	spans: list[TextSpan] = Field(min_length=1, max_length=32)
-
-
-class FormattedDelegateParams(DelegateSubgoalParams):
-	formatted_body: list[TextBlock] | None = Field(
-		default=None,
-		min_length=1,
-		max_length=40,
-		description='New rich-text body for one empty editor. Use a paragraph or one block per list item. '
-		'Each span has literal text and optional bold, italic, color (#RRGGBB), font_size_pt (points) '
-		'and font_family (one font name). Omit for ordinary fields.',
-	)
-
-
-class FormattedDelegateParamsSmart(FormattedDelegateParams, DelegateSubgoalParamsSmart):
-	pass
-
-
-class SourceBlock(JevModel):
-	kind: Literal['paragraph', 'bullet', 'number'] = 'paragraph'
-	quote: str | None = Field(
-		default=None,
-		min_length=1,
-		max_length=2000,
-		pattern=r'^[^\r\n]+$',
-		description='Entire verbatim passage from the user task without surrounding quotation marks. Checked against the task.',
-	)
-	text: str = Field(
-		default='',
-		max_length=2000,
-		pattern=r'^[^\r\n]*$',
-		description='Newly composed text only. Appended literally after quote if both are present.',
-	)
-	marks: list[TextSpan] = Field(
-		default_factory=list,
-		max_length=15,
-		description='Style only unique, non-overlapping substrings of this block. Combine all styles for the same substring.',
-	)
-
-
-class RichSourceDelegateParams(DelegateSubgoalParams):
-	inputs: str | None = Field(
-		default=None,
-		description='Omit when using source_body. Delegate ordinary fields separately using visible Label=value pairs.',
-	)
-	source_body: list[SourceBlock] | None = Field(
-		default=None,
-		min_length=1,
-		max_length=40,
-		description='Complete body of one empty rich editor. Use quote for prescribed text, text for additions. Omit inputs.',
-	)
-
-
-class RichSourceDelegateParamsSmart(RichSourceDelegateParams, DelegateSubgoalParamsSmart):
-	pass
-
-
-class ResolvedBodyParams(FormattedDelegateParamsSmart):
-	"""Internal reference for validating the rendered body independently of its styles."""
-
-	source_text: str
-
-
-class PasteBodyParams(JevModel):
-	index: int
-	text: str
-	clear: Literal[False] = False
-
-
 class SourceDelegateParams(DelegateSubgoalParams):
 	save_current: bool = Field(default=False, description='Save the current viewport as evidence before the next stage.')
 	read_across_scroll: bool = Field(
@@ -475,40 +367,6 @@ class SourceDelegateParams(DelegateSubgoalParams):
 
 
 class SourceDelegateParamsSmart(SourceDelegateParams, DelegateSubgoalParamsSmart):
-	pass
-
-
-class SourceProgressDelegateParams(SourceDelegateParams):
-	remaining_requirements: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(
-		default_factory=list,
-		description='Still-unverified requirements from the original task for this stage. Total text may not exceed 360 characters.',
-	)
-	evidence_ids: list[Annotated[str, Field(pattern=r'^p[1-9][0-9]*$', max_length=16)]] = Field(
-		default_factory=list,
-		max_length=4,
-		description='IDs of saved captures in this task. A reference does not establish that a requirement is met.',
-	)
-
-	@field_validator('remaining_requirements', 'evidence_ids', mode='before')
-	@classmethod
-	def _empty_progress_for_null(cls, value: Any) -> Any:
-		return [] if value is None else value
-
-	@field_validator('remaining_requirements')
-	@classmethod
-	def _remaining_requirements_total_length(cls, requirements: list[str]) -> list[str]:
-		max_length = 360
-		actual_length = sum(map(len, requirements))
-		if actual_length > max_length:
-			raise PydanticCustomError(
-				'requirements_total_length',
-				'Total requirement text has {actual_length} characters. The maximum is {max_length}.',
-				{'actual_length': actual_length, 'max_length': max_length},
-			)
-		return requirements
-
-
-class SourceProgressDelegateParamsSmart(SourceProgressDelegateParams, SourceDelegateParamsSmart):
 	pass
 
 

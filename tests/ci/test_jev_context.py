@@ -127,10 +127,10 @@ def test_changed_field_with_identical_viewport(tmp_path, reason, status, expecte
 	assert json.loads(path.read_text(encoding='utf8').splitlines()[-1])['mode'] == expected
 
 
-@pytest.mark.parametrize('pilot', ['D', 'exact', 'outline', 'AB'])
+@pytest.mark.parametrize('pilot', ['D', 'Source'])
 async def test_smart_jevs_hand_back_verified_changes_without_repeating_actions(httpserver, tmp_path, monkeypatch, pilot):
 	monkeypatch.setenv('JEV_COST_PILOT', pilot)
-	if pilot in ('outline', 'AB'):
+	if pilot == 'Source':
 		monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'off')
 	url = serve_page(
 		httpserver,
@@ -161,7 +161,7 @@ async def test_smart_jevs_hand_back_verified_changes_without_repeating_actions(h
 	before, after = (call.args[0] for call in predict.await_args_list)
 	assert before[0].text == after[0].text
 	assert before[1].text.count('<browser_state>') == 1 and before[1].text.count('</browser_state>') == 1
-	assert ('Interactive outline' in before[1].text) == (pilot in ('outline', 'AB'))
+	assert ('Interactive outline' in before[1].text) == (pilot == 'Source')
 	assert 'Do not write the final answer yourself' in before[0].text
 	assert history.final_result() == 'Selected'
 	assert 'Book 19' in before[1].text
@@ -232,10 +232,10 @@ async def test_smart_only_attaches_requested_stage_images_in_both_arms(httpserve
 
 
 @pytest.mark.parametrize(
-	'variant', ['exact', 'D', 'discarded', 'rollback', 'changed', 'retry', 'error', 'truncated', 'document', 'failed']
+	'variant', ['D', 'discarded', 'rollback', 'changed', 'retry', 'error', 'truncated', 'document', 'failed']
 )
 def test_reference_only_after_clean_zero_action_commit(tmp_path, monkeypatch, variant):
-	monkeypatch.setenv('JEV_COST_PILOT', 'D' if variant == 'D' else 'exact')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	context = PlannerContext()
 	trace = JevTrace(tmp_path / 'log', 'agent')
 	page = PageFrame('Current tab: 1234\n[7]<input value=2010 />', 'year 2010', DOC)
@@ -276,7 +276,7 @@ def test_reference_only_after_clean_zero_action_commit(tmp_path, monkeypatch, va
 	second = context.render('request', 'state', page, run=run, handback='receipt', captures=[], trace=trace, step=4)
 	current = second.split('<observation step="4">')[1]
 	assert 'receipt' in second
-	if variant in ('exact', 'D', 'discarded'):
+	if variant in ('D', 'discarded'):
 		assert (
 			'identical to full observation step 3' in current and page.browser_state not in current and second.startswith(first)
 		)
@@ -287,7 +287,7 @@ def test_reference_only_after_clean_zero_action_commit(tmp_path, monkeypatch, va
 def test_new_text_references_preserve_transient_duplicate_and_truncated_evidence(tmp_path, monkeypatch):
 	from browser_use.agent.jev.prompts import render_handback
 
-	monkeypatch.setenv('JEV_COST_PILOT', 'exact')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	context = PlannerContext()
 	fresh = 'This is newly visible unique information'
 	dup = 'This line appeared twice on the page'
@@ -322,9 +322,8 @@ def test_new_text_references_preserve_transient_duplicate_and_truncated_evidence
 	assert run.handback and run.handback.new_text == lines
 
 
-@pytest.mark.parametrize('pilot', ['outline', 'AB'])
-def test_outline_uses_same_dom_without_changing_bindings(monkeypatch, tmp_path, pilot):
-	monkeypatch.setenv('JEV_COST_PILOT', pilot)
+def test_outline_uses_same_dom_without_changing_bindings(monkeypatch, tmp_path):
+	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
 	from browser_use.agent.jev.snapshot import planner_outline
 	from browser_use.dom.views import EnhancedAXNode, EnhancedAXProperty, SerializedDOMState, SimplifiedNode
 	from tests.ci.test_jev_dom_perception import _make_node

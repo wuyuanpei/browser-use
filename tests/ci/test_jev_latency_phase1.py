@@ -138,29 +138,23 @@ def test_latency_optimized_updates_preset():
 	assert default_iso.mode == 'isolated'
 	assert default_iso.reuse_state_after_delegate is True
 	assert default_iso.prune_planner_dom_attributes is True
-	assert default_iso.dedup_planner_viewport is False
 	assert default_iso.compact_planner_output is True
 	assert default_iso.planner_max_tokens == 2048
-	assert default_iso.trim_answer_dom is False
 	assert default_iso.record_latency_metrics is True
 
 	iso = JevSettings(**JevSettings.latency_optimized_updates())
 	assert iso.mode == 'isolated'
 	assert iso.reuse_state_after_delegate is True
 	assert iso.prune_planner_dom_attributes is True
-	assert iso.dedup_planner_viewport is False
 	assert iso.compact_planner_output is True
 	assert iso.planner_max_tokens == 2048
-	assert iso.trim_answer_dom is False
 	assert iso.record_latency_metrics is True
 
 	off_iso = JevSettings(**JevSettings.latency_off_updates())
 	assert off_iso.reuse_state_after_delegate is False
 	assert off_iso.prune_planner_dom_attributes is False
-	assert off_iso.dedup_planner_viewport is False
 	assert off_iso.compact_planner_output is False
 	assert off_iso.planner_max_tokens is None
-	assert off_iso.trim_answer_dom is False
 	assert off_iso.record_latency_metrics is False
 
 
@@ -386,37 +380,13 @@ async def test_reuse_state_after_delegate_hit_drift_and_deferred_screenshot(tmp_
 	assert reused_events[2]['hit'] is True and reused_events[2]['deferred_screenshot'] is True
 
 
-def test_dedup_planner_viewport_skips_when_dom_present_and_keeps_on_error(tmp_path: Path):
-	settings = JevSettings(
-		mode='collaborative',
-		jev_api_key='test-key',
-		dedup_planner_viewport=True,
-		trace_path=tmp_path / 'trace.jsonl',
-		capture_dir=tmp_path / 'captures',
-	)
-	agent = Agent(task='Dedup test', llm=create_mock_llm([]), jev=settings)
-	assert agent._jev is not None
-	executor = agent._jev
-
-	# Valid DOM -> omits redundant viewport message
-	executor._routed_observation = _make_summary(state_error=None)
-	routed = executor._planner(('https://example.com/form', 'Form page visible text'))
-	assert not any('Current viewport from the same page observation' in m.text for m in routed.context_messages)
-
-	# state_error present -> keeps viewport fallback
-	executor._routed_observation = _make_summary(state_error='Snapshot failed')
-	routed_err = executor._planner(('https://example.com/form', 'Form page visible text'))
-	assert any('Current viewport from the same page observation' in m.text for m in routed_err.context_messages)
-
-
 @pytest.mark.parametrize('context_mode', ['legacy', 'aligned'])
-async def test_trim_answer_dom_omits_duplicate_dom_when_evidence_present(tmp_path: Path, context_mode, monkeypatch):
+async def test_answer_payload_keeps_final_browser_observation_and_provenance(tmp_path: Path, context_mode, monkeypatch):
 	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	settings = JevSettings(
 		context_mode=context_mode,
 		mode='isolated',
 		jev_api_key='test-key',
-		trim_answer_dom=True,
 		trace_path=tmp_path / 'trace.jsonl',
 		capture_dir=tmp_path / 'captures',
 	)
@@ -476,9 +446,9 @@ async def test_trim_answer_dom_omits_duplicate_dom_when_evidence_present(tmp_pat
 		await executor.finalize_if_done(agent)
 
 	assert len(captured_payloads) == 1
-	assert 'final_browser_observation' not in captured_payloads[0]
+	assert 'final_browser_observation' in captured_payloads[0]
+	assert 'Open product' in captured_payloads[0]['final_browser_observation']['dom_text']
 	assert captured_payloads[0]['last_page']['text'] == 'Visible summary text'
-	# Local DOM provenance for evaluators must still be recorded even when answer payload omits it.
 	assert executor.final_browser_observation is not None
 	assert executor.final_browser_observation.url == 'https://example.com/form'
 	assert executor.final_browser_observation.target_id == 'target-1'
@@ -600,41 +570,6 @@ async def test_planner_max_tokens_preserves_monkeypatches_and_does_not_mutate_ca
 	assert wrapper_calls == 1
 	assert seen_max_tokens == [2048]
 	assert wrapped_llm.max_tokens is None
-
-
-def test_dedup_planner_viewport_keeps_fallback_on_empty_rendered_dom_and_changed_page(tmp_path: Path):
-	settings = JevSettings(
-		mode='collaborative',
-		jev_api_key='test-key',
-		dedup_planner_viewport=True,
-		trace_path=tmp_path / 'trace.jsonl',
-		capture_dir=tmp_path / 'captures',
-	)
-	agent = Agent(task='Dedup edge cases', llm=create_mock_llm([]), jev=settings)
-	assert agent._jev is not None
-	executor = agent._jev
-
-	# Non-None _root that serializes to empty string -> must keep viewport fallback
-	canvas_node = _make_node(node_id=10, tag_name='canvas')
-	body_node = _make_node(node_id=11, tag_name='body', children=[canvas_node])
-	empty_root = SimplifiedNode(
-		original_node=body_node,
-		children=[SimplifiedNode(original_node=canvas_node, children=[], should_display=True, is_interactive=False)],
-		should_display=True,
-		is_interactive=False,
-	)
-	empty_dom = SerializedDOMState(_root=empty_root, selector_map={})
-	assert empty_dom.llm_representation() == ''
-	executor._routed_observation = _make_summary(dom_state=empty_dom)
-	routed_empty = executor._planner(('https://example.com/form', 'Canvas visible text'))
-	assert any('Current viewport from the same page observation' in m.text for m in routed_empty.context_messages)
-
-	# Page changed after routing (e.g. confidence recheck observation_changed) -> must keep new viewport
-	executor._routed_observation = _make_summary(url='https://example.com/a', text='Old page text')
-	routed_changed = executor._planner(('https://example.com/b', 'New page text after change'))
-	assert any(
-		'https://example.com/b' in m.text and 'New page text after change' in m.text for m in routed_changed.context_messages
-	)
 
 
 async def test_reuse_state_falls_back_on_deferred_screenshot_error_and_tabs_changed(tmp_path: Path):

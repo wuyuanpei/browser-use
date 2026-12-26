@@ -358,7 +358,7 @@ class SkillRuntime:
 		refs = run.skill_refs
 		if refs == []:
 			return {}
-		rich = bool(getattr(run.params, 'formatted_body', None)) or any(c.rich_text for c in obs.candidates.get('TYPE_TEXT', []))
+		rich = any(c.rich_text for c in obs.candidates.get('TYPE_TEXT', []))
 		if refs is None:
 			refs = [
 				ref

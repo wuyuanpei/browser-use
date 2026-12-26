@@ -1,7 +1,6 @@
 """Wave-3 tests: aligned+legacy planner views, static SystemPrompt, observed_effect denoising, and compact Answer DOM."""
 
 import json
-import re
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock
@@ -31,7 +30,7 @@ from tests.ci.conftest import create_mock_llm
 from tests.ci.jev_support import FakeJev, serve_page
 from tests.ci.jev_support import jev_browser as _jev_browser  # noqa: F401
 from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
-from tests.ci.test_jev_agent_integration import finish, make_agent, planner_action, subgoal
+from tests.ci.test_jev_agent_integration import finish, make_agent, subgoal
 from tests.ci.test_jev_dom_perception import _make_node as _make_dom_node
 from tests.ci.test_jev_latency_phase1 import _make_node, _make_summary
 
@@ -66,7 +65,6 @@ async def test_aligned_mode_coexists_with_planner_options_and_applies_purify_cal
 			if (row := json.loads(line))['event'] == 'run_config'
 		)
 		assert run_cfg['planner_options'] == vars(ex.planner_options)
-		assert run_cfg['compact_answer_dom'] is False
 
 		# Build a DOM containing decorative <svg>, autocomplete=off noise, and a fieldset group
 		# to confirm aligned mode receives purified DOM + real component relations through route().
@@ -687,72 +685,6 @@ async def test_legacy_planner_handback_includes_observed_effect_without_pollutin
 	# on_new_task clears legacy _effects and _handback_message cleanly too.
 	agent._jev.on_new_task()
 	assert agent._jev._effects == {} and agent._jev._effect_basis is None and agent._jev._handback_message is None
-
-
-async def test_compact_answer_dom_preserves_form_values_and_raw_offline_provenance(
-	jev_browser, httpserver, tmp_path, monkeypatch
-):
-	monkeypatch.delenv('JEV_FINISH_ANSWER', raising=False)
-	long_href = 'https://example.test/help/advanced-search/documentation?section=queries&version=2026&lang=zh-CN&ref=' + (
-		'x' * 40
-	)
-	assert len(long_href) > 120
-	url = serve_page(
-		httpserver,
-		'/single-screen-scholar',
-		f"""
-		<div class="outer-wrapper"><div class="inner-wrapper">
-			<label>包含全部检索词</label>
-			<input id="advanced-search-all" type="text" value="浏览器操控" />
-		</div></div>
-		<div class="outer-wrapper"><div class="inner-wrapper">
-			<label>开始年份</label>
-			<input id="advanced-search-year-start" type="text" value="2010" />
-		</div></div>
-		<div class="outer-wrapper">
-			<input id="lang-zh" type="radio" name="lang" checked /><span>中文</span>
-			<a id="help-link" href="{long_href}">检索帮助</a>
-		</div>
-		""",
-	)
-	captured_payloads: list[dict] = []
-
-	async def capture_answer(payload, **_kwargs):
-		captured_payloads.append(payload)
-		return 'Form verified.'
-
-	agent = make_agent(
-		f'Open {url} and confirm filled values.',
-		[planner_action('finish', success=True, reason='Verified filled form.')],
-		JevSettings(
-			context_mode='legacy',
-			screenshot_policy='off',
-			compact_answer_dom=True,
-			jev_base_url=httpserver.url_for('/'),
-			jev_api_key='local',
-			trace_path=tmp_path / 'trace.jsonl',
-		),
-		browser_session=jev_browser,
-	)
-	ex = agent._jev
-	assert ex is not None and ex.compact_answer_dom is True
-	monkeypatch.setattr(ex.helpers, 'answer', capture_answer)
-
-	history = await agent.run(max_steps=4)
-	assert history.is_successful()
-	assert len(captured_payloads) == 1
-	online_dom = captured_payloads[0]['final_browser_observation']['dom_text']
-	assert ex.final_browser_observation is not None
-	assert ex.final_browser_observation.captured_at is not None
-	offline_dom = ex.final_browser_observation.dom_text
-
-	# Offline provenance keeps raw DOM; online DOM preserves all form values, states, and full href when requested.
-	assert re.search(r'\[\d+\]<input[^>]*id=advanced-search-all', offline_dom) is not None
-	assert '/>' in offline_dom
-	assert 'value=浏览器操控' in online_dom
-	assert 'value=2010' in online_dom
-	assert 'checked=true' in online_dom
-	assert '检索帮助' in online_dom
 
 
 async def test_aligned_d_pilot_no_two_turn_document_changed_contagion_and_dedups_handback_objective(tmp_path, monkeypatch):

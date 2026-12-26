@@ -1,7 +1,6 @@
 import json
 from typing import Any, Literal
 
-from browser_use.agent.jev.decision import input_readback
 from browser_use.agent.jev.planner_options import REVIEW_RULE
 from browser_use.agent.jev.views import DEFAULT_SCREENSHOT_REASON, SubgoalRun
 
@@ -201,7 +200,6 @@ def render_handback(
 	effects: dict[int, dict[str, Any]] | None = None,
 	include_new_text_on_done: bool | None = None,
 	reminders: list[str] | None = None,
-	execution_feedback: bool = False,
 	review_in_prompt: bool = False,
 ) -> str:
 	handback = run.handback
@@ -243,25 +241,6 @@ def render_handback(
 				if detail:
 					result += ' observed=' + json.dumps(detail, ensure_ascii=False, separators=(',', ':'))
 		lines.append(f'{i}. {action.operation}{label}{value} -> {result}')
-	if execution_feedback:
-		writes = [(i, action) for i, action in enumerate(actions, 1) if action.operation == 'TYPE_TEXT']
-		readbacks = [input_readback(action, (effects or {}).get(action.n, {})) for _, action in writes]
-		lines.extend(('<execution_feedback>', f'Typing/paste actions dispatched: {len(readbacks)}.'))
-		if readbacks:
-			lines.append(
-				f'Readback matched: {readbacks.count("matched")}, did not match: {readbacks.count("not_matched")}, '
-				f'unknown: {readbacks.count("unknown")}.'
-			)
-			lines.append('Recent typing/paste results by action number above')
-			for (number, action), readback in zip(writes[-4:], readbacks[-4:], strict=True):
-				lines.append(f'#{number} readback={readback} status={action.status}')
-			lines.append('Each readback applies only to the field targeted by that action and can include existing text.')
-		if writes or any(a.operation == 'CLICK' for a in actions):
-			lines.append(
-				'Verify the editor content and structure before completing or retrying an edit. '
-				'Clicks and page changes alone do not confirm that link, table, or text edits took effect.'
-			)
-		lines.append('</execution_feedback>')
 	if screenshot_policy != 'off':
 		count = f'{run.vision_decisions} of {run.decisions} System1 decisions in this subgoal used the viewport image'
 		if vision_disabled_status is not None:

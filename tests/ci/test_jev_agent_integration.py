@@ -492,8 +492,11 @@ async def test_planner_repairs_malformed_deepseek_output(httpserver, tmp_path, m
 	request = create.await_args
 	assert request is not None
 	messages = json.dumps(request.kwargs['messages'])
-	expected_diagnostic = 'review_note_placeholder' if 'review_note_placeholder' in invalid else 'Invalid JSON'
-	assert expected_diagnostic in messages
+	if 'review_note_placeholder' in invalid:
+		assert 'action.0.delegate_subgoal: extra_forbidden' in messages
+		assert 'review_note_placeholder' not in messages
+	else:
+		assert 'Invalid JSON' in messages
 	assert history.is_done() and history.is_successful() is recover
 	assert not any('delegate_subgoal' in action for action in history.model_actions())
 

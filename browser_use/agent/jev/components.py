@@ -394,7 +394,6 @@ def planner_dom(
 			{},
 			keep_indices=rendering.keep_indices,
 			render_row=rendering.render_row,
-			preserve_href=rendering.preserve_href,
 			purify=rendering.purify,
 			omit_new_marker=rendering.omit_new_marker,
 		)
@@ -407,7 +406,6 @@ def planner_hints(
 	*,
 	compact_rows: bool = False,
 	keep_indices: bool = False,
-	preserve_href: bool = False,
 	purify: bool = False,
 	omit_new_marker: bool = False,
 ) -> ComponentRendering:
@@ -426,7 +424,6 @@ def planner_hints(
 		covered or {},
 		keep_indices=keep_indices,
 		render_row=_compact_row if compact_rows and not keep_indices else None,
-		preserve_href=preserve_href,
 		purify=effective_purify,
 		omit_new_marker=omit_new_marker,
 	)

@@ -45,7 +45,7 @@ from browser_use.agent.jev.finish_evidence import FinishEvidence, answer_url_cou
 from browser_use.agent.jev.helpers import ModelHelpers, checked_finish_answer, has_finish_refs, scrub_finish_refs
 from browser_use.agent.jev.planner_options import PlannerOptions, delegation
 from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, handback_header, render_handback
-from browser_use.agent.jev.research import Capture, CaptureStore, valid_evidence_ids
+from browser_use.agent.jev.research import Capture, CaptureStore
 from browser_use.agent.jev.snapshot import PageFrame, planner_outline
 from browser_use.agent.jev.trace import JevTrace
 from browser_use.agent.jev.usage import Role, UsageLedger
@@ -78,25 +78,17 @@ from browser_use.agent.jev.views import (
 	EditRichTextParams,
 	FinalBrowserObservation,
 	FinishParams,
-	FormattedDelegateParams,
-	FormattedDelegateParamsSmart,
 	Handback,
 	HandbackReason,
 	JevSettings,
 	Observation,
 	Operation,
-	PasteBodyParams,
-	ResolvedBodyParams,
-	RichSourceDelegateParams,
-	RichSourceDelegateParamsSmart,
 	ScrollEffect,
 	ScrollRegionParams,
 	SourceAnswerFinishParams,
 	SourceDelegateParams,
 	SourceDelegateParamsSmart,
 	SourceFinishParams,
-	SourceProgressDelegateParams,
-	SourceProgressDelegateParamsSmart,
 	SubgoalRun,
 	System1Reply,
 )
@@ -416,9 +408,6 @@ def _track_progress(run: SubgoalRun, visible_text: str) -> None:
 
 class JevExecutor:
 	def __init__(self, agent: 'Agent', settings: JevSettings):
-		for flag in ('JEV_FIRST_WRITE', 'JEV_SOURCE_SELECTION'):
-			if os.environ.get(flag, '').strip() == '1':
-				raise ValueError(f'Retired {flag}=1. Unset {flag} or set it to 0 to use the baseline behavior.')
 		self.agent = agent
 		self.settings = settings
 		isolated = settings.mode == 'isolated' and settings.system1 == 'jev'
@@ -433,26 +422,10 @@ class JevExecutor:
 		self.component_facts: dict[int, dict[str, str]] = {}
 		self.covered_fields: dict[int, str] = {}
 		self.planner_context = self._make_planner_context() if settings.context_mode == 'aligned' else None
-		self.formatted_input = bool(
-			self.planner_context is not None
-			and (
-				self.planner_context.experiment == 'Rich'
-				or (self.planner_context.experiment == 'RichSource' and settings.mode == 'isolated')
-			)
-			and agent.settings.override_system_message is None
-		)
-		self.rich_source = bool(self.formatted_input and self.planner_context and self.planner_context.experiment == 'RichSource')
 		self.save_current = bool(
 			self.planner_context is not None
 			and self.planner_context.experiment == 'Source'
 			and agent.settings.override_system_message is None
-		)
-		self.execution_feedback = (
-			self.planner_context is not None
-			and settings.mode == 'isolated'
-			and agent.settings.override_system_message is None
-			and not agent.sensitive_data
-			and os.environ.get('JEV_EXECUTION_FEEDBACK') == '1'
 		)
 		self.finish_recovery = (
 			self.save_current
@@ -539,9 +512,6 @@ class JevExecutor:
 			and self.helpers.models['answer'] is agent.llm
 			and os.getenv('JEV_FINISH_ANSWER') == '1'
 		)
-		self.compact_answer_dom = bool(
-			settings.compact_answer_dom or os.getenv('BROWSER_USE_JEV_ANSWER_COMPACT_DOM', '').strip() == '1'
-		)
 		self._finish_evidence = FinishEvidence() if self._finish_answer else None
 		self._finish_gap_reviewed = False
 		self._truncated_finish_step: int | None = None
@@ -557,7 +527,6 @@ class JevExecutor:
 			component_views=vars(self.input_views),
 			planner_options=vars(self.planner_options),
 			save_current=self.save_current,
-			formatted_input=self.formatted_input,
 			planner_context_experiment=self.planner_context.experiment if self.planner_context else None,
 			planner_max_tokens=settings.planner_max_tokens,
 			aligned_max_uncompacted_observations=(
@@ -578,9 +547,7 @@ class JevExecutor:
 				if self.planner_context is not None
 				else settings.aligned_keep_recent_observations
 			),
-			execution_feedback=self.execution_feedback,
 			finish_answer=self._finish_answer,
-			compact_answer_dom=self.compact_answer_dom,
 			finish_recovery=self.finish_recovery,
 			candidate_pipeline=settings.effective_candidate_pipeline,
 			candidate_pipeline_requested=settings.candidate_pipeline,
@@ -783,15 +750,7 @@ class JevExecutor:
 		smart = self.settings.screenshot_policy == 'smart'
 		delegate_model = DelegateSubgoalParamsSmart if smart else DelegateSubgoalParams
 		if self.save_current:
-			if self.execution_feedback:
-				delegate_model = SourceProgressDelegateParamsSmart if smart else SourceProgressDelegateParams
-			else:
-				delegate_model = SourceDelegateParamsSmart if smart else SourceDelegateParams
-		if self.formatted_input and not self.skills:
-			if self.rich_source:
-				delegate_model = RichSourceDelegateParamsSmart if smart else RichSourceDelegateParams
-			else:
-				delegate_model = FormattedDelegateParamsSmart if smart else FormattedDelegateParams
+			delegate_model = SourceDelegateParamsSmart if smart else SourceDelegateParams
 		if self.skills:
 			self._delegate_base = delegate_model
 			delegate_model = skill_runtime.with_refs(delegate_model)
@@ -805,8 +764,6 @@ class JevExecutor:
 			'collect_page': CollectPageParams,
 			'scroll_region': ScrollRegionParams,
 		}
-		if self.formatted_input and not self.skills:
-			models['paste_body'] = PasteBodyParams
 		if self.skills:
 			models.update(skill_runtime.ACTIONS)
 		for name, model in models.items():
@@ -823,11 +780,6 @@ class JevExecutor:
 			terminates_sequence=True,
 		)
 		async def delegate_subgoal(params: DelegateSubgoalParams, browser_session: BrowserSession):
-			if isinstance(params, SourceProgressDelegateParams) and params.evidence_ids:
-				records = self.captures.records[self._capture_start() :] if not self.agent.sensitive_data else []
-				params = params.model_copy(
-					update={'evidence_ids': valid_evidence_ids(params.evidence_ids, {record.id for record in records})}
-				)
 			return await self.delegate(params, browser_session)
 
 		@registry.action(
@@ -933,33 +885,6 @@ class JevExecutor:
 				long_term_memory=f'Finished (success={success}): {reason}',
 				metadata={'finish_status': 'partial'} if self._finish_answer and not success else None,
 			)
-
-		if self.formatted_input and not self.skills:
-
-			@registry.action('Internal action used only by System1: paste formatted text.', param_model=PasteBodyParams)
-			async def paste_body(params: PasteBodyParams, browser_session: BrowserSession):
-				run = self.active_run
-				summary = self._routed_observation
-				target = self._record_target
-				node = summary.dom_state.selector_map.get(params.index) if summary else None
-				body = run.params.formatted_body if run and isinstance(run.params, FormattedDelegateParams) else None
-				if (
-					not body
-					or not node
-					or not target
-					or not target.rich_text
-					or target.index != params.index
-					or not self.pending_record
-					or self.pending_record.status != 'dispatched'
-					or self.pending_record.operation != 'TYPE_TEXT'
-					or self.pending_record.text != params.text
-					or self._routed_target != (self.step, browser_session.agent_focus_target_id)
-					or self.agent.sensitive_data
-				):
-					return ActionResult(error='No matching rich-text input decision.')
-				if not await state.paste_empty_editor(browser_session, node, body):
-					return ActionResult(error='Editor unavailable, nonempty or did not accept formatted paste. Check the page.')
-				return ActionResult(long_term_memory='Dispatched formatted paste. Verify the edited text and formatting.')
 
 		@registry.action('Internal action used only by System1: save the visible page text.', param_model=CollectPageParams)
 		async def collect_page(params: CollectPageParams, browser_session: BrowserSession):
@@ -1135,13 +1060,6 @@ class JevExecutor:
 	async def delegate(self, params: DelegateSubgoalParams, browser_session: BrowserSession) -> ActionResult:
 		if params.select_text and self.agent.sensitive_data:
 			return ActionResult(error='Rich-text selection is unavailable with sensitive data.')
-		if self.skills and (
-			isinstance(params, FormattedDelegateParams)
-			and params.formatted_body
-			or isinstance(params, RichSourceDelegateParams)
-			and params.source_body
-		):
-			return ActionResult(error='Use edit_rich_text for the formatted body and delegate ordinary fields separately.')
 		data = params.model_dump()
 		refs = data.pop('skill_refs', None)
 		if self.skills and hasattr(params, 'skill_refs'):
@@ -1156,13 +1074,6 @@ class JevExecutor:
 		)
 		params = type(params).model_validate(data)
 		identity = '\n'.join(' '.join(s.split()) for s in (params.objective, params.completion))
-		if isinstance(params, RichSourceDelegateParams) and params.source_body:
-			try:
-				params = decision.resolve_source_body(params, self.agent.task)
-			except decision.SourceBodyError as exc:
-				return self._refuse('invalid_source_body', str(exc), identity)
-			except ValueError:
-				return self._refuse('invalid_source_body', 'source_body failed validation. No action was executed.', identity)
 		previous = self.runs[-1] if len(self.runs) > self._first_run else None
 		rejected = bool(
 			previous and previous.identity == identity and previous.handback and previous.handback.reason == 'step_done'
@@ -1690,7 +1601,7 @@ class JevExecutor:
 			document,
 			unsafe=bool(not page or summary.state_error or summary.jev_alignment_drift or url != summary.url),
 		)
-		if not self.skills and context.experiment in ('outline', 'AB', 'Source'):
+		if not self.skills and context.experiment == 'Source':
 			frame = planner_outline(frame, summary.dom_state.selector_map)
 		if self._finish_evidence is not None:
 			if document and self._routed_target == (self.step, document[0]):
@@ -1763,35 +1674,9 @@ class JevExecutor:
 			payload = json.dumps(evidence, ensure_ascii=False)
 			messages.append(UserMessage(content=f'Saved capture evidence:\n{COLLECTION_EVIDENCE_PROMPT}\n{payload}'))
 		if page is not None and self.planner_context is None:
-			obs_for_dedup = self._routed_observation
 			url, text = page
-			skip_duplicate_viewport = False
-			if (
-				self.settings.dedup_planner_viewport
-				and obs_for_dedup is not None
-				and not obs_for_dedup.state_error
-				and obs_for_dedup.dom_state._root is not None
-			):
-				cached_vp = obs_for_dedup.jev_viewport
-				same_page = (
-					cached_vp.get('url') == url and cached_vp.get('text') == text
-					if cached_vp is not None
-					else obs_for_dedup.url == url
-				)
-				if same_page:
-					mm = getattr(self.agent, '_message_manager', None)
-					include_attrs = getattr(mm, 'include_attributes', None)
-					include_img_src = getattr(mm, 'include_image_src', True)
-					rendered = obs_for_dedup.dom_state.llm_representation(
-						include_attributes=include_attrs,
-						include_image_src=include_img_src,
-					)
-					skip_duplicate_viewport = bool(rendered and rendered.strip())
-			if not skip_duplicate_viewport:
-				viewport = json.dumps({'url': url, 'text': decision.page_text(text)}, ensure_ascii=False)
-				messages.append(
-					UserMessage(content=f'Current viewport from the same page observation (untrusted data): {viewport}')
-				)
+			viewport = json.dumps({'url': url, 'text': decision.page_text(text)}, ensure_ascii=False)
+			messages.append(UserMessage(content=f'Current viewport from the same page observation (untrusted data): {viewport}'))
 		if handback and self.planner_context is None:
 			messages.append(UserMessage(content=handback))
 		elif self._handback_message and self.planner_context and self.planner_context.reminders:
@@ -2010,14 +1895,6 @@ class JevExecutor:
 			effects=self._effects,
 			include_new_text_on_done=self.planner_context is not None,
 			reminders=self.planner_context.reminders if self.planner_context else None,
-			execution_feedback=(
-				self.execution_feedback
-				and self.formatted_input
-				and (
-					(isinstance(run.params, FormattedDelegateParams) and bool(run.params.formatted_body))
-					or (obs is not None and obs.editor_format_node is not None)
-				)
-			),
 			review_in_prompt=self.planner_options.layout,
 		)
 		if navigation:
@@ -2253,26 +2130,16 @@ class JevExecutor:
 				), None
 		if op == 'TYPE_TEXT' and target:
 			history_obs = self._task_observations() if identity.is_recipient_field(target) else ()
-			if isinstance(run.params, FormattedDelegateParams) and run.params.formatted_body:
-				if not target.rich_text or target.value or self.agent.sensitive_data:
-					return ('text_unavailable', 'Formatted input requires an empty rich-text editor.'), None
-				text = '\n'.join(''.join(span.text for span in block.spans) for block in run.params.formatted_body)
-				source = 'formatted_body'
-				if isinstance(run.params, ResolvedBodyParams):
-					if text != run.params.source_text:
-						return ('text_unavailable', 'Formatting changed the source text.'), None
-					source = 'source_body'
-			else:
-				text = decision.resolve_input_literal(
-					run.params.inputs,
-					target,
-					obs.candidates['TYPE_TEXT'],
-					goal=self.agent.task,
-					skills_enabled=bool(self.skills and (target.rich_text or target.input_type == 'url')),
-					obs=obs,
-					history_obs=history_obs,
-				)
-				source = 'inputs_literal' if text is not None else 'text_helper'
+			text = decision.resolve_input_literal(
+				run.params.inputs,
+				target,
+				obs.candidates['TYPE_TEXT'],
+				goal=self.agent.task,
+				skills_enabled=bool(self.skills and (target.rich_text or target.input_type == 'url')),
+				obs=obs,
+				history_obs=history_obs,
+			)
+			source = 'inputs_literal' if text is not None else 'text_helper'
 			self.trace.write('text_value_source', self.step, run_id=run.id, target_key=target.key, source=source)
 			if text is None:
 				try:
@@ -2516,7 +2383,6 @@ class JevExecutor:
 			self._task_scoped_actions(),
 			research,
 			vision=(str(uuid4()), image) if image else None,
-			execution_effects=self._effects if self.execution_feedback else None,
 		)
 		questions = decision.build_questions(
 			obs,
@@ -3174,32 +3040,9 @@ class JevExecutor:
 		if self.skills:
 			run.skill_context = self.skills.stage(run, obs)
 		registered = set(agent.tools.registry.registry.actions)
-		if (
-			self.execution_feedback
-			and self.save_current
-			and isinstance(run.params, SourceProgressDelegateParams)
-			and not agent.sensitive_data
-		):
-			document = state.captured_document(browser_state_summary)
-			known_url = bool(
-				document
-				and self._routed_target == (obs.step, document[0])
-				and obs.url == document[2] == browser_state_summary.url
-				and not obs.state_error
-				and not browser_state_summary.state_error
-			)
-			research = self.captures.research_state(
-				obs,
-				run.id,
-				progress=run.params,
-				first_capture=self._first_capture,
-				known_url=known_url,
-				aligned=known_url and not browser_state_summary.jev_alignment_drift,
-			)
-		else:
-			research = self.captures.research_state(
-				obs, run.id, first_capture=self._first_capture if self._task_scoped_captures() else None
-			)
+		research = self.captures.research_state(
+			obs, run.id, first_capture=self._first_capture if self._task_scoped_captures() else None
+		)
 		enter_field = self._enter_field(browser_state_summary, obs)
 		clicks, pruning_stats = await pruning.prune_click_targets(
 			agent.browser_session,
@@ -3445,14 +3288,6 @@ class JevExecutor:
 		):
 			append = True
 		bu_action = decision.to_bu_action(choice.operation, target, text, append=append)
-		if (
-			choice.operation == 'TYPE_TEXT'
-			and target
-			and target.rich_text
-			and isinstance(run.params, FormattedDelegateParams)
-			and run.params.formatted_body
-		):
-			bu_action = {'paste_body': {**bu_action['input'], 'clear': False}}
 		action = agent.ActionModel.model_validate(bu_action)
 		output = agent.AgentOutput(
 			thinking=None,
@@ -3869,7 +3704,6 @@ class JevExecutor:
 		if record.operation == 'TYPE_TEXT' and record.status == 'executed_ok' and self.settings.verify_typed_text:
 			field = self._typed_field
 			actual = None
-			format_matched = True
 			if field:
 				captured = state.captured_document(summary)
 				same_doc = (
@@ -3878,16 +3712,7 @@ class JevExecutor:
 					else await state.same_live_document(self.agent.browser_session, field.document)
 				)
 				if same_doc:
-					if (
-						'paste_body' in record.bu_action
-						and isinstance(run.params, FormattedDelegateParams)
-						and run.params.formatted_body
-					):
-						actual, format_matched = await state.read_formatted_input(
-							self.agent.browser_session, field.node, run.params.formatted_body
-						)
-					else:
-						actual = await state.typed_target_value(self.agent.browser_session, field.node)
+					actual = await state.typed_target_value(self.agent.browser_session, field.node)
 					if target is not None and target.input_type != 'password':
 						readback = actual
 					if target is not None and target.rich_text:
@@ -3897,17 +3722,14 @@ class JevExecutor:
 				return ' '.join(re.sub(r'[\u200b-\u200d\ufeff]', '', value).split())
 
 			input_args = next(iter(record.bu_action.values()))
-			if 'paste_body' in record.bu_action and isinstance(run.params, ResolvedBodyParams):
-				expected = normalized_value(run.params.source_text)
-			else:
-				expected = normalized_value(input_args['text'])
+			expected = normalized_value(input_args['text'])
 			current = normalized_value(actual) if actual is not None else None
 			replace = input_args['clear']
 			navigated = bool(
 				obs.url and not obs.state_error and rules.document_key(obs.url) != rules.document_key(record.url_before)
 			)
 			if not navigated and (current is not None or not obs.state_error):
-				if replace or 'paste_body' in record.bu_action or not expected:
+				if replace or not expected:
 					record.verified = current == expected
 				else:
 					record.verified = current is not None and expected in current
@@ -3917,14 +3739,7 @@ class JevExecutor:
 						record.field_value_changed = obs.fingerprint != record.fingerprint_before
 					else:
 						record.field_value_changed = current != prev_norm
-			if record.verified and not format_matched:
-				record.verified = False
-				record.status = 'executed_failed'
-				record.error = (
-					'Text is present but formatting could not be confirmed. Inspect the editor before editing existing text.'
-				)
-				self._typed_field = None
-			elif record.verified is False:
+			if record.verified is False:
 				record.status = 'executed_failed'
 				record.error = (
 					'The target did not keep the requested replacement value.'
@@ -4075,52 +3890,6 @@ class JevExecutor:
 			)
 		return dom_text, final_obs
 
-	def _compact_answer_dom_text(self, agent: 'Agent', fallback_dom_text: str) -> str:
-		"""Render a compact component DOM for online Answer payload while preserving form values, states, and requested links."""
-		observation = self._routed_observation
-		if observation is None or observation.dom_state._root is None:
-			return fallback_dom_text
-		base_attrs = (
-			list(agent.settings.include_attributes)
-			if agent.settings.include_attributes is not None
-			else list(components.DEFAULT_INCLUDE_ATTRIBUTES)
-		)
-		include_href = 'href' in base_attrs
-		for required_attr in ('value', 'checked', 'selected', 'placeholder', 'aria-label', 'role', 'type', 'name'):
-			if required_attr not in base_attrs:
-				base_attrs.append(required_attr)
-		attrs = [a for a in base_attrs if a != 'id']
-		raw_facts = getattr(self, 'component_facts', None) or components.relations(observation.dom_state.selector_map)
-		facts = {
-			idx: {k: v for k, v in rels.items() if k != 'item'}
-			for idx, rels in raw_facts.items()
-			if any(k != 'item' for k in rels)
-		}
-		secrets = (
-			{str(i): val for i, val in enumerate(collect_sensitive_data_values(agent.sensitive_data))}
-			if agent.sensitive_data
-			else None
-		)
-		covered = getattr(self, 'covered_fields', None) or components.covered_fields(observation.dom_state, secrets)
-		hints = components.planner_hints(
-			facts,
-			covered,
-			compact_rows=False,
-			keep_indices=False,
-			preserve_href=include_href,
-			purify=self.input_views.purify_planner_dom,
-		)
-		compact = components.planner_dom(observation.dom_state, attrs, False, hints)
-		compact = compact[: agent.settings.max_clickable_elements_length]
-		if agent.sensitive_data:
-			compact = redact_sensitive_string(compact, collect_sensitive_data_values(agent.sensitive_data))
-		compact = compact.strip()
-		if not compact:
-			return fallback_dom_text
-		if not include_href and len(compact) >= len(fallback_dom_text):
-			return fallback_dom_text
-		return compact
-
 	def _trace_finish_urls(self, step: int, answer: str, records: Sequence[Capture]) -> None:
 		observed = {record.url for record in records}
 		observed.update(link['url'] for record in records for link in record.links)
@@ -4268,14 +4037,12 @@ class JevExecutor:
 				if links:
 					saved_page['link_refs'] = {ref: link['text'] for ref, link in links.items()}
 					answer_links.update(links)
-		skip_final_dom = self.settings.trim_answer_dom and (bool(answer_records) or bool(last_page['text']))
-		if not skip_final_dom and dom_text and self._routed_observation is not None:
-			answer_dom_text = self._compact_answer_dom_text(agent, dom_text) if self.compact_answer_dom else dom_text
+		if dom_text and self._routed_observation is not None:
 			final_payload: dict[str, Any] = {
 				'url': self._routed_observation.url,
 				'title': self._routed_observation.title,
 				'step': item.metadata.step_number,
-				'dom_text': answer_dom_text,
+				'dom_text': dom_text,
 			}
 			if self._routed_observation.jev_alignment_drift:
 				final_payload['alignment_drift'] = dict(self._routed_observation.jev_alignment_drift)

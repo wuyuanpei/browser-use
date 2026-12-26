@@ -3,7 +3,6 @@
 import asyncio
 import csv
 import json
-import logging
 import threading
 import time
 from contextlib import contextmanager
@@ -30,7 +29,7 @@ from browser_use.benchmark.models import (
 )
 from browser_use.benchmark.tasks import CaseProbe
 from browser_use.benchmark.token_usage import aggregate_token_usage, token_usage
-from tests.ci.jev_support import FakeJev, capture_logger
+from tests.ci.jev_support import FakeJev
 
 
 def test_baseline_score_keeps_late_evidence_without_counting_it_as_a_pass():
@@ -285,13 +284,7 @@ def test_workbench_explains_prediction_deadline_before_dispatch(monkeypatch):
 	assert run._state['decision_rounds'] == 0
 
 
-@pytest.fixture
-def vision_warnings(caplog):
-	with capture_logger(caplog, 'browser_use.agent.jev.views', logging.WARNING):
-		yield caplog
-
-
-def test_modes_and_model_profiles_are_independent(monkeypatch, tmp_path: Path, vision_warnings):
+def test_modes_and_model_profiles_are_independent(monkeypatch, tmp_path: Path):
 	for name in ('TYPESAFE_API_KEY', 'REPORT_TEXT_MODEL', 'REPORT_TEXT_MODEL_BASE_URL', 'REPORT_TEXT_MODEL_REASONING'):
 		monkeypatch.delenv(name, raising=False)
 	monkeypatch.setenv('PLANNER_API_KEY', 'mock-plan-key')
@@ -319,11 +312,10 @@ def test_modes_and_model_profiles_are_independent(monkeypatch, tmp_path: Path, v
 			public = json.dumps(settings.model_dump())
 			assert all(key not in public for key in ('mock-local-key', 'mock-plan-key', 'mock-eval-key', 'mock-report-key'))
 	assert runtime_settings().system1_config()['provider'] == 'browser_use'
-	settings = runtime_settings('jev', 'isolated', screenshot_policy='smart', vision_escalation=True)
+	settings = runtime_settings('jev', 'isolated', screenshot_policy='smart')
 	config = {name: getattr(settings, name) for name in RunSettings.model_fields}
-	assert RunSettings.model_validate({**config, 'vision_escalation': None}) == settings
+	assert RunSettings.model_validate(config) == settings
 	assert 'vision_escalation' not in settings.model_dump()
-	assert vision_warnings.messages.count('Ignoring removed vision_escalation setting.') == 2
 
 
 def test_workbench_probability_floors_can_be_set_to_zero(monkeypatch):
@@ -355,13 +347,12 @@ def test_workbench_probability_floors_can_be_set_to_zero(monkeypatch):
 		runtime_settings('jev', 'isolated')
 
 
-def test_baseline_archives_jev_policy_frames_and_report_column(tmp_path, monkeypatch, vision_warnings):
+def test_baseline_archives_jev_policy_frames_and_report_column(tmp_path, monkeypatch):
 	for name in ('PLANNER_API_KEY', 'TEXT_MODEL_API_KEY', 'TYPESAFE_API_KEY'):
 		monkeypatch.setenv(name, 'mock-benchmark-key')
 	manager = BaselineManager(tmp_path, 'http://127.0.0.1:8824')
 	monkeypatch.setattr(manager, 'work', lambda *_: None)
-	manager.start([manager.tasks[0]['id']], 1, 'jev', 'isolated', screenshot_policy='always', vision_escalation=True)
-	assert vision_warnings.messages.count('Ignoring removed vision_escalation setting.') == 1
+	manager.start([manager.tasks[0]['id']], 1, 'jev', 'isolated', screenshot_policy='always')
 	batch = manager.batch
 	assert batch and batch['screenshot_policy'] == 'always' and batch['screenshot_mode']
 	run_id = batch['id']
@@ -428,7 +419,7 @@ def test_workbench_reads_legacy_screenshot_counts_without_optional_fields(tmp_pa
 	assert '运行时升级' in report and '| 2 | — | no_effect:2 |' in report
 
 
-def test_server_accepts_visual_presets_and_ignores_legacy_vision_setting(tmp_path, monkeypatch, vision_warnings):
+def test_server_accepts_visual_presets(tmp_path, monkeypatch):
 	from browser_use.benchmark import server
 
 	for name in ('PLANNER_API_KEY', 'TEXT_MODEL_API_KEY', 'TYPESAFE_API_KEY'):
@@ -456,7 +447,6 @@ def test_server_accepts_visual_presets_and_ignores_legacy_vision_setting(tmp_pat
 				'goal': task['goal'],
 				'execution_mode': 'isolated',
 				'screenshot_policy': 'smart',
-				'vision_escalation': False,
 			},
 		)
 	assert opened == [
@@ -465,12 +455,11 @@ def test_server_accepts_visual_presets_and_ignores_legacy_vision_setting(tmp_pat
 	]
 	batch = server.command(
 		'baseline/start',
-		{'task_ids': preset_ids, 'execution_mode': 'isolated', 'screenshot_policy': 'smart', 'vision_escalation': False},
+		{'task_ids': preset_ids, 'execution_mode': 'isolated', 'screenshot_policy': 'smart'},
 	)['batch']
 	manifest = json.loads((manager.folder(batch['id']) / 'manifest.json').read_bytes())
 	assert manager._settings is not None and manager._settings.screenshot_policy == 'smart'
 	assert all('vision_escalation' not in record for record in (manifest, batch, *batch['attempts']))
-	assert vision_warnings.messages.count('Ignoring removed vision_escalation setting.') == len(preset_ids) + 1
 	assert manifest['suite_version'] == '2026-11-26.1'
 
 

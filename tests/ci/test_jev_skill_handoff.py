@@ -59,7 +59,7 @@ def test_missing_wrong_and_empty_refs():
 @pytest.fixture
 def executor(tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_SKILLS', '1')
-	monkeypatch.setenv('JEV_COST_PILOT', 'RichSource')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	agent = make_agent(
 		'Insert the link Example with destination https://example.org/ into the article.',
 		[],
@@ -275,7 +275,7 @@ async def test_disabled_skills_preserve_literal_route(tmp_path, monkeypatch):
 	await off_ex.aclose()
 
 
-@pytest.mark.parametrize('pilot', ['RichSource', 'Source', 'D'])
+@pytest.mark.parametrize('pilot', ['Source', 'D'])
 async def test_rich_editor_skill_wire_contract(tmp_path, monkeypatch, pilot):
 	monkeypatch.setenv('JEV_SKILLS', '1')
 	monkeypatch.setenv('JEV_COST_PILOT', pilot)
@@ -371,18 +371,3 @@ async def test_rich_editor_skill_wire_contract(tmp_path, monkeypatch, pilot):
 	finish_values = reply.completion.action[0].model_dump(exclude_unset=True)['finish']
 	assert finish_values['success'] is True
 	await ex.aclose()
-
-
-def test_skill_disabled_rich_source_keeps_original_compatibility(tmp_path, monkeypatch):
-	monkeypatch.delenv('JEV_SKILLS', raising=False)
-	monkeypatch.setenv('JEV_COST_PILOT', 'RichSource')
-	agent = make_agent(
-		'Format body',
-		[],
-		JevSettings(
-			jev_api_key='offline', context_mode='aligned', screenshot_policy='smart', trace_path=tmp_path / 'trace.jsonl'
-		),
-	)
-	tools = agent.tools.registry.registry.actions
-	assert 'source_body' in tools['delegate_subgoal'].param_model.model_fields and 'paste_body' in tools
-	assert 'source_body' in agent._message_manager.system_prompt.content

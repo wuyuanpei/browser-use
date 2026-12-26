@@ -253,6 +253,14 @@ def test_skills_and_finish_answer_combined_prompt_is_consistent_across_templates
 	else:
 		assert '[[p1.2]]' not in content
 		assert 'Output exactly one action.' in content
+	assert 'ALWAYS use edit_rich_text (not delegate_subgoal)' in content
+	assert 'Rich-text body item inside "action": {"edit_rich_text":' in content
+	assert (
+		'Typed Markdown characters are insufficient unless the editor visibly converts them; write actual HTML tags/styles via edit_rich_text'
+		in content
+	)
+	assert 'Enable the required rich-text formatting before entering' not in content
+	assert 'prefer edit_rich_text' not in content
 
 
 async def test_injected_agent_state_refreshes_stale_framework_prompt_and_preserves_custom(tmp_path, monkeypatch):

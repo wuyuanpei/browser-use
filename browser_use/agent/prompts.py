@@ -105,6 +105,28 @@ class SystemPrompt:
 					'For rich-text formatting or a list, activate the appropriate editor control and verify the resulting format.',
 					'Use toolbar controls for existing content or unsupported formats.',
 				)
+			elif jev_mode == 'isolated':
+				prompt = (
+					prompt.replace(
+						'- Enable the required rich-text formatting before entering the formatted text, and turn it off before typing unformatted text.\n',
+						'',
+					)
+					.replace(
+						'- For rich-text editors (email bodies, articles, posts), prefer edit_rich_text to compose, append, or locally edit formatted HTML in one verified step; if its readback reports stripped or remapped styles (such as links or named fonts), follow up with delegate_subgoal(select_text=...) using the editor toolbar.',
+						'- For rich-text editors (email bodies, articles, posts, notes), ALWAYS use edit_rich_text (not delegate_subgoal) to compose, clear/replace, append, or format the body (font family, font size, bold/italic/color, lists, links, tables—even when the task mentions inserting a link) in one verified step; System1 cannot press Ctrl+A, Delete, Backspace, or drag-select. Use delegate_subgoal(select_text=...) with the editor toolbar ONLY as fallback if edit_rich_text fails on a plain textarea or its readback reports stripped/remapped styles.',
+					)
+					.replace(
+						'- For rich-text formatting or a list, activate the appropriate editor control and verify the resulting format. '
+						'Typed Markdown characters are insufficient unless the editor visibly converts them. To start a list below existing prose, '
+						'include the newline with the preceding text stage, then choose the list control on the new line.',
+						'- Typed Markdown characters are insufficient unless the editor visibly converts them; write actual HTML tags/styles via edit_rich_text, and only use editor toolbar controls as fallback when edit_rich_text reports stripped/remapped styles or a plain non-rich editor.',
+					)
+					.replace(
+						'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.',
+						'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish. '
+						'Rich-text body item inside "action": {"edit_rich_text":{"mode":"replace","html":"<p style=\'font-size:16pt\'>...</p>","reason":"..."}}.',
+					)
+				)
 			if jev_mode == 'isolated' and jev_save_current:
 				from browser_use.agent.jev.prompts import source_prompt
 

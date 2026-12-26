@@ -3138,7 +3138,7 @@ def _element(
 			title = _clean_label(frame.attributes.get('title'), 104) or _clean_label(frame.attributes.get('name'), 104)
 			name = f'{title} (iframe body)' if title else 'iframe body'
 			name_source = 'iframe_host'
-	if editable and (hint := _field_hint(node, name, placeholder)):
+	if (editable or tag == 'select') and (hint := _field_hint(node, name, placeholder)):
 		context['field_hint'] = hint
 	action_hint = None
 	if tag in {'span', 'div', 'i', 'button'} and not editable and not href and role not in {'link', 'tab', 'navigation'}:
@@ -3201,7 +3201,10 @@ async def _add_options(browser: BrowserSession, node: EnhancedDOMTreeNode, field
 		states['selected'] = selection is not None and selection[0] == k + 1
 		context = dict(field.context)
 		if field.name:
-			context['select'] = field.name[:60]
+			if field.name_source == 'text' and len(pairs) > 4 and len(field.name) > 40:
+				context['select'] = f'{pairs[0][0]}..{pairs[-1][0]} ({len(pairs)} options)'[:60]
+			else:
+				context['select'] = field.name[:60]
 		candidates.append(
 			Candidate(
 				key=f'{field.key}:{k + 1}',

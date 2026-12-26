@@ -537,3 +537,130 @@ def test_compose_sender_dropdown_header_account_ui_and_click_chip_readback():
 	)
 	blk = identity.check_pre_send_recipient(goal, obs_chip_bad, send, history_obs=[home_obs])
 	assert blk is not None and blk.source == 'unresolved'
+
+
+def test_multiline_compose_sender_and_spa_draft_route_qq_mail():
+	"""QQ Mail renders From: across lines and mutates #/compose -> #/compose?mailid=... on draft save."""
+	goal = '帮我打开QQ邮箱发送邮件，发给我自己当前的QQ邮箱。'
+	to_input = Candidate(
+		key='2461', kind='element', index=2461, role='textbox', name='To', aria_label='To', editable=True, value=''
+	)
+	send = Candidate(key='2479', kind='element', index=2479, role='button', name='Send', risky_effect='send')
+	compose_obs = _obs(
+		'Send\nTo\nSubject\nFrom:\nguotianhao\n<\nowner@qq.com\n>\nRecent\nMy Contacts\nstranger@qq.com',
+		step=4,
+		url='https://wx.mail.qq.com/home/index?sid=abc#/compose',
+		title='QQMail',
+		clicks=[send],
+		inputs=[to_input],
+	)
+
+	ev, _ = identity.extract_self_identity_evidence(compose_obs)
+	assert [(e.email, e.kind) for e in ev] == [('owner@qq.com', 'compose_sender')]
+
+	b = identity.bind_recipient_value('owner@qq.com', goal=goal, target=to_input, obs=compose_obs)
+	assert b.source == 'observed' and b.value == 'owner@qq.com' and b.evidence_id == 'compose_sender'
+
+	# Lookahead must stop at To:/Recent/masked sender and never pick up third-party contacts.
+	no_sender_obs = _obs(
+		'Send\nTo\nSubject\nFrom:\nRecent\nMy Contacts\nstranger@qq.com',
+		step=5,
+		url='https://wx.mail.qq.com/home/index?sid=abc#/compose',
+		clicks=[send],
+		inputs=[to_input],
+	)
+	ev_none, _ = identity.extract_self_identity_evidence(no_sender_obs)
+	assert ev_none == []
+
+	# After draft auto-save mutates #/compose -> #/compose?mailid=... and QQ turns the address into nickname chip "guotianhao":
+	act_type_to = _action(
+		1,
+		'TYPE_TEXT',
+		'[2461] textbox "To" type=text',
+		text='owner@qq.com',
+		url_before='https://wx.mail.qq.com/home/index?sid=abc#/compose',
+		url_after='https://wx.mail.qq.com/home/index?sid=abc#/compose',
+	)
+	draft_obs = _obs(
+		'Send\nTo\nguotianhao\nSubject\nFrom:\nguotianhao\n<\nowner@qq.com\n>',
+		step=10,
+		url='https://wx.mail.qq.com/home/index?sid=abc#/compose?mailid=ZD0026_123',
+		clicks=[send],
+		inputs=[to_input],
+	)
+	assert identity.check_pre_send_recipient(goal, draft_obs, send, executed_actions=[act_type_to]) is None
+
+	# Leaving #/compose to #/list/1 and reopening #/compose still resets the compose session.
+	act_leave = _action(
+		2,
+		'CLICK',
+		'[7] div "Inbox"',
+		url_before='https://wx.mail.qq.com/home/index?sid=abc#/compose?mailid=ZD0026_123',
+		url_after='https://wx.mail.qq.com/home/index?sid=abc#/list/1',
+	)
+	act_recompose = _action(
+		3,
+		'CLICK',
+		'[554] div "Compose"',
+		url_before='https://wx.mail.qq.com/home/index?sid=abc#/list/1',
+		url_after='https://wx.mail.qq.com/home/index?sid=abc#/compose',
+	)
+	blk = identity.check_pre_send_recipient(goal, draft_obs, send, executed_actions=[act_type_to, act_leave, act_recompose])
+	assert blk is not None and blk.source == 'unresolved'
+
+
+def test_native_self_compose_with_populated_chip_and_masked_sender_139_mail():
+	"""139 Mail masks 发件人 and provides native 发给自己 which inserts a recipient chip matching the mask."""
+	goal = '帮我打开139邮箱发送邮件，发给我自己当前的139邮箱。'
+	send = _send_btn()
+	self_btn = Candidate(key='4611', kind='element', index=4611, role='div', name='发给自己')
+	obs_after_self = _obs(
+		'收件人： 18912343011<18912343011@139.com>\n主题\n发件人： 189...<189****3011@139.com>\n发给自己\n最近联系人\nbob@163.com',
+		step=5,
+		url='https://appmail.mail.10086.cn/m7/index.html?sid=1#/compose?date=1&id=0.1',
+		title='139邮箱',
+		clicks=[send, self_btn],
+		inputs=[_recipient_input('')],
+	)
+
+	# Masked sender line must NOT bleed into 最近联系人.
+	ev, masked = identity.extract_self_identity_evidence(obs_after_self)
+	assert ev == []
+	assert masked == ['189****3011@139.com']
+
+	# Without clicking 发给自己, an unverified chip matching the mask is STILL blocked.
+	blk_no_click = identity.check_pre_send_recipient(goal, obs_after_self, send)
+	assert blk_no_click is not None and blk_no_click.source == 'unresolved'
+
+	# After clicking 发给自己 in the current compose session, the mask-matching chip passes!
+	act_self = _action(
+		1,
+		'CLICK',
+		'[4611] div "发给自己"',
+		url_before='https://appmail.mail.10086.cn/m7/index.html?sid=1#/compose?date=1&id=0.1',
+		url_after='https://appmail.mail.10086.cn/m7/index.html?sid=1#/compose?date=1&id=0.1',
+	)
+	assert identity.check_pre_send_recipient(goal, obs_after_self, send, executed_actions=[act_self]) is None
+
+	# Clicking 发给自己 still blocks if a third-party chip that does not match the masked sender is present.
+	obs_rogue_chip = _obs(
+		'收件人： 18912343011<18912343011@139.com>, bob@163.com\n主题\n发件人： 189...<189****3011@139.com>\n发给自己',
+		step=6,
+		url='https://appmail.mail.10086.cn/m7/index.html?sid=1#/compose?date=1&id=0.1',
+		clicks=[send, self_btn],
+		inputs=[_recipient_input('')],
+	)
+	blk_rogue = identity.check_pre_send_recipient(goal, obs_rogue_chip, send, executed_actions=[act_self])
+	assert blk_rogue is not None and blk_rogue.source == 'unresolved'
+
+	# Overwriting recipient with manual TYPE_TEXT after 发给自己 still blocks.
+	act_overwrite = _action(
+		2,
+		'TYPE_TEXT',
+		'[10] textbox "收件人"',
+		text='18999993011@139.com',
+		url_before='https://appmail.mail.10086.cn/m7/index.html?sid=1#/compose?date=1&id=0.1',
+		url_after='https://appmail.mail.10086.cn/m7/index.html?sid=1#/compose?date=1&id=0.1',
+	)
+	blk_over = identity.check_pre_send_recipient(goal, obs_after_self, send, executed_actions=[act_self, act_overwrite])
+	assert blk_over is not None and blk_over.source == 'unresolved'

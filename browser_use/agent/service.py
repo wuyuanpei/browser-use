@@ -989,7 +989,9 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 	def _planner_output_format(self) -> type[AgentOutput]:
 		if self._jev is None:
 			return self.AgentOutput
-		return self.PlannerDoneAgentOutput if self._jev.finish_only else self.PlannerAgentOutput
+		# Keep the wire tool schema stable across finish_only transitions so provider KV prefix caches stay intact;
+		# finish_only is enforced at the response boundary in _get_model_output_with_retry().
+		return self.PlannerAgentOutput
 
 	def _isolated_jev(self) -> bool:
 		return self._jev is not None and self._jev.settings.mode == 'isolated'
@@ -2056,10 +2058,30 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				reason = f'Planner response did not match the action schema: {problem}'
 			else:
 				if isinstance(model_output.action, list) and any(action.model_dump() for action in model_output.action):
-					return model_output
-				reason = 'No next action returned by LLM!'
+					if self._jev is not None and self._jev.finish_only:
+						terminal = 'finish' if self._isolated_jev() else 'done'
+						disallowed = [
+							name
+							for action in model_output.action
+							for name in action.model_dump(exclude_unset=True)
+							if name != terminal
+						]
+						if disallowed:
+							reason = (
+								f'Only the "{terminal}" action is allowed now (finish_only); '
+								f'rejected disallowed action(s): {", ".join(dict.fromkeys(disallowed))}.'
+							)
+						else:
+							return model_output
+					else:
+						return model_output
+				else:
+					reason = 'No next action returned by LLM!'
 			self.logger.warning(reason)
 			feedback = f'{reason} Return a valid JSON action matching the action schema.'
+			if self._jev is not None and self._jev.finish_only and 'finish_only' in reason:
+				terminal = 'finish' if self._isolated_jev() else 'done'
+				feedback += f' Call only "{terminal}" now (e.g. {{"action":[{{"{terminal}":{{...}}}}]}}).'
 			if self._isolated_jev() and 'action: missing' in reason:
 				if self._jev is not None and self._jev.finish_only:
 					feedback += (

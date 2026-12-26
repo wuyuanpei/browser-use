@@ -1234,3 +1234,30 @@ def test_operation_target_exposes_pressed_checked_selected_expanded_states():
 		'[5] tab "全部" (selected)',
 		'[6] button "列表" (expanded)',
 	]
+
+
+async def test_select_options_retain_field_hint_and_range_summary_to_disambiguate_hour_and_minute(jev_browser, httpserver):
+	hour_opts = ''.join(f'<option value="{h}">{h}</option>' for h in range(24))
+	min_opts = ''.join(f'<option value="{m}">{m}</option>' for m in range(60))
+	url = serve_page(
+		httpserver,
+		'/sina-schedule-selects',
+		f"""
+		<form name="frm_writemail">
+			<select id="objComposeHour">{hour_opts}</select>时
+			<select id="objComposeMinute">{min_opts}</select>分
+			<select aria-label="Region"><option value="sh">Shanghai</option><option value="bj">Beijing</option></select>
+		</form>
+		""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False)
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	opts_20 = [c for c in obs.candidates['SELECT'] if c.option_text == '20']
+	assert len(opts_20) == 2
+	by_hint = {c.context.get('field_hint'): c for c in opts_20}
+	assert set(by_hint) == {'objComposeHour', 'objComposeMinute'}
+	assert by_hint['objComposeHour'].context.get('select') == '0..23 (24 options)'
+	assert by_hint['objComposeMinute'].context.get('select') == '0..59 (60 options)'
+	region_opt = next(c for c in obs.candidates['SELECT'] if c.option_text == 'Shanghai')
+	assert region_opt.context.get('select') == 'Region'

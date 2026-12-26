@@ -32,9 +32,9 @@ class SnapshotResult:
 
 # Only rewrite ordinary indexed BU rows. A page containing the abbreviated
 # syntax in its own text would make expansion ambiguous, so leave it intact.
-_ELEMENT = re.compile(r'^(\t*\*?\[\d+\])<([a-zA-Z].*) />$', re.MULTILINE)
+_ELEMENT = re.compile(r'^(\t*\*?\[\d+\])<([a-zA-Z].*?)(?: /)?>$', re.MULTILINE)
 _AMBIGUOUS = re.compile(r'^\t*\*?\[\d+\][a-zA-Z]', re.MULTILINE)
-_SCOPE = re.compile(r'^(?:Current tab: |Tab [^:\n]+: |<page_info>).*$', re.MULTILINE)
+_SCOPE = re.compile(r'^(?:Current tab: |Tab [^:\n]+: ).*$', re.MULTILINE)
 
 
 def _incomplete(frame: PageFrame) -> bool:
@@ -58,11 +58,12 @@ def complete_frame(frame: PageFrame) -> bool:
 	return not _incomplete(frame) and not _AMBIGUOUS.search(frame.source_browser_state or frame.browser_state)
 
 
-def exact_reference(current: PageFrame, previous: PageFrame, step: int) -> SnapshotResult | None:
+def exact_reference(current: PageFrame, previous: PageFrame, step: int, *, full: bool = True) -> SnapshotResult | None:
 	if current != previous or not complete_frame(current):
 		return None
+	label = f'full observation step {step}' if full else f'observation step {step}'
 	return SnapshotResult(
-		f'Re-observed. Document, controls and viewport identical to full observation step {step}.',
+		f'Re-observed. Document, controls and viewport identical to {label}.',
 		'reference',
 		'exact_repeat',
 	)

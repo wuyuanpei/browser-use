@@ -74,9 +74,10 @@ def test_append_only_dispatch_history_and_capture_updates(tmp_path):
 	'reason,status,expected',
 	[
 		('step_done', 'executed_ok', 'delta'),
-		('no_effect', 'executed_ok', 'full'),
-		('step_done', 'discarded', 'full'),
+		('no_effect', 'executed_ok', 'delta'),
+		('step_done', 'discarded', 'delta'),
 		('step_done', 'executed_failed', 'full'),
+		('step_error', 'executed_ok', 'full'),
 	],
 )
 def test_changed_field_with_identical_viewport(tmp_path, reason, status, expected):
@@ -230,7 +231,9 @@ async def test_smart_only_attaches_requested_stage_images_in_both_arms(httpserve
 	assert [a.operation for a in agent._jev.task_actions] == ['CLICK', 'CLICK']
 
 
-@pytest.mark.parametrize('variant', ['exact', 'D', 'discarded', 'rollback', 'changed', 'retry', 'error', 'truncated', 'document'])
+@pytest.mark.parametrize(
+	'variant', ['exact', 'D', 'discarded', 'rollback', 'changed', 'retry', 'error', 'truncated', 'document', 'failed']
+)
 def test_reference_only_after_clean_zero_action_commit(tmp_path, monkeypatch, variant):
 	monkeypatch.setenv('JEV_COST_PILOT', 'D' if variant == 'D' else 'exact')
 	context = PlannerContext()
@@ -249,7 +252,7 @@ def test_reference_only_after_clean_zero_action_commit(tmp_path, monkeypatch, va
 		start_site='example.test',
 		handback=Handback(step=4, reason='step_done', detail='review', reverted_inputs=['year'] if variant == 'rollback' else []),
 	)
-	if variant == 'discarded':
+	if variant in ('discarded', 'failed'):
 		run.actions.append(
 			ActionRecord(
 				n=1,
@@ -259,7 +262,7 @@ def test_reference_only_after_clean_zero_action_commit(tmp_path, monkeypatch, va
 				bu_action={},
 				fingerprint_before='x',
 				url_before=URL,
-				status='discarded',
+				status='executed_failed' if variant == 'failed' else 'discarded',
 			)
 		)
 	if variant == 'changed':
@@ -273,7 +276,7 @@ def test_reference_only_after_clean_zero_action_commit(tmp_path, monkeypatch, va
 	second = context.render('request', 'state', page, run=run, handback='receipt', captures=[], trace=trace, step=4)
 	current = second.split('<observation step="4">')[1]
 	assert 'receipt' in second
-	if variant == 'exact':
+	if variant in ('exact', 'D', 'discarded'):
 		assert (
 			'identical to full observation step 3' in current and page.browser_state not in current and second.startswith(first)
 		)
@@ -367,7 +370,7 @@ def test_outline_uses_same_dom_without_changing_bindings(monkeypatch, tmp_path, 
 	)
 	for current in (renumbered, out):
 		result = ctx.render('request', 'state', current, run=run, handback='receipt', captures=[], trace=trace, step=2)
-		assert ('identical to full observation step 1' in result) == (pilot == 'AB' and current is out)
+		assert ('identical to full observation step 1' in result) == (current is out)
 	for bad in (
 		PageFrame(text, 'x\n[truncated]', DOC),
 		PageFrame(text + '\n[3]<div />', 'x', DOC),
@@ -381,3 +384,79 @@ def test_retired_pilot_never_runs_a_mislabeled_baseline(monkeypatch, pilot):
 	monkeypatch.setenv('JEV_COST_PILOT', pilot)
 	with pytest.raises(ValueError, match='Retired JEV_COST_PILOT'):
 		PlannerContext()
+
+
+def test_aligned_delta_chain_bound_non_delegate_reference_and_delegation_lookup(tmp_path, monkeypatch):
+	from browser_use.agent.jev.prompts import render_handback
+
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
+	context = PlannerContext()
+	log = tmp_path / 'chain.jsonl'
+	trace = JevTrace(log, 'agent')
+	base_dom = '\n'.join(f'[{i}]<input value={i} />' for i in range(80))
+
+	def frame(dom_text: str) -> PageFrame:
+		return PageFrame(dom_text, 'unchanged', DOC)
+
+	# Step 1: compact anchor; Step 2..5: 4 consecutive deltas (even with run=None / Planner-only tool turns).
+	context.render('task', 'state', frame(base_dom), run=None, handback=None, captures=[], trace=trace, step=1)
+	context.commit(None, [ActionResult(long_term_memory='Delegated sg1 to System1: Fill form\n[skill note]')])
+	assert context.has_delegation('sg1', 'Fill form') is True
+	assert context.has_delegation('sg1', 'Fill') is False
+	assert context.has_delegation('sg2', 'Fill form') is False
+
+	cur_dom = base_dom
+	for step in range(2, 6):
+		cur_dom = cur_dom.replace(f'value={step} ', f'value=ed{step} ')
+		context.render('task', 'state', frame(cur_dom), run=None, handback=None, captures=[], trace=trace, step=step)
+		context.commit(None, [])
+
+	# Step 6: identical frame after delta chain -> reference to observation step 5 without advancing delta count.
+	ref_out = context.render('task', 'state', frame(cur_dom), run=None, handback=None, captures=[], trace=trace, step=6)
+	assert 'identical to observation step 5.' in ref_out.split('<observation step="6">')[1]
+	context.commit(None, [])
+
+	# Step 7: 5th delta exceeds _MAX_CONSECUTIVE_DELTAS (4) -> refreshes full anchor and deduplicates new_text under D.
+	fresh = 'Newly appeared confirmation banner'
+	context.latest_new_text = (7, {fresh})
+	run = SubgoalRun(
+		id='sg2',
+		params=DelegateSubgoalParams(objective='Check', completion='Visible', reason='Verify'),
+		identity='check',
+		max_actions=3,
+		started_step=6,
+		start_url=URL,
+		start_site='example.test',
+		handback=Handback(step=7, reason='step_done', detail='done', new_text=[fresh]),
+	)
+	hb = render_handback(run, False, effects={}, include_new_text_on_done=True)
+	cur_dom = cur_dom.replace('value=7 ', 'value=ed7 ')
+	anchor_out = context.render(
+		'task',
+		'state',
+		PageFrame(cur_dom, f'Header\n{fresh}', DOC),
+		run=run,
+		handback=hb,
+		captures=[],
+		trace=trace,
+		step=7,
+	)
+	assert anchor_out.count(fresh) == 1 and 'viewport line 2' in anchor_out
+
+	modes = [json.loads(line)['mode'] for line in log.read_text(encoding='utf-8').splitlines()]
+	assert modes == ['compact', 'delta', 'delta', 'delta', 'delta', 'reference', 'full']
+
+	# When epoch compaction is configured, handback new_text must not turn into a dangling viewport-line ref.
+	compacting = PlannerContext(max_uncompacted_observations=3, keep_recent_observations=1)
+	compacting.latest_new_text = (7, {fresh})
+	comp_out = compacting.render(
+		'task',
+		'state',
+		PageFrame(cur_dom, f'Header\n{fresh}', DOC),
+		run=run,
+		handback=hb,
+		captures=[],
+		trace=JevTrace(tmp_path / 'comp.jsonl', 'agent'),
+		step=7,
+	)
+	assert 'viewport line 2' not in comp_out and comp_out.count(fresh) == 2

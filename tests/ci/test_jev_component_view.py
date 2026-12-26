@@ -628,7 +628,11 @@ def test_planner_dom_purify_drops_only_conservative_noise_and_keeps_semantics():
 	assert 'aria-autocomplete=list' in purified
 	assert 'title=Verification code' in purified
 
-	# keep_indices=True disables purification and preserves element indices.
-	assert '[11]<svg>' in indexed and 'autocomplete=off' in indexed and 'field_hint="el-id-3142-18"' in indexed
+	# keep_indices=True preserves all interactive element indices while still purifying decorative noise.
+	assert '[11]<svg>' in indexed and '[13]<a>' in indexed and '[20]<input' in indexed and '[21]<input' in indexed
+	assert indexed.count('<svg>') == 1
+	assert '<svg aria-label=Close>' in indexed
+	assert 'autocomplete=off' not in indexed and 'aria-autocomplete=none' not in indexed
+	assert 'field_hint="el-id-3142-18"' not in indexed and 'group="Dates"' in indexed and 'field_hint="search-query"' in indexed
 	# preserve_href=True keeps untruncated href values.
 	assert long_href in preserved_href

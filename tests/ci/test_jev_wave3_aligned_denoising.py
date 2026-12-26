@@ -23,7 +23,7 @@ from browser_use.agent.jev.views import (
 	SubgoalRun,
 )
 from browser_use.agent.prompts import SystemPrompt
-from browser_use.agent.views import AgentStepInfo
+from browser_use.agent.views import ActionResult, AgentStepInfo
 from browser_use.dom.views import SerializedDOMState, SimplifiedNode
 from browser_use.llm.deepseek.chat import ChatDeepSeek
 from browser_use.llm.views import ChatInvokeCompletion
@@ -753,3 +753,81 @@ async def test_compact_answer_dom_preserves_form_values_and_raw_offline_provenan
 	assert 'value=2010' in online_dom
 	assert 'checked=true' in online_dom
 	assert '检索帮助' in online_dom
+
+
+async def test_aligned_d_pilot_no_two_turn_document_changed_contagion_and_dedups_handback_objective(tmp_path, monkeypatch):
+	monkeypatch.delenv('BROWSER_USE_JEV_COMPONENT_VIEW', raising=False)
+	monkeypatch.delenv('BROWSER_USE_JEV_PLANNER_OPTIONS', raising=False)
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
+
+	trace_path = tmp_path / 'contagion.jsonl'
+	agent = Agent(
+		task='Navigate and toggle flag',
+		llm=create_mock_llm([]),
+		jev=JevSettings(context_mode='aligned', jev_api_key='test', trace_path=trace_path),
+		use_vision=False,
+	)
+	ex = agent._jev
+	assert ex is not None and ex.planner_context is not None
+	try:
+		items_dom = '\n'.join(f'[{i}]<button aria-label=Mail {i}>' for i in range(40))
+		summary_a = _make_summary(url='https://mail.test/search', text='Search view')
+		summary_b = _make_summary(url='https://mail.test/inbox', text='Inbox view')
+		ex._routed_observation = summary_a
+		ex._routed_target = (1, 'target-1')
+		agent.state.n_steps = 1
+		ex.planner_context.page = ('https://mail.test/search', 'Search view')
+		ex.render_planner_state('task', 'state', items_dom)
+		goal = 'Toggle the first meeting mail flag in the inbox.'
+		ex.planner_context.commit(None, [ActionResult(long_term_memory=f'Delegated sg1 to System1: {goal}')])
+
+		# Step 2: document_changed forces full on step 2 ONLY (unsafe stays False) and rewrites Objective to reference.
+		run1 = SubgoalRun(
+			id='sg1',
+			params=DelegateSubgoalParams(objective=goal, completion='Flag toggled', reason='Toggle'),
+			identity='flag',
+			max_actions=5,
+			started_step=1,
+			start_url='https://mail.test/search',
+			start_site='mail.test',
+		)
+		ex.runs.append(run1)
+		ex._effects = {1: {'document_changed': True}}
+		ex._handback(run1, ('unable', 'left search'), None)
+		ex._routed_observation = summary_b
+		ex._routed_target = (2, 'target-1')
+		agent.state.n_steps = 2
+		ex.planner_context.page = ('https://mail.test/inbox', 'Inbox view')
+		turn2 = ex.render_planner_state('task', 'state', items_dom)
+		assert 'Objective: see sg1 in agent_history.' in turn2
+		assert turn2.count(goal) == 1
+		ex.planner_context.commit(None, [])
+
+		# Step 3: same inbox document, 1 local button change -> MUST emit delta:local_change (no 2-turn contagion!).
+		ex._effects.clear()
+		ex._handback_message = None
+		agent.state.n_steps = 3
+		ex.render_planner_state('task', 'state', items_dom.replace('Mail 5', 'Mail 5 flagged'))
+		ex.planner_context.commit(None, [])
+
+		# Step 4: simulate Planner page action (edit_rich_text) clearing stale document_changed effects in on_executed.
+		ex._effects = {1: {'document_changed': True}}
+		ex._source = 'llm'
+		fake_action = SimpleNamespace(model_dump=lambda **_kw: {'edit_rich_text': {'mode': 'replace'}})
+		agent.state.last_model_output = cast(Any, SimpleNamespace(action=[fake_action], memory='Edited'))
+		await ex.on_executed(agent, [ActionResult(extracted_content='ok')])
+		assert ex._effects == {}
+
+		events = [
+			json.loads(line)
+			for line in trace_path.read_text(encoding='utf-8').splitlines()
+			if json.loads(line)['event'] == 'planner_context'
+		]
+		assert [(e['step'], e['mode'], e['reason']) for e in events] == [
+			(1, 'compact', 'indexed_rows'),
+			(2, 'full', 'forced'),
+			(3, 'delta', 'local_change'),
+		]
+	finally:
+		await agent.eventbus.stop(clear=True, timeout=3)
+		await ex.aclose()

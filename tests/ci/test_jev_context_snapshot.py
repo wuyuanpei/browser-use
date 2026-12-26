@@ -88,7 +88,6 @@ def test_delta_replays_across_frames_including_repeated_text_and_viewport_only_c
 		replace(PAGE, document=('target1234', 127.8, 'https://example.org/'), viewport='Changed'),
 		replace(PAGE, document=('target1234', 123.4, 'https://example.org/#next'), viewport='Changed'),
 		replace(PAGE, browser_state=BROWSER + '\nTab 3210: https://example.org/other - Other'),
-		replace(PAGE, browser_state=BROWSER.replace('0.0 pages', '1.0 pages')),
 		replace(PAGE, browser_state=BROWSER + '\n<browser_state_error>missing</browser_state_error>'),
 		replace(
 			PAGE, browser_state=BROWSER.replace('Interactive elements:', 'Interactive elements (truncated to 6000 characters):')
@@ -103,3 +102,22 @@ def test_uncertain_or_unhelpful_patch_sends_complete_state(current: PageFrame):
 	assert result.mode == 'full'
 	assert current.browser_state in result.text and current.viewport in result.text
 	assert render_snapshot(PAGE, current).mode == 'full'
+
+
+def test_page_info_scroll_produces_lossless_delta_and_component_hints_rows_compact():
+	scrolled = replace(
+		PAGE,
+		browser_state=BROWSER.replace('0.0 pages above, 2.0 pages below', '1.0 pages above, 1.0 pages below'),
+		viewport='Scrolled viewport\nDetails\n',
+	)
+	result = render_snapshot(scrolled, PAGE)
+	assert result.mode == 'delta' and result.reason == 'local_change'
+	assert _replay(PAGE.browser_state, result.text, 'browser_state') == scrolled.browser_state
+	assert _replay(PAGE.viewport, result.text, 'viewport') == scrolled.viewport
+
+	# Component-view indexed rows close with ">" rather than " />" and still compact on Turn 1.
+	component_browser = BROWSER.replace(' />', '>')
+	comp_frame = replace(PAGE, browser_state=component_browser)
+	comp_result = render_snapshot(comp_frame, None)
+	assert comp_result.mode == 'compact' and comp_result.reason == 'indexed_rows'
+	assert '\t*[70]input value=before' in comp_result.text

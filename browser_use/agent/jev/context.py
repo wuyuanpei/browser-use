@@ -11,7 +11,7 @@ from browser_use.agent.jev import state
 from browser_use.agent.jev.decision import page_text
 from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, new_text_block
 from browser_use.agent.jev.research import Capture
-from browser_use.agent.jev.snapshot import PageFrame, complete_frame, exact_reference, render_snapshot
+from browser_use.agent.jev.snapshot import PageFrame, SnapshotResult, complete_frame, exact_reference, render_snapshot
 from browser_use.agent.jev.trace import JevTrace
 from browser_use.agent.jev.views import ActionRecord, Candidate, Observation, SubgoalRun
 from browser_use.agent.views import ActionResult, AgentOutput
@@ -81,6 +81,9 @@ def _frame_url(frame: PageFrame) -> str:
 	return ''
 
 
+_MAX_CONSECUTIVE_DELTAS = 4
+
+
 @dataclass(frozen=True)
 class _Turn:
 	step: int
@@ -91,6 +94,7 @@ class _Turn:
 	handback: str | None
 	summaries: dict[str, str | None]
 	trace: JevTrace
+	consecutive_deltas: int = 0
 
 
 def _reference_new_lines(message: str, original: list[str], fresh: set[str], viewport: str) -> str:
@@ -144,6 +148,15 @@ class PlannerContext:
 		self._last_compacted_prefix_chars: int | None = None
 		self._force_next_full: bool = False
 
+	def has_delegation(self, run_id: str, objective: str) -> bool:
+		prefix = '"result":' + _json(f'Delegated {run_id} to System1: {objective}')[:-1]
+		return any(
+			isinstance(entry, _RawEntry)
+			and entry.text.startswith('<agent_history>')
+			and (prefix + '"' in entry.text or prefix + '\\n' in entry.text)
+			for entry in self._history
+		)
+
 	def render(
 		self,
 		request: str,
@@ -160,37 +173,39 @@ class PlannerContext:
 		previous = self._previous
 		new_handback = handback if handback and (not previous or handback != previous.handback) else None
 		stop = run.handback if run and new_handback else None
-		# Only a coherent, completed stage can update an existing snapshot in place.
+		failed_execution = bool(
+			(stop and (stop.reverted_inputs or stop.reason in {'step_error', 'observation_changed'}))
+			or (run and new_handback and any(a.status == 'executed_failed' for a in run.actions))
+		)
+		# Lossless unified diffs remain valid across non-step_done handbacks and Planner-side tool turns
+		# as long as both frames are complete, the document/tabs match, and the diff chain stays bounded.
 		allow_delta = bool(
-			run
-			and run.executed_actions
-			and stop
-			and stop.reason == 'step_done'
-			and not stop.reverted_inputs
-			and not run.no_effect_streak
-			and all(a.status == 'executed_ok' and a.verified is not False and not a.stalled_click for a in run.actions)
+			previous is not None and not failed_execution and previous.consecutive_deltas < _MAX_CONSECUTIVE_DELTAS
 		)
 		effective_force_full = force_full or self._force_next_full
-		snapshot = render_snapshot(
-			frame,
-			previous.frame if previous else None,
-			force_full=effective_force_full or (previous is not None and not allow_delta),
-		)
+		snapshot: SnapshotResult | None = None
+		if not effective_force_full and previous is not None and not failed_execution:
+			if previous.full_step is not None:
+				snapshot = exact_reference(frame, previous.frame, previous.full_step, full=True)
+			else:
+				snapshot = exact_reference(frame, previous.frame, previous.step, full=False)
+		if snapshot is None:
+			snapshot = render_snapshot(
+				frame,
+				previous.frame if previous else None,
+				force_full=effective_force_full or (previous is not None and not allow_delta),
+			)
 		if (
-			self.experiment in ('exact', 'AB')
-			and run
+			run
 			and stop
 			and new_handback
 			and stop.step == step
-			and stop.reason == 'step_done'
-			and not stop.reverted_inputs
-			and not run.no_effect_streak
-			and (not run.actions or allow_delta)
+			and not failed_execution
+			and self.max_uncompacted_observations is None
+			and self.max_prefix_chars is None
 		):
-			if not effective_force_full and previous and previous.full_step is not None and not run.actions and not run.applied:
-				snapshot = exact_reference(frame, previous.frame, previous.full_step) or snapshot
 			fresh = self.latest_new_text
-			if fresh and fresh[0] == step and snapshot.mode == 'full' and complete_frame(frame):
+			if fresh and fresh[0] == step and snapshot.mode in ('full', 'compact') and complete_frame(frame):
 				new_handback = _reference_new_lines(new_handback, stop.new_text, fresh[1], frame.viewport)
 		entries: list[_HistoryEntry] = []
 		if previous is None:
@@ -260,15 +275,25 @@ class PlannerContext:
 		turn = ''.join(_entry_text(entry) for entry in entries)
 		# An inspector stale retry or transport timeout can render a new prediction before dispatch.
 		# Never turn the discarded proposal into an action, or base a diff on an unsent observation.
+		if snapshot.mode in ('full', 'compact'):
+			next_full_step: int | None = step
+			next_deltas = 0
+		elif snapshot.mode == 'reference' and previous is not None:
+			next_full_step = previous.full_step
+			next_deltas = previous.consecutive_deltas
+		else:
+			next_full_step = None
+			next_deltas = (previous.consecutive_deltas + 1) if previous is not None else 1
 		self._pending = _Turn(
 			step,
-			step if snapshot.mode in ('full', 'compact') else None,
+			next_full_step,
 			tuple(entries),
 			frame,
 			agent_state,
 			handback,
 			{r.id: r.summary for r in captures},
 			trace,
+			consecutive_deltas=next_deltas,
 		)
 		prefix = ''.join(_entry_text(entry) for entry in self._history)
 		trace.write(

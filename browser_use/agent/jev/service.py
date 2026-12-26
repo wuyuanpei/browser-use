@@ -1688,13 +1688,7 @@ class JevExecutor:
 			browser_state,
 			viewport,
 			document,
-			unsafe=bool(
-				not page
-				or summary.state_error
-				or summary.jev_alignment_drift
-				or url != summary.url
-				or (not self.save_current and any(effect.get('document_changed') for effect in self._effects.values()))
-			),
+			unsafe=bool(not page or summary.state_error or summary.jev_alignment_drift or url != summary.url),
 		)
 		if not self.skills and context.experiment in ('outline', 'AB', 'Source'):
 			frame = planner_outline(frame, summary.dom_state.selector_map)
@@ -1706,13 +1700,19 @@ class JevExecutor:
 				self._finish_evidence.pending = None
 		if self.skills and self.skills.opening:
 			request += '\n<task_skills>\n' + self.skills.opening + '\n</task_skills>\n'
+		run = self.runs[-1] if len(self.runs) > self._first_run else None
+		rendered_handback = self._handback_message
+		if self.planner_options.references and run and run.handback and rendered_handback:
+			header = handback_header(run)
+			if rendered_handback.startswith(header) and context.has_delegation(run.id, run.params.objective):
+				rendered_handback = handback_header(run, reference=True) + rendered_handback[len(header) :]
 		return context.render(
 			request,
 			agent_state,
 			frame,
-			run=self.runs[-1] if len(self.runs) > self._first_run else None,
-			handback=self._handback_message,
-			force_full=self.save_current and any(e.get('document_changed') for e in self._effects.values()),
+			run=run,
+			handback=rendered_handback,
+			force_full=any(e.get('document_changed') for e in self._effects.values()),
 			captures=self.captures.records[self._capture_start() :],
 			trace=self.trace,
 			step=self.step,
@@ -3640,6 +3640,8 @@ class JevExecutor:
 						self._typed_field = None
 						self._selected_field = None
 						self._last_handback_state = None
+						self._effect_basis = None
+						self._effects.clear()
 			if (
 				self.settings.reuse_state_after_delegate
 				and executed_names == ['delegate_subgoal']

@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from browser_use.agent.jev import decision
 from browser_use.agent.jev.checks import CheckGate
 from browser_use.agent.jev.context import PlannerContext, _rank_capture_links
@@ -236,6 +238,7 @@ async def test_collection_batch_rejects_may_submit_true(tmp_path, monkeypatch):
 
 async def test_collection_batch_auto_captures_on_pre_leave_and_handback_without_summary(httpserver, tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	item1 = serve_page(httpserver, '/item1', '<h1>Startup Story One</h1><p>Key lesson alpha</p><a href="/list">Back</a>')
 	item2 = serve_page(httpserver, '/item2', '<h1>Startup Story Two</h1><p>Key lesson beta</p>')
 	hub = serve_page(
@@ -589,3 +592,69 @@ def test_wave4_consecutive_scroll_down_guard_hands_back_at_six(tmp_path):
 	assert stop is not None and stop[0] == 'action_budget' and 'scrolled down 6 times' in stop[1]
 	executor.wave4_collection = False
 	assert executor._precheck(run, obs) is None
+
+
+async def test_wave4_skills_and_finish_answer_default_on_with_opt_out(tmp_path, monkeypatch):
+	for var in ('JEV_COST_PILOT', 'JEV_WAVE4_COLLECTION', 'JEV_SKILLS', 'JEV_FINISH_ANSWER'):
+		monkeypatch.delenv(var, raising=False)
+
+	aligned = make_agent(
+		'Collect top items',
+		[],
+		JevSettings(context_mode='aligned', jev_api_key='local-test', trace_path=tmp_path / 'default.jsonl'),
+	)
+	ex = aligned._jev
+	assert ex is not None
+	try:
+		assert ex.planner_context is not None and ex.planner_context.experiment == 'D'
+		assert ex.wave4_collection is True
+		assert ex.skills is not None
+		assert ex._finish_answer is True
+	finally:
+		await aligned.eventbus.stop(clear=True, timeout=3)
+		await ex.aclose()
+
+	# Explicit opt-out disables each switch cleanly.
+	monkeypatch.setenv('JEV_WAVE4_COLLECTION', '0')
+	monkeypatch.setenv('JEV_SKILLS', '0')
+	monkeypatch.setenv('JEV_FINISH_ANSWER', '0')
+	opt_out = make_agent(
+		'Collect top items',
+		[],
+		JevSettings(context_mode='aligned', jev_api_key='local-test', trace_path=tmp_path / 'optout.jsonl'),
+	)
+	ex_off = opt_out._jev
+	assert ex_off is not None
+	try:
+		assert ex_off.wave4_collection is False
+		assert ex_off.skills is None
+		assert ex_off._finish_answer is False
+	finally:
+		await opt_out.eventbus.stop(clear=True, timeout=3)
+		await ex_off.aclose()
+
+	# Unset JEV_SKILLS stays silently disabled outside aligned+isolated layout; explicit JEV_SKILLS=1 still errors.
+	for var in ('JEV_WAVE4_COLLECTION', 'JEV_SKILLS', 'JEV_FINISH_ANSWER'):
+		monkeypatch.delenv(var, raising=False)
+	legacy = make_agent(
+		'Legacy task',
+		[],
+		JevSettings(context_mode='legacy', jev_api_key='local-test', trace_path=tmp_path / 'legacy.jsonl'),
+	)
+	ex_legacy = legacy._jev
+	assert ex_legacy is not None
+	try:
+		assert ex_legacy.wave4_collection is False
+		assert ex_legacy.skills is None
+		assert ex_legacy._finish_answer is False
+	finally:
+		await legacy.eventbus.stop(clear=True, timeout=3)
+		await ex_legacy.aclose()
+
+	monkeypatch.setenv('JEV_SKILLS', '1')
+	with pytest.raises(ValueError, match='aligned isolated'):
+		make_agent(
+			'Legacy task',
+			[],
+			JevSettings(context_mode='legacy', jev_api_key='local-test', trace_path=tmp_path / 'legacy_err.jsonl'),
+		)

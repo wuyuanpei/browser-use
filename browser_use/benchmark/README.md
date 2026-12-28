@@ -14,10 +14,10 @@ uv pip install -r pyproject.toml --extra benchmark
 
 默认使用调试配置。Browser Use 从原来的 `PLANNER_*` 读取执行模型，独立终验从 `TEXT_MODEL_*` 读取模型。最终报告沿用原来的模型、服务和专用凭据，仅显式选择时用于当次运行。可用 `--profile-env` 读取已有的本机 Jev 配置，也可以在仓库的 `.env` 配置相同变量。若真实用例需要登录，可用 `BROWSER_USE_BENCHMARK_USER_DATA_DIR` 指定专用 Chrome 配置目录。
 
-Jev 的操作和目标置信门限默认都是 `0.8`。把对应参数设置为 `0` 即可关闭该门限。重新启动时传入 `0.8` 可恢复原值。模型弃权与提交检查仍参与执行判断。基线批次的 `manifest.json` 会记录实际门限。
+工作台启动 Jev 隔离模式默认启用 `aligned` 上下文、`smart` 智能截图（自动解析为 `extended` 候选管道）、`JEV_COST_PILOT=D`、`JEV_WAVE4_COLLECTION=1`、`JEV_SKILLS=1`、`JEV_FINISH_ANSWER=1`，且操作和目标置信门限默认均为 `0`（不拦截）。如需恢复历史 `0.8` 门限或回退 `legacy` 上下文，可在启动时显式传入参数或环境变量（如 `--jev-min-operation-probability 0.8 --jev-min-target-probability 0.8`、`BROWSER_USE_BENCHMARK_JEV_CONTEXT_MODE=legacy`、`JEV_WAVE4_COLLECTION=0`、`JEV_SKILLS=0`、`JEV_FINISH_ANSWER=0`）。模型弃权与提交检查仍参与执行判断。基线批次的 `manifest.json` 会记录实际门限与开关状态。
 
 ```powershell
-.venv\Scripts\python.exe -m browser_use.benchmark --jev-min-operation-probability 0 --jev-min-target-probability 0
+.venv\Scripts\python.exe -m browser_use.benchmark --jev-min-operation-probability 0.8 --jev-min-target-probability 0.8
 ```
 
 每条基线用例的执行上限默认是 345 秒。用 `--run-timeout 900` 可以提高诊断运行的执行预算，批次的 `manifest.json` 将实际预算写入 `limits.seconds`。评分仍使用 345 秒，报表中的 `within_time_limit` 按本次执行预算计算，`within_scoring_limit` 按 `scoring_seconds` 计算。

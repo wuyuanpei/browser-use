@@ -220,12 +220,18 @@ def runtime_settings(
 	mode = 'direct' if mode is None else mode
 	if mode not in ('direct', 'isolated', 'collaborative'):
 		raise ValueError('execution_mode must be direct, isolated, or collaborative')
-	jev_context_mode = os.getenv(JEV_CONTEXT_MODE_ENV, '').strip().lower() or 'legacy'
+	raw_context_mode = os.getenv(JEV_CONTEXT_MODE_ENV, '').strip().lower()
+	jev_context_mode = raw_context_mode or ('aligned' if mode == 'isolated' else 'legacy')
 	if jev_context_mode not in ('legacy', 'aligned'):
 		raise ValueError('jev_context_mode must be legacy or aligned')
 	if provider not in (None, '', PROVIDER) and not (provider == 'jev' and mode != 'direct'):
 		raise ValueError('测试台使用 Browser Use 执行。')
-	policy = screenshot_policy if screenshot_policy is not None else 'always' if screenshot_mode else 'off'
+	if screenshot_policy is not None:
+		policy = screenshot_policy
+	elif screenshot_mode:
+		policy = 'always'
+	else:
+		policy = 'smart' if mode != 'direct' else 'off'
 	if policy not in ('off', 'always', 'smart'):
 		raise ValueError('screenshot_policy must be off, always, or smart')
 	if mode == 'direct' and policy != 'off':
@@ -238,7 +244,9 @@ def runtime_settings(
 		key = os.getenv('TYPESAFE_API_KEY', '').strip()
 		if not key:
 			raise ValueError('Jev 执行需要服务器配置 TYPESAFE_API_KEY。')
-		configured = {field: value for field, env in JEV_PROBABILITY_ENV.items() if (value := os.getenv(env)) is not None}
+		configured: dict[str, Any] = {
+			field: value if (value := os.getenv(env)) is not None else 0.0 for field, env in JEV_PROBABILITY_ENV.items()
+		}
 		jev_settings = JevSettings.model_validate(configured)
 		jev = ModelEndpoint(model=jev_settings.jev_model, base_url=jev_settings.jev_base_url, api_key=key)
 		jev_probabilities = jev_settings.model_dump(include=set(JEV_PROBABILITY_ENV))

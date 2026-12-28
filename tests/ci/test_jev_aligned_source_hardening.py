@@ -319,7 +319,7 @@ async def test_source_runtime_save_current_and_read_across_scroll_without_smart(
 	httpserver, tmp_path, monkeypatch, policy: Literal['always', 'off']
 ):
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
-	monkeypatch.delenv('JEV_SKILLS', raising=False)
+	monkeypatch.setenv('JEV_SKILLS', '0')
 
 	intro_url = serve_page(httpserver, '/intro', '<h1>Intro evidence</h1><p>Initial note</p>')
 	article_url = serve_page(

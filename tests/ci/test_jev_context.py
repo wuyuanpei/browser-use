@@ -130,6 +130,7 @@ def test_changed_field_with_identical_viewport(tmp_path, reason, status, expecte
 @pytest.mark.parametrize('pilot', ['D', 'Source'])
 async def test_smart_jevs_hand_back_verified_changes_without_repeating_actions(httpserver, tmp_path, monkeypatch, pilot):
 	monkeypatch.setenv('JEV_COST_PILOT', pilot)
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	if pilot == 'Source':
 		monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'off')
 	url = serve_page(
@@ -182,8 +183,10 @@ async def test_smart_jevs_hand_back_verified_changes_without_repeating_actions(h
 
 
 @pytest.mark.parametrize('mode', ['legacy', 'aligned'])
-async def test_smart_only_attaches_requested_stage_images_in_both_arms(httpserver, tmp_path, mode):
+async def test_smart_only_attaches_requested_stage_images_in_both_arms(httpserver, tmp_path, monkeypatch, mode):
 	from tests.ci.test_jev_executor import _VisionJev
+
+	monkeypatch.setenv('JEV_SKILLS', '0')
 
 	url = serve_page(
 		httpserver,

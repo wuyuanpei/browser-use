@@ -695,9 +695,10 @@ def test_subgoal_progress_key_distinguishes_pagination_masks_clocks_and_ignores_
 
 @pytest.mark.parametrize('context_mode', ['legacy', 'aligned'])
 async def test_pagination_numeric_only_changes_do_not_trigger_stagnation_stop_loss(
-	jev_browser, httpserver, tmp_path, context_mode: Literal['legacy', 'aligned']
+	jev_browser, httpserver, tmp_path, monkeypatch, context_mode: Literal['legacy', 'aligned']
 ):
 	"""Paginating 7+ pages on the same URL with only page numbers/IDs and aria-current changing must NOT trigger stop-loss."""
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	url = serve_page(
 		httpserver,
 		f'/pagination-{context_mode}',
@@ -835,6 +836,7 @@ async def test_background_tab_url_churn_does_not_prevent_stagnation_stop_loss(
 	jev_browser, httpserver, tmp_path, monkeypatch, context_mode: Literal['legacy', 'aligned']
 ):
 	"""A background tab mutating its URL/title on every step must NOT reset _no_progress_runs or suppress stop-loss."""
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	from browser_use.agent.jev.views import NO_PROGRESS_FINISH_LIMIT
 	from browser_use.browser.events import CloseTabEvent
 
@@ -925,6 +927,7 @@ async def test_ticking_clock_and_live_counter_still_trigger_stagnation_stop_loss
 	jev_browser, httpserver, tmp_path, monkeypatch, context_mode: Literal['legacy', 'aligned']
 ):
 	"""A static page with a ticking clock, relative timer, and live counter must still trigger stagnation_stop_loss."""
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	from browser_use.agent.jev.views import NO_PROGRESS_FINISH_LIMIT
 
 	url = serve_page(

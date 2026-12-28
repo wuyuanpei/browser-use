@@ -1238,8 +1238,10 @@ $('model-profile').addEventListener('change', () => {
 $('execution-mode').value = executionChoice;
 $('execution-mode').addEventListener('change', () => {
   editingRunSettings = true;
+  const prev = executionChoice;
   executionChoice = $('execution-mode').value;
   if (executionChoice === 'direct') screenshotChoice = 'off';
+  else if (prev === 'direct' && screenshotChoice === 'off') screenshotChoice = 'smart';
   controls();
 });
 for (const policy of ['off', 'always', 'smart']) {
@@ -1254,8 +1256,14 @@ fetch("/api/state")
       option.disabled = s.jev_configured === false;
       if (option.disabled) option.title = '服务器需要配置 TYPESAFE_API_KEY';
     }
+    if (!editingRunSettings && s.jev_configured !== false) {
+      executionChoice = 'isolated';
+      screenshotChoice = 'smart';
+      $('execution-mode').value = executionChoice;
+    }
     modelProfiles = s.model_profiles || [];
     renderModelProfile();
+    controls();
     if (view === 'free') { state = s; render(); }
   })
   .catch(() => {

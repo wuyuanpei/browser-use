@@ -248,7 +248,7 @@ async def test_disabled_skills_preserve_literal_route(tmp_path, monkeypatch):
 	field, obs = observation()
 	obs.candidates['TYPE_TEXT'] = [field]
 	choice = Decision(operation='TYPE_TEXT', operation_probability=1, target=field)
-	monkeypatch.delenv('JEV_SKILLS', raising=False)
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	off_agent = make_agent(
 		'Insert the link Example with destination https://example.org/ into the article.',
 		[],

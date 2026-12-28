@@ -19,6 +19,7 @@ URL = 'https://example.test/reviews'
 
 async def test_planner_retry_reports_safe_budget_and_real_field_errors(tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	agent = make_agent(
 		'Read the reports',
 		[],

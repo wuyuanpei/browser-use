@@ -445,9 +445,15 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 				caller_llm = self.llm
 				cap = active_jev.planner_max_tokens
+				raw_finish_answer = os.getenv('JEV_FINISH_ANSWER')
+				finish_answer_enabled = (
+					True if raw_finish_answer is None else raw_finish_answer.strip().lower() not in ('0', 'false', 'off', '')
+				)
 				if (
 					active_jev.mode == 'isolated'
-					and os.getenv('JEV_FINISH_ANSWER') == '1'
+					and active_jev.context_mode == 'aligned'
+					and override_system_message is None
+					and finish_answer_enabled
 					and not active_jev.answer_prompt
 					and 'planner_max_tokens' not in active_jev.model_fields_set
 				):

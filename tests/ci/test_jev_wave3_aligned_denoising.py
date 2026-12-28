@@ -262,8 +262,8 @@ def test_skills_and_finish_answer_combined_prompt_is_consistent_across_templates
 
 
 async def test_injected_agent_state_refreshes_stale_framework_prompt_and_preserves_custom(tmp_path, monkeypatch):
-	monkeypatch.delenv('JEV_SKILLS', raising=False)
-	monkeypatch.delenv('JEV_FINISH_ANSWER', raising=False)
+	monkeypatch.setenv('JEV_SKILLS', '0')
+	monkeypatch.setenv('JEV_FINISH_ANSWER', '0')
 	a1 = make_agent(
 		'Do task',
 		[],
@@ -294,8 +294,8 @@ async def test_injected_agent_state_refreshes_stale_framework_prompt_and_preserv
 		assert a2._jev is not None
 		await a2._jev.aclose()
 
-	monkeypatch.delenv('JEV_SKILLS', raising=False)
-	monkeypatch.delenv('JEV_FINISH_ANSWER', raising=False)
+	monkeypatch.setenv('JEV_SKILLS', '0')
+	monkeypatch.setenv('JEV_FINISH_ANSWER', '0')
 	a_custom = Agent(
 		task='Custom task',
 		llm=create_mock_llm([]),

@@ -48,6 +48,7 @@ async def test_malformed_page_text_can_be_archived_and_fingerprinted(jev_browser
 
 async def test_retain_before_navigation_and_finish(httpserver, tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	first = serve_page(httpserver, '/one', '<h1>First record</h1><a href="/two">More</a>')
 	second = serve_page(httpserver, '/two', '<h1>Second record</h1>')
 	fake = FakeJev(httpserver, [{'operation': 'STEP_DONE'}])
@@ -77,6 +78,7 @@ async def test_retain_before_navigation_and_finish(httpserver, tmp_path, monkeyp
 @pytest.mark.parametrize(('enabled', 'save_last'), [(False, True), (True, True), (True, False)])
 async def test_scroll_evidence_reaches_decision_planner_and_answer(httpserver, tmp_path, monkeypatch, enabled, save_last):
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	url = serve_page(
 		httpserver,
 		'/reading',
@@ -343,6 +345,7 @@ def test_saved_card_skips_unconfirmed_titles(tmp_path, conflict):
 
 async def test_source_saves_viewports_without_unseen_dom_text(httpserver, tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	url = serve_page(
 		httpserver,
 		'/long-article',
@@ -463,6 +466,7 @@ def test_source_schemas_stay_local_to_opted_in_agents(httpserver, tmp_path, monk
 
 	opts = settings(httpserver, tmp_path)
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	reader = make_agent('Read', [], opts)
 	assert action_names(reader._planner_output_format()) == {'delegate_subgoal', 'edit_rich_text', 'finish'}
 	assert action_names(reader.PlannerDoneAgentOutput) == {'finish'}

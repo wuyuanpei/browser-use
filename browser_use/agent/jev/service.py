@@ -465,10 +465,7 @@ class JevExecutor:
 			and agent.settings.override_system_message is None
 		)
 		raw_w4 = os.environ.get('JEV_WAVE4_COLLECTION')
-		if raw_w4 is not None:
-			w4_enabled = raw_w4.strip().lower() not in ('0', 'false', 'off', '')
-		else:
-			w4_enabled = bool(self.save_current)
+		w4_enabled = True if raw_w4 is None else raw_w4.strip().lower() not in ('0', 'false', 'off', '')
 		self.wave4_collection = bool(
 			self.planner_context is not None and agent.settings.override_system_message is None and w4_enabled
 		)
@@ -547,16 +544,17 @@ class JevExecutor:
 			and not agent.sensitive_data
 			and agent.settings.override_system_message is None
 		)
-		self.skills = None
-		if os.getenv('JEV_SKILLS') == '1':
-			if not layout:
-				raise ValueError('JEV_SKILLS requires aligned isolated mode without sensitive_data or a system override.')
-			self.skills = skill_runtime.SkillRuntime(self)
+		raw_skills = os.getenv('JEV_SKILLS')
+		skills_enabled = True if raw_skills is None else raw_skills.strip().lower() not in ('0', 'false', 'off', '')
+		if raw_skills is not None and skills_enabled and not layout:
+			raise ValueError('JEV_SKILLS requires aligned isolated mode without sensitive_data or a system override.')
+		self.skills = skill_runtime.SkillRuntime(self) if (layout and skills_enabled) else None
+		raw_finish_answer = os.getenv('JEV_FINISH_ANSWER')
+		finish_answer_enabled = (
+			True if raw_finish_answer is None else raw_finish_answer.strip().lower() not in ('0', 'false', 'off', '')
+		)
 		self._finish_answer = (
-			layout
-			and not settings.answer_prompt
-			and self.helpers.models['answer'] is agent.llm
-			and os.getenv('JEV_FINISH_ANSWER') == '1'
+			layout and not settings.answer_prompt and self.helpers.models['answer'] is agent.llm and finish_answer_enabled
 		)
 		self._finish_evidence = FinishEvidence() if self._finish_answer else None
 		self._finish_gap_reviewed = False

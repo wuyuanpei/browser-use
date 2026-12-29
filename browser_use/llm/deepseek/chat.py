@@ -130,6 +130,23 @@ class ChatDeepSeek(BaseChatModel):
 			pos = max(start + 1, end)
 		return None
 
+	@staticmethod
+	def _salvage_trailing_brackets(content: str, output_format: type[T]) -> T | None:
+		stripped = content.strip()
+		if not stripped.startswith('{'):
+			return None
+		try:
+			parsed, end = json.JSONDecoder().raw_decode(stripped, 0)
+		except json.JSONDecodeError:
+			return None
+		trailing = stripped[end:].strip()
+		if not isinstance(parsed, dict) or not trailing or not (set(trailing) <= {'}', ']'}):
+			return None
+		try:
+			return output_format.model_validate(parsed)
+		except ValidationError:
+			return None
+
 	@overload
 	async def ainvoke(
 		self,
@@ -251,6 +268,13 @@ class ChatDeepSeek(BaseChatModel):
 				except (json.JSONDecodeError, ValidationError) as e:
 					if output_format is None:
 						raise
+					salvaged = self._salvage_trailing_brackets(raw_args, output_format) if isinstance(raw_args, str) else None
+					if salvaged is not None:
+						return ChatInvokeCompletion(
+							completion=salvaged,
+							usage=self._get_usage(resp),
+							stop_reason=getattr(resp.choices[0], 'finish_reason', None),
+						)
 					raise ModelOutputFormatError(
 						str(e),
 						model=self.name,
@@ -284,7 +308,13 @@ class ChatDeepSeek(BaseChatModel):
 				content = resp.choices[0].message.content
 				if not content:
 					raise ModelProviderError('Empty JSON content in DeepSeek response', model=self.name)
-				parsed = output_format.model_validate_json(content)
+				try:
+					parsed = output_format.model_validate_json(content)
+				except ValidationError:
+					salvaged = self._salvage_trailing_brackets(content, output_format)
+					if salvaged is None:
+						raise
+					parsed = salvaged
 				return ChatInvokeCompletion(
 					completion=parsed,
 					usage=self._get_usage(resp),

@@ -93,6 +93,7 @@ class CaptureStore:
 		self._scroll_previews: list[dict[str, str | int]] = []
 		self._scroll_chain: tuple[str, int, str, str, int] | None = None
 		self._scroll_full_run: str | None = None
+		self._exact_url_lines: dict[str, set[str]] = {}
 
 	def start_task(self) -> None:
 		"""Allow the new task to collect a fresh copy while retaining prior captures."""
@@ -100,10 +101,19 @@ class CaptureStore:
 		self._scroll_previews.clear()
 		self._scroll_chain = None
 		self._scroll_full_run = None
+		self._exact_url_lines.clear()
 
 	def is_saved(self, url: str, text: str) -> bool:
 		previous = self._saved_text.get(document_key(url), [])
 		return bool(previous) and all(any(line in body for body in previous) for line in content_lines(text))
+
+	def is_exact_url_covered(self, url: str, text: str) -> bool:
+		"""Exact full-URL+fragment coverage check (safe for SPA views sharing one base URL)."""
+		lines = content_lines(text)
+		if not lines:
+			return True
+		seen = self._exact_url_lines.get(url)
+		return bool(seen) and all(line in seen for line in lines)
 
 	def available(self, obs: Observation) -> bool:
 		return (
@@ -159,6 +169,7 @@ class CaptureStore:
 		self.records.append(record)
 		if scroll_start is None:
 			self._saved_text.setdefault(document_key(record.url), []).append(' '.join(content_lines(record.text)))
+		self._exact_url_lines.setdefault(record.url, set()).update(content_lines(record.text))
 		return record
 
 	def retain_scroll(self, run_id: str, target: str, before: Observation, after: Observation) -> Capture | None:
@@ -194,6 +205,8 @@ class CaptureStore:
 		if not text.strip() or self._scroll_full_run == run_id:
 			return None
 		if any(r.scroll_start == start and r.text == text and r.links == observed_link_pairs(obs.links) for r in prior):
+			return None
+		if self.is_exact_url_covered(obs.url, text):
 			return None
 		if len(text) + sum(len(r.text) for r in prior) > PAGE_TEXT_LIMIT:
 			self._scroll_full_run = run_id
@@ -243,6 +256,7 @@ class CaptureStore:
 		run_id: str | None = None,
 		*,
 		first_capture: int | None = None,
+		collected_objects: list[dict] | None = None,
 	) -> dict | None:
 		available = self.available(obs)
 		full = run_id is not None and self._scroll_full_run == run_id
@@ -258,7 +272,7 @@ class CaptureStore:
 				and urlsplit(r.url).username is None
 				and not any(ch.isspace() or ord(ch) < 32 for ch in r.url)
 			]
-		if not available and not records and not full:
+		if not available and not records and not full and not collected_objects:
 			return None
 		pages = []
 		chain = self._scroll_chain
@@ -293,6 +307,7 @@ class CaptureStore:
 		return {
 			**({'earlier_views': reading} if reading else {}),
 			**({'scroll_storage_full': True} if full else {}),
+			**({'collected_objects': collected_objects} if collected_objects else {}),
 			'collect_available': available,
 			'current_page_saved': self.is_saved(obs.url, obs.visible_text),
 			'collected_pages': pages,

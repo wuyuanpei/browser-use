@@ -364,6 +364,10 @@ class SourceDelegateParams(DelegateSubgoalParams):
 		default=False,
 		description='Keep earlier views while scrolling to read one source. State the object, remaining items and conditions in completion.',
 	)
+	collection_batch: bool = Field(
+		default=False,
+		description='Read-only multi-item collection stage (requires may_submit=false, forbids writes). Automatically captures each visited item before leaving so several homogeneous items can be gathered in one stage.',
+	)
 
 
 class SourceDelegateParamsSmart(SourceDelegateParams, DelegateSubgoalParamsSmart):
@@ -568,6 +572,9 @@ class SubgoalRun(JevModel):
 	review_delegation: bool = False
 	screenshot_declared: bool | None = None
 	rejected_fingerprint: str | None = None  # set when this run re-delegates a rejected STEP_DONE
+	batch_hub_url: str | None = Field(default=None, exclude=True)
+	batch_route_visits: dict[tuple[str, str, int, str], int] = Field(default_factory=dict, exclude=True)
+	batch_stalled_detail: str | None = Field(default=None, exclude=True)
 	status: Literal['active', 'handed_back'] = 'active'
 	handback: Handback | None = None
 

@@ -16,7 +16,9 @@ COLLECT_RULE = (
 	'COLLECT saves the current viewport text, while browser_state can include other items offscreen. '
 	'Use COLLECT only when the viewport shows requested item details or fields that would be lost after '
 	'scrolling or navigating (skip bare search-result lists, unexpanded stubs, or tag-only posts without '
-	'requested text). For multi-item reading, one stage may expand and COLLECT multiple qualifying items '
+	'requested text). Do not use COLLECT to read form or questionnaire prompts/options you are filling on '
+	'the current page; scroll within the requested question range and read browser_state instead. '
+	'For multi-item reading, one stage may expand and COLLECT multiple qualifying items '
 	'sequentially, and one capture can cover items visible together. Associate an expand control with its '
 	'own item using its container or surrounding text.'
 )
@@ -51,12 +53,30 @@ class PlannerOptions:
 			raise ValueError(f'Invalid {env_name}')
 		return cls(**dict.fromkeys(parts, True))
 
-	def extend_prompt(self, extension: str | None, *, save_current: bool = False) -> str | None:
+	def extend_prompt(
+		self,
+		extension: str | None,
+		*,
+		save_current: bool = False,
+		wave4_collection: bool = False,
+	) -> str | None:
 		rules = []
 		if self.layout:
 			if not save_current:
 				rules.append(f'If COLLECT is available: {COLLECT_RULE}')
 			rules.append(f'On handback: {REVIEW_RULE}')
+		if wave4_collection and not save_current:
+			rules.append(
+				'Collection efficiency: When <viewport_links> already lists the requested item URLs alongside complete visible details, '
+				'answer directly without opening each link. On filtered list pages (such as hotels, products, or rankings) where every '
+				'requested field (names, prices, ratings) is already fully visible on the list cards, stop at the top of the filtered list '
+				'and answer directly in list order without blindly scrolling or opening individual detail pages; if any requested detail '
+				'(such as full post/answer text or recommendation reasons) is truncated or absent on the list, expand or open that item '
+				'first and never infer missing text from memory. When <iframe_status> reports complete visible [iframe] text, treat those '
+				'[iframe] lines as the full body and report them verbatim without extra scroll retries. Keep thinking, '
+				'evaluation_previous_goal, next_goal, and reason ultra-brief (<=1 short phrase/sentence each, no repetition); keep '
+				'objective, completion, and finish.answer complete and faithful to observed evidence.'
+			)
 		if self.finish:
 			rules.append(
 				'For finish only, set memory to "". Keep concrete observations and any unverified requirements '

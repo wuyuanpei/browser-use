@@ -105,11 +105,19 @@ def source_prompt(template: str) -> str:
 			'For reading, choose a source that shows the requested fields together when possible. '
 			'Check which distinct items and fields the source supports. If something is missing, seek the view '
 			'that can supply it. For reading across screens of one source, delegate with read_across_scroll=true. '
+			'For gathering multiple homogeneous items across links, tabs, or a filtered list (after search/filters '
+			'are set), delegate ONE read-only stage with collection_batch=true and may_submit=false: visited item '
+			'pages and scroll views are captured automatically before leaving, without per-item Planner round-trips. '
+			'Track captured items via <evidence_update> (obj/cap IDs) and cite concise obj/cap IDs in memory '
+			'instead of copying long item bodies across turns. '
 			'Specify the object and outstanding requirements. Review saved scroll views by source and step. '
 			'They may overlap or include other objects. link_refs labels have saved URLs available to the answer helper. '
 			'Use COLLECT for other intermediate views. For evidence already in the '
-			'current viewport, set save_current=true inside the next delegate_subgoal or finish. '
-			'This saves the current original before navigation. Finish when the requirements are supported.',
+			'current viewport that will be left behind, set save_current=true inside the next delegate_subgoal or finish '
+			'(do not set save_current=true on bare navigation/homepage/filter shell pages). '
+			'Keep thinking (<=1 brief sentence), memory (compact state/IDs only), and delegate_subgoal fields '
+			'(objective/completion/reason each <=1 crisp sentence without repeating facts) concise; keep finish.answer complete. '
+			'Finish when the requirements are supported.',
 		)
 		.replace(
 			'The action list contains exactly one action: delegate_subgoal, edit_rich_text, or finish.',

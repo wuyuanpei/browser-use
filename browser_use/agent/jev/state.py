@@ -73,6 +73,7 @@ _VIEWPORT_TEXT_BODY = r"""((clip, limit = 50000, includeFrames = true) => {
 	const topClip = clip || {left: 0, top: 0, right: vw, bottom: vh};
 	const inViewport = (rects) => intersects(rects, topClip);
 	const lines = [];
+	const frameStats = [];
 	let total = 0;
 	const readDocument = (doc, clip, prefix) => {
 		const root = doc.body || doc.documentElement;
@@ -141,7 +142,24 @@ _VIEWPORT_TEXT_BODY = r"""((clip, limit = 50000, includeFrames = true) => {
 			if (childClip.right <= childClip.left || childClip.bottom <= childClip.top) continue;
 			try {
 				const child = frame.contentDocument;
-				if (child?.defaultView) readDocument(child, childClip, '[iframe] ');
+				if (child?.defaultView) {
+					const beforeLines = lines.length;
+					readDocument(child, childClip, '[iframe] ');
+					const addedLines = lines.length - beforeLines;
+					if (addedLines > 0) {
+						const fRoot = child.scrollingElement || child.documentElement;
+						const atTop = !fRoot || fRoot.scrollTop <= 2;
+						const atBottom = !fRoot || fRoot.scrollTop + fRoot.clientHeight >= fRoot.scrollHeight - 2;
+						const clipped = rect.top < clip.top - 2 || rect.bottom > clip.bottom + 2;
+						const images = child.querySelectorAll ? child.querySelectorAll('img').length : 0;
+						frameStats.push({
+							lines: addedLines,
+							complete: atTop && atBottom && !clipped,
+							atBottom: atBottom && !clipped,
+							images,
+						});
+					}
+				}
 			} catch (error) {
 				if (error.name !== 'SecurityError') throw error;
 			}
@@ -243,7 +261,7 @@ _VIEWPORT_BODY = (
 		centerEmbeddedCanScrollDown, centerEmbeddedCanScrollUp};
 	const viewport = {centerScroll: scrollAtCenter, url: location.href, title: document.title.toWellFormed(), document: performance.timeOrigin,
 		scroll: [scrollX, scrollY], text: lines.join('\n').slice(0, LIMIT).toWellFormed(), links, viewport: {width: vw, height: vh},
-		scrollDiagnostics};
+		scrollDiagnostics, iframeStats: frameStats};
 """
 )
 VISIBLE_TEXT_SCRIPT = _VIEWPORT_BODY + 'return viewport; })()'

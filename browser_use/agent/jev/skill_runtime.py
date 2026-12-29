@@ -262,9 +262,31 @@ def _editor_guide(text: str, executor: bool) -> str:
 	return text.replace(' A fill at the caret uses plain text.', '')
 
 
+def _form_guide(text: str, executor: bool) -> str:
+	"""Project form/picker snapshot-parameter recipes onto browser_state scrolling without COLLECT misuse."""
+	text = text.replace(
+		'A long form continues below the viewport in a folded "▸ [sN]" line — list it with browser_snapshot({"ref": "sN"}) to get those fields and their refs too.',
+		'For a form longer than one screen, scroll within the requested question/field range (never scroll past the requested range or use COLLECT to read form questions).'
+		if executor
+		else 'For a form longer than one screen, delegate scrolling within the requested question/field range and read browser_state (never scroll past the requested range or use COLLECT to read form questions).',
+	)
+	text = text.replace(
+		'A plain snapshot only lists the viewport, so for a form longer than one screen use browser_snapshot({"full_page": true}); for a single value, browser_snapshot({"query": "<the value>"}) confirms it is on the page.',
+		'Only act within the delegated question/field range and stop once it is filled.'
+		if executor
+		else 'For a form longer than one screen, verify each completed section in browser_state before moving on; only scroll back for sections not yet verified.',
+	)
+	text = text.replace(
+		'if the picker is not there, it is behind a folded "▸ [sN]" line — expand that line with browser_snapshot({"ref": "sN"}).',
+		'if the picker is not visible in browser_state, scroll to reveal it.',
+	)
+	return text
+
+
 def adapt(text: str, *, executor: bool = False) -> str:
 	"""Keep source examples as data and name the available action equivalents."""
 	text = _editor_guide(text, executor)
+	text = _form_guide(text, executor)
 	aliases = {
 		'browser_navigate': 'delegate_subgoal.start_url',
 		'browser_click': 'delegate CLICK',

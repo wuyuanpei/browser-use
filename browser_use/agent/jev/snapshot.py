@@ -72,6 +72,50 @@ def exact_reference(current: PageFrame, previous: PageFrame, step: int, *, full:
 _CONTROL = re.compile(
 	r'^(\t*(?:\|SHADOW\((?:open|closed)\)\|)?\*?)\[(\d{1,12})\]<([a-zA-Z][\w:-]*)(.*?) />( <!-- SVG content collapsed -->)?$'
 )
+_EMPTY_WRAPPER = re.compile(
+	r'^\t*\*?\[\d+\]<(?:div|span|i|svg|img|li|ul|p|section|article|header|footer|nav)(?:\s*/)?\s*>(?: <!-- SVG content collapsed -->)?$'
+)
+_INDEXED_TAG = re.compile(r'^(\t*)(\*?)\[\d+\]<([a-zA-Z][\w:-]*)([^>]*)>(.*)$')
+_STRUCTURAL_LINE = re.compile(r'^\t*(?:\*?\[\d+\]|\|scroll|\|SHADOW|\|IFRAME)')
+
+
+def compact_isolated_outline(frame: PageFrame) -> PageFrame:
+	"""Lossless DOM compaction for isolated Planner (never clicks by index): drop empty wrappers, strip numeric [idx], inline single-child text."""
+	if _incomplete(frame):
+		return frame
+	head, marker, body = frame.browser_state.partition('\nInteractive elements:\n')
+	if not marker or marker in body:
+		return frame
+	kept = [line for line in body.split('\n') if not _EMPTY_WRAPPER.fullmatch(line)]
+	out: list[str] = []
+	i = 0
+	total = len(kept)
+	while i < total:
+		line = kept[i]
+		match = _INDEXED_TAG.match(line)
+		if match:
+			tabs, star, tag, attrs, tail = match.groups()
+			attrs = attrs.rstrip()
+			if attrs.endswith('/'):
+				attrs = attrs[:-1].rstrip()
+			if not tail.strip() and i + 1 < total:
+				nxt = kept[i + 1]
+				if nxt.startswith(tabs + '\t') and not _STRUCTURAL_LINE.match(nxt):
+					tail = ' ' + nxt.strip()
+					i += 1
+			indent = ' ' * min(len(tabs), 4)
+			out.append(f'{indent}{star}-{tag}{attrs}{tail}')
+		else:
+			stripped = line.lstrip('\t')
+			indent = ' ' * min(len(line) - len(stripped), 4)
+			out.append(f'{indent}{stripped}')
+		i += 1
+	text = head + '\nInteractive outline (- element, * new, indentation shows nesting):\n' + '\n'.join(out)
+	return (
+		replace(frame, browser_state=text, source_browser_state=frame.browser_state)
+		if len(text) < len(frame.browser_state)
+		else frame
+	)
 
 
 def planner_outline(frame: PageFrame, nodes: dict[int, 'EnhancedDOMTreeNode']) -> PageFrame:

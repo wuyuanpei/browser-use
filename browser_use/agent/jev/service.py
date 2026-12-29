@@ -141,14 +141,18 @@ def _loading_only(title: str, text: str) -> bool:
 	)
 
 
-def _carousel_indicator(text: str) -> str | None:
-	# A bare 1/10 is indistinguishable from a date. Require a gallery label or a standalone spaced counter.
+def _carousel_indicator(text: str, *, gallery_size: int = 0) -> str | None:
+	# Compact counters need independent evidence of the gallery size in the same foreground.
 	for line in rules.content_lines(text):
 		match = re.search(
 			r'(?:轮播图?|图集|图片|照片|幻灯片|\bslide)\s*[:：]?\s*(\d{1,2}\s*/\s*\d{1,2})(?![\d/.年月日分星杯页])', line, re.I
 		)
 		counter = match[1] if match else line
-		if match or re.fullmatch(r'\d{1,2} / \d{1,2}', line):
+		if (
+			match
+			or re.fullmatch(r'\d{1,2} / \d{1,2}', line)
+			or (gallery_size >= 2 and re.fullmatch(rf'\d{{1,2}}/{gallery_size}', line))
+		):
 			current, total = map(int, counter.split('/'))
 			if 1 <= current <= total and total >= 2:
 				return counter
@@ -1428,10 +1432,12 @@ class JevExecutor:
 				node = stack.pop()
 				visited += 1
 				orig = getattr(node, 'original_node', node) if verified else node
-				if verified and (getattr(node, 'excluded_by_parent', False) or getattr(node, 'ignored_by_paint_order', False)):
+				if verified and getattr(node, 'ignored_by_paint_order', False):
 					continue
 				if children := getattr(node, 'children', None):
 					stack.extend(children)
+				if verified and getattr(node, 'excluded_by_parent', False):
+					continue
 				tag = getattr(orig, 'tag_name', None)
 				if tag not in ('video', 'img') or (verified and not getattr(orig, 'is_visible', False)):
 					continue
@@ -2508,24 +2514,33 @@ class JevExecutor:
 			self.trace.write('vision_unavailable', self.step, run_id=run.id, vision_trigger=run.vision_source)
 		return image
 
-	def _build_action_receipts(self) -> dict[str, decision.ActionReceipt]:
-		"""Index the latest bound capture for each unambiguous full URL in this task."""
+	def _build_action_receipts(self) -> dict[tuple[str, int], decision.ActionReceipt]:
+		"""A capture can confirm its opening click, never all clicks sharing a URL."""
 		if not self.collection_skills_enabled:
 			return {}
-		records = {record.id: record for record in self.captures.records[self._capture_start() :]}
-		objects = {obj.object_id: obj for obj in self.evidence_ledger.objects}
-		by_url: dict[str, dict[str, decision.ActionReceipt]] = {}
+		actions = {(a.run_id, a.step): a for a in self._task_scoped_actions() if a.executed}
+		records = {r.id: r for r in self.captures.records[self._capture_start() :]}
+		objects = {o.object_id: o for o in self.evidence_ledger.objects}
+		url_counts = Counter(o.url for o in objects.values())
+		receipts: dict[tuple[str, int], decision.ActionReceipt] = {}
 		for binding in self.evidence_ledger.bindings:
 			record = records.get(binding.capture_id)
 			obj = objects.get(binding.object_id)
-			if not record or not obj or not record.url or record.url != binding.url or obj.url != record.url:
+			if not record or not obj or not record.run_id or not record.url or record.id not in obj.capture_ids:
 				continue
-			if record.id not in obj.capture_ids:
+			if record.url != binding.url or obj.url != record.url or url_counts[record.url] != 1:
 				continue
-			receipts = by_url.setdefault(record.url, {})
-			if obj.object_id not in receipts or record.step >= receipts[obj.object_id].step:
-				receipts[obj.object_id] = decision.ActionReceipt(record.id, obj.object_id, record.step)
-		return {url: next(iter(matches.values())) for url, matches in by_url.items() if len(matches) == 1}
+			step = record.step - 1
+			while action := actions.get((record.run_id, step)):
+				if action.status != 'executed_ok' or action.url_after != record.url:
+					break
+				if action.operation == 'WAIT' and action.url_before == record.url:
+					step -= 1
+					continue
+				if action.operation == 'CLICK' and action.url_before != record.url:
+					receipts[(record.run_id, step)] = decision.ActionReceipt(record.id, obj.object_id, record.step)
+				break
+		return receipts
 
 	def _system1_request(
 		self,

@@ -3,7 +3,7 @@ name: xiaohongshu
 description: "Xiaohongshu / RedNote (小红书) — search notes with time filters and sorting, read a note's body / images / comments, like and favourite, counts, creation topics in the creator platform."
 metadata:
   kind: site
-  version: "7"
+  version: "8"
   status: verified
   sites: "xiaohongshu.com, *.xiaohongshu.com"
   keywords: "xiaohongshu, 小红书, rednote"
@@ -15,7 +15,7 @@ A 扫码登录 wall blocks searching and reading → agent_request_takeover.
 
 ## Search notes, time range and sorting
 - Prefer the search box over category tags unless the user asked for a tag.
-- Time range and sorting: click the visible time range or sort option (最新 / 最多点赞 / 最多评论 / 最多收藏) under 筛选. If the panel is hidden, use browser_hover only with an observed index. 近一周 / 7天 = 一周内 and 近半年 / 6个月 = 半年内. The 综合 tab differs from the 综合 sort option. Recheck the time filter after each new search or sort change. Reapply it if lost.
+- Time range and sorting: click the visible time range or sort option (最新 / 最多点赞 / 最多评论 / 最多收藏) under 筛选. If hidden, delegate opening 筛选 via an offered CLICK and recheck visible options. If unavailable, report the filter as unverified. 近一周 / 7天 = 一周内 and 近半年 / 6个月 = 半年内. The 综合 tab differs from the 综合 sort option. Recheck the time filter after each new search or sort change. Reapply it if lost.
 - For an open-ended question, a visibly labelled 点点 AI answer may be used, attributed as 小红书点点 AI 总结. For requested notes or creation topics, use the corresponding site entries.
 
 ## Open and read a note (link, overlay, comments)

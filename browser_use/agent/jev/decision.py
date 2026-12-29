@@ -163,7 +163,7 @@ class ActionReceipt(NamedTuple):
 
 
 def action_state(
-	record: ActionRecord, *, include_run: bool = False, receipts: dict[str, ActionReceipt] | None = None
+	record: ActionRecord, *, include_run: bool = False, receipts: dict[tuple[str, int], ActionReceipt] | None = None
 ) -> dict[str, Any]:
 	row: dict[str, Any] = {'run': record.run_id} if include_run else {'n': record.n}
 	row['operation'] = record.operation
@@ -181,8 +181,8 @@ def action_state(
 	if record.page_changed is not None:
 		row['page_changed'] = record.page_changed
 	if receipts and record.operation == 'CLICK' and record.status == 'executed_ok' and record.url_after:
-		receipt = receipts.get(record.url_after)
-		if receipt and receipt.step >= record.step:
+		receipt = receipts.get((record.run_id, record.step))
+		if receipt and receipt.step > record.step:
 			row.update(collected_capture=receipt.capture_id, collected_object=receipt.object_id)
 	return row
 
@@ -195,7 +195,7 @@ def build_state(
 	research: dict[str, Any] | None = None,
 	*,
 	vision: tuple[str, PreparedImage] | None = None,
-	receipts: dict[str, ActionReceipt] | None = None,
+	receipts: dict[tuple[str, int], ActionReceipt] | None = None,
 ) -> dict[str, Any]:
 	state: dict[str, Any] = {}
 	if research and any(research.get(k) for k in ('collect_available', 'collected_pages', 'collected_objects')):

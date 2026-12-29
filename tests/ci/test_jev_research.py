@@ -124,6 +124,34 @@ async def test_mail_click_receipts_in_system1_and_final_answer(tmp_path, monkeyp
 	await close_driver(agent)
 
 
+@pytest.mark.parametrize('barrier', ['different_run', 'back', 'gap', 'same_url', 'wait', 'other_click'])
+async def test_only_the_contiguous_opener_can_receive_a_capture(tmp_path, monkeypatch, barrier):
+	agent = offline_agent(tmp_path, monkeypatch)
+	ex = agent._jev
+	assert ex is not None
+	try:
+		click = mail_click(1, 4)
+		url = click.url_after
+		assert url is not None
+		ex.task_actions.append(click)
+		if barrier == 'same_url':
+			click.url_before = url
+		if barrier in ('back', 'wait', 'other_click'):
+			operation = {'back': 'GO_BACK', 'wait': 'WAIT', 'other_click': 'CLICK'}[barrier]
+			ex.task_actions.append(click.model_copy(update={'n': 2, 'step': 5, 'operation': operation, 'url_before': url}))
+		step = 5 if barrier in ('different_run', 'same_url') else 6
+		run = 'sg2' if barrier == 'different_run' else 'sg1'
+		record = ex.captures.add(run, step, {'url': url, 'title': 'Mail', 'text': 'Body'}, summarize=False)
+		ex._bind_evidence(record, 'collect')
+		rows = mail_history(ex)
+		assert [row.get('collected_capture') for row in rows if 'collected_capture' in row] == (
+			['p1'] if barrier == 'wait' else []
+		)
+		assert all(row['result'] == 'ok' for row in rows)
+	finally:
+		await close_driver(agent)
+
+
 async def test_receipt_requires_one_bound_object_in_the_current_task(tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_WAVE4_COLLECTION', '1')
 	monkeypatch.setenv('JEV_SKILLS', '1')
@@ -139,7 +167,7 @@ async def test_receipt_requires_one_bound_object_in_the_current_task(tmp_path, m
 	ex._bind_evidence(first, 'collect')
 	more = ex.captures.add('sg1', 3, {**page, 'text': 'More text'}, scroll_start=1, summarize=False)
 	ex._bind_evidence(more, 'scroll')
-	assert mail_history(ex) == [{**bare, 'collected_capture': 'p2', 'collected_object': 'o1'}]
+	assert mail_history(ex) == [{**bare, 'collected_capture': 'p1', 'collected_object': 'o1'}]
 	other = ex.captures.add('sg1', 4, {**page, 'title': 'Different message'}, summarize=False)
 	ex._bind_evidence(other, 'collect')
 	assert mail_history(ex) == [bare]

@@ -7,7 +7,7 @@ from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 from browser_use.agent.jev import decision, prompts, rules, state
-from browser_use.agent.jev.service import JevExecutor, _action_cycle, _intent_target, _repeated_intent
+from browser_use.agent.jev.service import JevExecutor, _action_cycle, _carousel_indicator, _intent_target, _repeated_intent
 from browser_use.agent.jev.views import (
 	ActionRecord,
 	Candidate,
@@ -670,6 +670,18 @@ def test_visible_media_uses_original_bounds_and_filters_hidden_background_and_sm
 	assert JevExecutor._detect_media_stub(_media_page(*images), '') == {'large_images': 3}
 	images[0].original_node.is_visible = False
 	assert JevExecutor._detect_media_stub(_media_page(*images), '') is None
+
+
+def test_visible_media_inside_a_suppressed_card_and_compact_gallery_counter():
+	video = SimplifiedNode(_make_node('video', node_id=30, rect=(0, 0, 400, 300)), [])
+	wrapper = SimplifiedNode(_make_node('div', node_id=29), [video], excluded_by_parent=True)
+	assert JevExecutor._detect_media_stub(_media_page(wrapper), '') == {'has_video': True}
+	wrapper.ignored_by_paint_order = True
+	assert JevExecutor._detect_media_stub(_media_page(wrapper), '') is None
+	assert _carousel_indicator('正文\n1/6\n作者', gallery_size=6) == '1/6'
+	for text in ('1/10', '1/3', '1/6日', '2026/1/6', '第 1/6 页'):
+		assert _carousel_indicator(text, gallery_size=6) is None
+	assert _carousel_indicator('1/6') is None
 
 
 def test_carousel_requires_a_label_or_unambiguous_counter():

@@ -75,6 +75,7 @@ async def test_collection_skill_isolation_in_planner_and_executor(monkeypatch, t
 				assert 'COLLECT' in text and 'page_text' not in text and 'full_page' not in text
 				assert 'read_structure' not in text and 'structure check' not in text
 			assert all('page.text' in text for text in stage.values())
+			assert 'background' in stage['douyin#1'] and 'open each requested topic' in stage['douyin#1']
 		else:
 			assert 'skill_element read_structure({"page_text": true})' in planner
 			assert 'request Planner structure check({"page_text": true})' in stage['collect-long-list']
@@ -91,6 +92,8 @@ async def test_collection_skill_isolation_in_planner_and_executor(monkeypatch, t
 		}.items():
 			text = skills.render(skills.session.load(name))
 			assert text.startswith(f'## Skill: {name}')
+			if name == 'xiaohongshu' and enabled:
+				assert 'offered CLICK' in text and 'hover' not in text.lower()
 			for indicator in indicators:
 				assert (indicator in text) is enabled, (name, indicator)
 	finally:

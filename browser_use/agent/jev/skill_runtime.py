@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 	from browser_use.agent.jev.service import JevExecutor
 
 _PRE_COLLECTION_VERSION = '74245143705abf648e4a9b4aa6399d1a44a650b8'
-SKILL_CATALOG_VERSION = f'{_PRE_COLLECTION_VERSION}+collection.1'
+SKILL_CATALOG_VERSION = f'{_PRE_COLLECTION_VERSION}+collection.2'
 
 
 class Selection(BaseModel):

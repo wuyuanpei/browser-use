@@ -202,7 +202,7 @@ def test_segment_receipt_requires_successful_click_and_current_evidence(obs, run
 		url_after=url,
 		status='executed_ok',
 	)
-	receipts = {url: d.ActionReceipt('p1', 'o1', 2)}
+	receipts = {(click.run_id, click.step): d.ActionReceipt('p1', 'o1', 3)}
 	run.actions = [click]
 	state = d.build_state(obs, run, 'Read mail', run.actions, receipts=receipts)
 	assert state['segment_actions'] == [

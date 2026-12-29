@@ -1,10 +1,7 @@
-"""Behavioral tests for Wave-4a EvidenceLedger and Wave-4b Source collection_batch."""
+"""Behavioral tests for Wave-4a EvidenceLedger and Wave-4 collection primitives."""
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
+import pytest
 
-from browser_use.agent.jev import decision
-from browser_use.agent.jev.checks import CheckGate
 from browser_use.agent.jev.context import PlannerContext, _rank_capture_links
 from browser_use.agent.jev.evidence_ledger import EvidenceLedger
 from browser_use.agent.jev.research import CaptureStore
@@ -12,16 +9,13 @@ from browser_use.agent.jev.snapshot import PageFrame
 from browser_use.agent.jev.trace import JevTrace
 from browser_use.agent.jev.views import (
 	Candidate,
-	JevChecks,
 	JevSettings,
 	Observation,
-	SourceDelegateParams,
 	SubgoalRun,
 )
-from tests.ci.conftest import create_mock_llm
-from tests.ci.jev_support import FakeJev, serve_page
 from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
-from tests.ci.test_jev_agent_integration import make_agent, planner_action, subgoal
+from tests.ci.jev_support import serve_page
+from tests.ci.test_jev_agent_integration import make_agent
 
 
 def _obs(url: str, text: str, *, step: int = 1, can_go_back: bool = True) -> Observation:
@@ -81,7 +75,7 @@ def test_evidence_ledger_preserves_fragment_identity_and_scroll_aggregation(tmp_
 	assert b1.capture_id == 'p1' and b2.capture_id == 'p2'
 
 	# Idempotent re-binding of same capture does not bump revision or duplicate binding.
-	o1_again, b1_again, new_again = ledger.bind(m1, trigger='save_current')
+	o1_again, b1_again, new_again = ledger.bind(m1, trigger='collect')
 	assert not new_again and o1_again.object_id == o1.object_id and b1_again == b1 and o1.evidence_revision == 1
 
 	# Scroll continuation on same exact URL aggregates into the same object and bumps revision.
@@ -138,7 +132,7 @@ def test_rank_capture_links_prioritizes_content_links_over_navbar(tmp_path):
 
 
 def test_planner_context_emits_append_only_evidence_update_and_preserves_prefix(tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	store = CaptureStore(tmp_path, 'agent-ctx')
 	ledger = EvidenceLedger()
 	ctx = PlannerContext()
@@ -177,110 +171,6 @@ def test_planner_context_emits_append_only_evidence_update_and_preserves_prefix(
 	)
 	assert msg3.startswith(msg2)
 	assert msg3.count('<evidence_update>') == 1
-
-
-def test_collection_batch_forbids_write_operations_in_offered_operations(tmp_path):
-	obs = _obs('https://example.org/list', 'Item 1\nItem 2')
-	run = SubgoalRun(
-		id='sg1',
-		params=SourceDelegateParams(
-			objective='Collect items',
-			completion='2 items captured',
-			reason='Batch read',
-			collection_batch=True,
-			may_submit=False,
-		),
-		identity='collect',
-		max_actions=15,
-		started_step=1,
-		start_url='https://example.org/list',
-		start_site='example.org',
-	)
-	offered = decision.offered_operations(
-		obs,
-		run,
-		{'click', 'input', 'select_dropdown', 'scroll', 'wait', 'go_back', 'collect_page'},
-		CheckGate(JevChecks(), JevTrace(tmp_path / 'trace.jsonl', 'agent-test')),
-		collect_available=True,
-		enter_field=obs.candidates['TYPE_TEXT'][0],
-	)
-	assert 'TYPE_TEXT' not in offered
-	assert 'SELECT' not in offered
-	assert 'PRESS_ENTER' not in offered
-	assert 'CLICK' in offered and 'SCROLL_DOWN' in offered and 'GO_BACK' in offered
-
-
-async def test_collection_batch_rejects_may_submit_true(tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
-	agent = make_agent(
-		'Collect 2 items',
-		[],
-		JevSettings(
-			context_mode='aligned', screenshot_policy='smart', jev_api_key='offline', trace_path=tmp_path / 'trace.jsonl'
-		),
-	)
-	ex = agent._jev
-	assert ex is not None and ex.wave4_collection is True
-	tool = ex.agent.tools.registry.registry.actions['delegate_subgoal']
-	browser = SimpleNamespace(get_current_page_url=AsyncMock(return_value='https://example.org/list'))
-	params = tool.param_model(
-		objective='Collect items',
-		completion='Items collected',
-		reason='Test',
-		collection_batch=True,
-		may_submit=True,
-	)
-	result = await tool.function(params=params, browser_session=browser)
-	assert result.error and 'collection_batch is read-only' in result.error
-
-
-async def test_collection_batch_auto_captures_on_pre_leave_and_handback_without_summary(httpserver, tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
-	item1 = serve_page(httpserver, '/item1', '<h1>Startup Story One</h1><p>Key lesson alpha</p><a href="/list">Back</a>')
-	item2 = serve_page(httpserver, '/item2', '<h1>Startup Story Two</h1><p>Key lesson beta</p>')
-	hub = serve_page(
-		httpserver,
-		'/list',
-		f'<h1>Search Results</h1><a href="{item1}">Story One</a><a href="{item2}">Story Two</a>',
-	)
-	fake = FakeJev(
-		httpserver,
-		[
-			{'operation': 'CLICK', 'target': 'Story One'},
-			{'operation': 'CLICK', 'target': 'Back'},
-			{'operation': 'CLICK', 'target': 'Story Two'},
-			{'operation': 'STEP_DONE'},
-		],
-	)
-	config = JevSettings(
-		context_mode='aligned',
-		screenshot_policy='smart',
-		jev_api_key='local-test',
-		jev_base_url=httpserver.url_for('/'),
-		trace_path=tmp_path / 'trace.jsonl',
-		time_budget_seconds=345,
-		answer_llm=create_mock_llm(['{"text":"Collected Story One and Story Two."}']),
-	)
-	agent = make_agent(
-		f'Open {hub} and collect Story One and Story Two.',
-		[
-			subgoal('Collect Story One and Story Two', 'Both stories visited', collection_batch=True, max_actions=10),
-			planner_action('finish', success=True, reason='Both stories captured', unverified_requirements=[]),
-		],
-		config,
-	)
-	history = await agent.run(max_steps=10)
-	assert not fake.errors and history.is_successful()
-	ex = agent._jev
-	assert ex is not None
-	# Zero summary LLM calls, both visited items captured (hub skipped), two distinct objects bound!
-	assert ex.usage.roles['summary'].calls == 0
-	urls = [r.url for r in ex.captures.records]
-	assert item1 in urls and item2 in urls and hub not in urls
-	assert len(ex.evidence_ledger.objects) == 2
-	assert [b.trigger for b in ex.evidence_ledger.bindings] == ['pre_leave', 'handback']
-	# System1 saw collected_objects after item1 was captured!
-	assert any(req['state'].get('research', {}).get('collected_objects') for req in fake.requests[2:])
 
 
 def test_rank_capture_links_prefers_recovered_card_titles_and_dedups_seen_navbar(tmp_path):
@@ -332,7 +222,7 @@ def test_rank_capture_links_prefers_recovered_card_titles_and_dedups_seen_navbar
 
 
 def test_planner_context_incremental_scroll_dedup_and_exact_url_coverage(tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	store = CaptureStore(tmp_path, 'agent-inc')
 	ledger = EvidenceLedger()
 	ctx = PlannerContext()
@@ -380,8 +270,6 @@ def test_planner_context_incremental_scroll_dedup_and_exact_url_coverage(tmp_pat
 	# Exact-URL coverage prevents duplicate capture on same URL while allowing different fragment.
 	assert store.is_exact_url_covered('https://example.org/search', 'Header\nItem 1 details')
 	assert not store.is_exact_url_covered('https://example.org/search#tab2', 'Header\nItem 1 details')
-	assert ctx.has_live_document(('tab1', 1.0, 'https://example.org/search'))
-	assert not ctx.has_live_document(('tab1', 9.9, 'https://example.org/search'))
 
 
 def test_compact_isolated_outline_strips_empty_wrappers_and_stabilizes_diffs():
@@ -589,3 +477,69 @@ def test_wave4_consecutive_scroll_down_guard_hands_back_at_six(tmp_path):
 	assert stop is not None and stop[0] == 'action_budget' and 'scrolled down 6 times' in stop[1]
 	executor.wave4_collection = False
 	assert executor._precheck(run, obs) is None
+
+
+async def test_wave4_skills_and_finish_answer_default_on_with_opt_out(tmp_path, monkeypatch):
+	for var in ('JEV_COST_PILOT', 'JEV_WAVE4_COLLECTION', 'JEV_SKILLS', 'JEV_FINISH_ANSWER'):
+		monkeypatch.delenv(var, raising=False)
+
+	aligned = make_agent(
+		'Collect top items',
+		[],
+		JevSettings(context_mode='aligned', jev_api_key='local-test', trace_path=tmp_path / 'default.jsonl'),
+	)
+	ex = aligned._jev
+	assert ex is not None
+	try:
+		assert ex.planner_context is not None and ex.planner_context.experiment == 'D'
+		assert ex.wave4_collection is True
+		assert ex.skills is not None
+		assert ex._finish_answer is True
+	finally:
+		await aligned.eventbus.stop(clear=True, timeout=3)
+		await ex.aclose()
+
+	# Explicit opt-out disables each switch cleanly.
+	monkeypatch.setenv('JEV_WAVE4_COLLECTION', '0')
+	monkeypatch.setenv('JEV_SKILLS', '0')
+	monkeypatch.setenv('JEV_FINISH_ANSWER', '0')
+	opt_out = make_agent(
+		'Collect top items',
+		[],
+		JevSettings(context_mode='aligned', jev_api_key='local-test', trace_path=tmp_path / 'optout.jsonl'),
+	)
+	ex_off = opt_out._jev
+	assert ex_off is not None
+	try:
+		assert ex_off.wave4_collection is False
+		assert ex_off.skills is None
+		assert ex_off._finish_answer is False
+	finally:
+		await opt_out.eventbus.stop(clear=True, timeout=3)
+		await ex_off.aclose()
+
+	# Unset JEV_SKILLS stays silently disabled outside aligned+isolated layout; explicit JEV_SKILLS=1 still errors.
+	for var in ('JEV_WAVE4_COLLECTION', 'JEV_SKILLS', 'JEV_FINISH_ANSWER'):
+		monkeypatch.delenv(var, raising=False)
+	legacy = make_agent(
+		'Legacy task',
+		[],
+		JevSettings(context_mode='legacy', jev_api_key='local-test', trace_path=tmp_path / 'legacy.jsonl'),
+	)
+	ex_legacy = legacy._jev
+	assert ex_legacy is not None
+	try:
+		assert ex_legacy.wave4_collection is False
+		assert ex_legacy.skills is None
+		assert ex_legacy._finish_answer is False
+	finally:
+		await legacy.eventbus.stop(clear=True, timeout=3)
+		await ex_legacy.aclose()
+
+	monkeypatch.setenv('JEV_SKILLS', '1')
+	with pytest.raises(ValueError, match='aligned isolated'):
+		make_agent(
+			'Legacy task',
+			[],
+			JevSettings(context_mode='legacy', jev_api_key='local-test', trace_path=tmp_path / 'legacy_err.jsonl'),
+		)

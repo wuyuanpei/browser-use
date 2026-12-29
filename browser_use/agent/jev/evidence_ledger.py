@@ -17,12 +17,11 @@ from typing import Any, Literal
 from browser_use.agent.jev.research import Capture
 from browser_use.agent.jev.rules import content_lines
 
-EvidenceTrigger = Literal['collect', 'save_current', 'scroll', 'pre_leave', 'handback']
+EvidenceTrigger = Literal['collect', 'scroll', 'pre_leave', 'handback']
 
 _SAME_URL_OVERLAP_THRESHOLD = 0.35
 _PREVIEW_CHARS = 100
 _TITLE_CHARS = 80
-_URL_CHARS = 160
 
 
 def _json(value: Any) -> str:

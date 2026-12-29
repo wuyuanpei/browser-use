@@ -445,9 +445,15 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 
 				caller_llm = self.llm
 				cap = active_jev.planner_max_tokens
+				raw_finish_answer = os.getenv('JEV_FINISH_ANSWER')
+				finish_answer_enabled = (
+					True if raw_finish_answer is None else raw_finish_answer.strip().lower() not in ('0', 'false', 'off', '')
+				)
 				if (
 					active_jev.mode == 'isolated'
-					and os.getenv('JEV_FINISH_ANSWER') == '1'
+					and active_jev.context_mode == 'aligned'
+					and override_system_message is None
+					and finish_answer_enabled
 					and not active_jev.answer_prompt
 					and 'planner_max_tokens' not in active_jev.model_fields_set
 				):
@@ -627,7 +633,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		if self._jev is not None:
 			extend_system_message = self._jev.planner_options.extend_prompt(
 				extend_system_message,
-				save_current=self._jev.save_current,
 				wave4_collection=self._jev.wave4_collection,
 			)
 		self._message_manager = MessageManager(
@@ -644,7 +649,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				jev_mode=active_jev.mode if active_jev is not None and active_jev.mode != 'off' else None,
 				jev_screenshot_policy=active_jev.screenshot_policy if active_jev is not None else 'off',
 				jev_component_view=self._jev is not None and self._jev.input_views.planner,
-				jev_save_current=self._jev is not None and self._jev.save_current,
 				jev_skills=self._jev is not None and bool(self._jev.skills),
 				jev_finish_answer=self._jev is not None and self._jev._finish_answer,
 				jev_compact_output=self._use_compact_planner_output(),

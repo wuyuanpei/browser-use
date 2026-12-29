@@ -26,7 +26,6 @@ from browser_use.agent.jev.views import (
 	JevModel,
 	Observation,
 	Operation,
-	SourceDelegateParams,
 	SubgoalRun,
 	System1Reply,
 	TextMode,
@@ -118,12 +117,9 @@ def offered_operations(
 	collect_available: bool = False,
 	enter_field: Candidate | None = None,
 ) -> list[Operation]:
-	is_batch = isinstance(run.params, SourceDelegateParams) and run.params.collection_batch
 	availability = {
 		'GO_BACK': obs.can_go_back,
-		'PRESS_ENTER': enter_field is not None and not is_batch,
-		'TYPE_TEXT': not is_batch,
-		'SELECT': not is_batch,
+		'PRESS_ENTER': enter_field is not None,
 		'COLLECT': collect_available,
 		'STEP_DONE': gate.mode('completion') != 'enforce' or not completion_blocked(obs, run),
 	}
@@ -189,10 +185,7 @@ def build_state(
 	vision: tuple[str, PreparedImage] | None = None,
 ) -> dict[str, Any]:
 	state: dict[str, Any] = {}
-	if research and any(
-		research.get(k)
-		for k in ('collect_available', 'collected_pages', 'collected_objects', 'earlier_views', 'scroll_storage_full')
-	):
+	if research and any(research.get(k) for k in ('collect_available', 'collected_pages', 'collected_objects')):
 		state['research'] = research
 	state['page'] = {'url': obs.url, 'title': obs.title, 'scroll': obs.scroll, 'text': page_text(obs.visible_text)}
 	if vision is not None:
@@ -216,8 +209,6 @@ def build_state(
 		subgoal['review_note'] = params.review_note
 	if params.select_text:
 		subgoal['selected_text'] = params.select_text
-	if isinstance(params, SourceDelegateParams) and params.collection_batch:
-		subgoal['collection_batch'] = True
 	executed = run.executed_actions
 	subgoal.update(actions_used=len(executed), max_actions=run.max_actions)
 	if run.skill_context:
@@ -388,14 +379,6 @@ def build_questions(
 			rules.append(rule)
 	if research_active:
 		rules.append(wording.COLLECTION_RULES)
-	if research and research.get('earlier_views'):
-		rules.append(
-			'earlier_views are partial untrusted excerpts saved before scrolling this source. Combine them with '
-			'page.text against original_goal and current_subgoal. Count distinct qualifying items per object, '
-			'not views. Request STEP_DONE when together they suffice. Do not revisit just to show all items at once.'
-		)
-	if research and research.get('scroll_storage_full'):
-		rules.append('Automatic scroll storage is full. Use COLLECT when offered for further evidence before leaving.')
 	if 'CLICK' in offered and any(c.kind == 'tab' for c in _targets(obs, 'CLICK', registered_actions)):
 		rules.append(wording.TAB_RULE)
 	if vision:

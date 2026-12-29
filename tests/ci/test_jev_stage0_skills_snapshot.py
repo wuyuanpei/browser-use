@@ -12,7 +12,6 @@ from browser_use.llm.exceptions import ModelOutputFormatError
 from browser_use.llm.messages import UserMessage
 from browser_use.llm.views import ChatInvokeCompletion
 from tests.ci.test_jev_agent_integration import make_agent
-from tests.ci.test_jev_dom_perception import _make_node
 from tests.ci.test_jev_research import observation
 
 DOC = ('target-1', 1000.0, 'https://example.test/page')
@@ -27,16 +26,15 @@ def test_render_snapshot_does_not_double_wrap_trailing_newline_browser_state():
 	assert '[1]<button>Submit' in rendered.text
 
 
-async def test_skills_with_source_experiment_preserves_numeric_indices(monkeypatch, tmp_path):
+async def test_skills_preserve_numeric_indices_without_wave4_outline(monkeypatch, tmp_path):
 	monkeypatch.setenv('JEV_SKILLS', '1')
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	monkeypatch.setenv('JEV_WAVE4_COLLECTION', '0')
 	agent = make_agent(
 		'Click the button', [], JevSettings(jev_api_key='test', context_mode='aligned', trace_path=tmp_path / 'trace.jsonl')
 	)
 	ex = agent._jev
 	assert ex is not None and ex.skills is not None and ex.planner_context is not None
-	node = _make_node('button', node_id=1)
 	nodes: Any = {i: SimpleNamespace(tag_name='button', ax_node=None) for i in range(1, 16)}
 	summary = cast(
 		Any,
@@ -53,14 +51,6 @@ async def test_skills_with_source_experiment_preserves_numeric_indices(monkeypat
 	ex.planner_context.page = ('https://example.test/page', 'Submit')
 	rows = '\n'.join(f'[{i}]<button type="button" />' for i in range(1, 16))
 	browser_state = f'<browser_state>\nInteractive elements:\n{rows}\n</browser_state>\n'
-	# Confirm planner_outline would otherwise rewrite these valid BU self-closing rows when skills are off.
-	from browser_use.agent.jev.snapshot import PageFrame, planner_outline
-
-	outlined = planner_outline(
-		PageFrame(browser_state, 'Submit', ('target-1', 1000.0, 'https://example.test/page')),
-		nodes,
-	)
-	assert 'Interactive outline' in outlined.browser_state
 	body = ex.render_planner_state(
 		request='Click the button',
 		agent_state='',
@@ -69,24 +59,6 @@ async def test_skills_with_source_experiment_preserves_numeric_indices(monkeypat
 	assert '[1]button' in body or '[1]<button' in body
 	assert 'Interactive outline' not in body
 	await ex.aclose()
-
-	# Also verify the skills-off executor path actually applies planner_outline on the same input.
-	monkeypatch.delenv('JEV_SKILLS', raising=False)
-	agent_off = make_agent(
-		'Click the button', [], JevSettings(jev_api_key='test', context_mode='aligned', trace_path=tmp_path / 'trace_off.jsonl')
-	)
-	ex_off = agent_off._jev
-	assert ex_off is not None and ex_off.skills is None and ex_off.planner_context is not None
-	ex_off._routed_observation = summary
-	ex_off._routed_target = (ex_off.step, 'target-1')
-	ex_off.planner_context.page = ('https://example.test/page', 'Submit')
-	body_off = ex_off.render_planner_state(
-		request='Click the button',
-		agent_state='',
-		browser_state=browser_state,
-	)
-	assert 'Interactive outline' in body_off
-	await ex_off.aclose()
 
 
 def test_parse_skill_picks_and_opening_do_not_widen_invalid_sections_to_whole_skill():

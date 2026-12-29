@@ -431,7 +431,7 @@ async def test_answer_payload_keeps_final_browser_observation_and_provenance(tmp
 
 	captured_payloads: list[dict[str, Any]] = []
 
-	async def fake_answer(payload: dict[str, Any]) -> str:
+	async def fake_answer(payload: dict[str, Any], **_kwargs: Any) -> str:
 		captured_payloads.append(payload)
 		return 'Final concise answer.'
 

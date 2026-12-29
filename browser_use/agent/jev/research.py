@@ -3,7 +3,6 @@
 import json
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -11,8 +10,8 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 
 from browser_use.agent.jev.planner_options import COLLECT_RULE
-from browser_use.agent.jev.rules import content_lines, document_key, http_url, observed_link_pairs
-from browser_use.agent.jev.views import NEW_TEXT_MAX_CHARS, PAGE_TEXT_LIMIT, Observation, SubgoalRun
+from browser_use.agent.jev.rules import content_lines, document_key, http_url, is_regulatory_host, observed_link_pairs
+from browser_use.agent.jev.views import Observation, SubgoalRun
 
 
 class Capture(BaseModel):
@@ -90,17 +89,11 @@ class CaptureStore:
 		self.agent_id = agent_id
 		self.records: list[Capture] = []
 		self._saved_text: dict[str, list[str]] = {}
-		self._scroll_previews: list[dict[str, str | int]] = []
-		self._scroll_chain: tuple[str, int, str, str, int] | None = None
-		self._scroll_full_run: str | None = None
 		self._exact_url_lines: dict[str, set[str]] = {}
 
 	def start_task(self) -> None:
 		"""Allow the new task to collect a fresh copy while retaining prior captures."""
 		self._saved_text.clear()
-		self._scroll_previews.clear()
-		self._scroll_chain = None
-		self._scroll_full_run = None
 		self._exact_url_lines.clear()
 
 	def is_saved(self, url: str, text: str) -> bool:
@@ -172,79 +165,6 @@ class CaptureStore:
 		self._exact_url_lines.setdefault(record.url, set()).update(content_lines(record.text))
 		return record
 
-	def retain_scroll(self, run_id: str, target: str, before: Observation, after: Observation) -> Capture | None:
-		"""Keep bounded originals for review and only the displaced passages for the next decision."""
-		chain = self._scroll_chain
-		if before.url != after.url or before.step >= after.step or before.state_error or after.state_error:
-			return None
-		start = chain[4] if chain and chain[:4] == (run_id, before.step, before.url, target) else before.step
-		if start == before.step:
-			self._scroll_previews.clear()
-		self._scroll_chain = (run_id, after.step, after.url, target, start)
-		text = before.visible_text
-		if self._scroll_full_run == run_id:
-			return None
-		if len(text) > PAGE_TEXT_LIMIT:
-			self._scroll_full_run = run_id
-			return None
-		lines = text.split('\n')
-		diff = SequenceMatcher(None, lines, after.visible_text.split('\n'))
-		pieces = ['\n'.join(lines[i:j]) for tag, i, j, _, _ in diff.get_opcodes() if tag in ('delete', 'replace')]
-		preview = '\n[…]\n'.join(pieces).strip()
-		if not preview or not (record := self._save_view(run_id, start, before)):
-			return None
-		# Raw text stays in the capture. Keep the start of each line so a long paragraph
-		# cannot displace every subsequent item from the executor's reading context.
-		preview = '\n'.join(line if len(line) <= 64 else line[:63] + '…' for line in preview.splitlines())
-		self._scroll_previews.append({'id': record.id, 'step': record.step, 'excerpt': preview})
-		return record
-
-	def _save_view(self, run_id: str, start: int, obs: Observation) -> Capture | None:
-		prior = [r for r in self.records if r.run_id == run_id and r.scroll_start is not None]
-		text = obs.visible_text
-		if not text.strip() or self._scroll_full_run == run_id:
-			return None
-		if any(r.scroll_start == start and r.text == text and r.links == observed_link_pairs(obs.links) for r in prior):
-			return None
-		if self.is_exact_url_covered(obs.url, text):
-			return None
-		if len(text) + sum(len(r.text) for r in prior) > PAGE_TEXT_LIMIT:
-			self._scroll_full_run = run_id
-			return None
-		return self.add(
-			run_id,
-			obs.step,
-			{'url': obs.url, 'title': obs.title, 'text': text, 'links': obs.links},
-			summarize=False,
-			scroll_start=start,
-			observation=obs,
-		)
-
-	def continue_reading(self, run_id: str, before: Observation, after: Observation) -> None:
-		"""An internal collection does not navigate or change the source."""
-		chain = self._scroll_chain
-		if (
-			chain
-			and chain[:3] == (run_id, before.step, before.url)
-			and before.url == after.url
-			and before.visible_text == after.visible_text
-		):
-			self._scroll_chain = (run_id, after.step, after.url, chain[3], chain[4])
-
-	def retain_last_view(self, run_id: str, obs: Observation) -> Capture | None:
-		chain = self._scroll_chain
-		if chain and chain[:3] == (run_id, obs.step, obs.url) and not obs.state_error:
-			if any(
-				r.run_id == run_id
-				and r.url == obs.url
-				and r.text == obs.visible_text
-				and r.links == observed_link_pairs(obs.links)
-				for r in self.records
-			):
-				return None
-			return self._save_view(run_id, chain[4], obs)
-		return None
-
 	@staticmethod
 	def _preview_summary(record: Capture) -> str | None:
 		preview = ' '.join(content_lines(record.text))[:200]
@@ -259,7 +179,6 @@ class CaptureStore:
 		collected_objects: list[dict] | None = None,
 	) -> dict | None:
 		available = self.available(obs)
-		full = run_id is not None and self._scroll_full_run == run_id
 		scoped = first_capture is not None
 		records = self.records
 		if scoped:
@@ -272,29 +191,9 @@ class CaptureStore:
 				and urlsplit(r.url).username is None
 				and not any(ch.isspace() or ord(ch) < 32 for ch in r.url)
 			]
-		if not available and not records and not full and not collected_objects:
+		if not available and not records and not collected_objects:
 			return None
 		pages = []
-		chain = self._scroll_chain
-		reading = []
-		in_chain = chain is not None and chain[:3] == (run_id, obs.step, obs.url)
-		if in_chain:
-			remaining = NEW_TEXT_MAX_CHARS
-			capture_ids = {record.id for record in records} if scoped else None
-			for view in reversed(self._scroll_previews):
-				if capture_ids is not None and view['id'] not in capture_ids:
-					continue
-				if remaining <= 1:
-					break
-				preview = str(view['excerpt'])
-				if len(preview) > remaining:
-					offset = preview.find('\n', len(preview) - remaining + 1)
-					if offset < 0:
-						break
-					preview = '…\n' + preview[offset + 1 :]
-				reading.append({**view, 'excerpt': preview})
-				remaining -= len(preview)
-			reading.reverse()
 		for r in records:
 			if r.scroll_start is not None:
 				continue
@@ -305,8 +204,6 @@ class CaptureStore:
 					item['summary'] = preview
 			pages.append(item)
 		return {
-			**({'earlier_views': reading} if reading else {}),
-			**({'scroll_storage_full': True} if full else {}),
 			**({'collected_objects': collected_objects} if collected_objects else {}),
 			'collect_available': available,
 			'current_page_saved': self.is_saved(obs.url, obs.visible_text),
@@ -321,7 +218,6 @@ class CaptureStore:
 		page: tuple[str, str] | None,
 		*,
 		include_records: bool = True,
-		save_current: bool = False,
 		first_capture: int = 0,
 		omit_objective: bool = False,
 		collect_in_prompt: bool = False,
@@ -342,12 +238,7 @@ class CaptureStore:
 		]
 		if page is not None:
 			lines.append(f'Current page saved: {"yes" if saved else "no"}. COLLECT available: {"yes" if available else "no"}.')
-		if available and save_current:
-			lines.append(
-				'If this viewport contains requested evidence, set save_current=true inside delegate_subgoal or finish '
-				'to retain the original text and URL now. No separate save stage is needed.'
-			)
-		elif available and not collect_in_prompt:
+		if available and not collect_in_prompt:
 			lines.append(COLLECT_RULE)
 		if not include_records:
 			return '\n'.join([*lines, '</jev_state>'])
@@ -360,13 +251,6 @@ class CaptureStore:
 			if display_links := _display_capture_links(record):
 				lines.append('  links: ' + '; '.join(f'{link["text"]} -> {link["url"]}' for link in display_links))
 		return '\n'.join([*lines, '</jev_state>'])
-
-
-_REGULATORY_HOSTS = frozenset({'beian.miit.gov.cn', 'beian.gov.cn', 'beian.mps.gov.cn'})
-
-
-def _is_regulatory_host(host: str) -> bool:
-	return bool(host) and any(host == domain or host.endswith('.' + domain) for domain in _REGULATORY_HOSTS)
 
 
 def _display_capture_links(record: Capture, *, limit: int = 6) -> list[dict[str, str]]:
@@ -384,7 +268,7 @@ def _display_capture_links(record: Capture, *, limit: int = 6) -> list[dict[str,
 			host = (urlsplit(link['url']).hostname or '').lower().rstrip('.')
 		except ValueError:
 			host = ''
-		if _is_regulatory_host(host):
+		if is_regulatory_host(host):
 			continue
 		if page_host and (host == page_host or host.endswith('.' + page_host)):
 			primary.append(link)

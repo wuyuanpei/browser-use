@@ -18,7 +18,19 @@ from tests.ci.jev_support import FakeJev, browser_eval, serve_page
 from tests.ci.jev_support import jev_browser as _browser  # noqa: F401
 from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
 from tests.ci.test_jev_agent_integration import finish, isolated_browser, make_agent, planner_action, subgoal
-from tests.ci.test_jev_source_pilot import settings
+
+
+def settings(httpserver, tmp_path):
+	return JevSettings(
+		context_mode='aligned',
+		screenshot_policy='smart',
+		jev_api_key='local-test',
+		jev_base_url=httpserver.url_for('/'),
+		trace_path=tmp_path / 'trace.jsonl',
+		time_budget_seconds=345,
+		answer_llm=create_mock_llm(['{"text":"Reviewed"}']),
+	)
+
 
 PICKS = [{'name': 'zhihu', 'sections': [4]}, {'name': 'rich-text-editor', 'sections': [1]}]
 OPEN = json.dumps({'decision': True, 'skills': PICKS})
@@ -114,7 +126,8 @@ async def test_live_delegation_and_supplement(jev_browser, httpserver, tmp_path,
 
 async def test_skills_keep_finish_and_usage(httpserver, tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_SKILLS', '1')
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
+	monkeypatch.setenv('JEV_FINISH_ANSWER', '0')
 	detail = serve_page(httpserver, '/detail', '<h1>Detail</h1>')
 	url = serve_page(httpserver, '/evidence', '<h1>Confirmed</h1><a href="/detail">Detail</a>')
 	trace_path = tmp_path / 'trace.jsonl'
@@ -122,10 +135,9 @@ async def test_skills_keep_finish_and_usage(httpserver, tmp_path, monkeypatch):
 		'finish',
 		success=True,
 		reason='Verified',
-		save_current=True,
 		unverified_requirements=[],
 	)
-	llm = create_mock_llm([OPEN, action, '{"text":"Confirmed: [[p1.1]]"}'])
+	llm = create_mock_llm([OPEN, action, f'{{"text":"Confirmed: Detail ({detail})"}}'])
 	base_ainvoke = llm.ainvoke
 	usages = iter(
 		[
@@ -191,9 +203,6 @@ async def test_skills_keep_finish_and_usage(httpserver, tmp_path, monkeypatch):
 	result = await agent.run(max_steps=4)
 	assert result.is_successful()
 	assert result.final_result() == f'Confirmed: Detail ({detail})'
-	assert len(ex.captures.records) == 1
-	assert 'Confirmed' in ex.captures.records[0].text
-	assert ex.captures.records[0].summary_status == 'skipped'
 	assert len(agent.token_cost_service.usage_history) == 3
 	roles = ex.usage_by_role()
 	assert roles['selector']['calls'] == 1
@@ -366,10 +375,11 @@ async def test_editor_operations(jev_browser, httpserver, tmp_path, monkeypatch)
 	await ex.aclose()
 
 
-@pytest.mark.parametrize(('pilot', 'view'), [('Source', None), ('Source', 'off')])
-async def test_skills_preserve_element_indices_with_component_view_and_outline(httpserver, tmp_path, monkeypatch, pilot, view):
+@pytest.mark.parametrize('view', [None, 'off'])
+async def test_skills_preserve_element_indices_with_component_view_and_outline(httpserver, tmp_path, monkeypatch, view):
 	monkeypatch.setenv('JEV_SKILLS', '1')
-	monkeypatch.setenv('JEV_COST_PILOT', pilot)
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
+	monkeypatch.setenv('JEV_WAVE4_COLLECTION', '0')
 	if view is None:
 		monkeypatch.delenv('BROWSER_USE_JEV_COMPONENT_VIEW', raising=False)
 	else:

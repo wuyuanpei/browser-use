@@ -5,10 +5,7 @@ import re
 from dataclasses import dataclass, replace
 from difflib import unified_diff
 from math import isfinite
-from typing import TYPE_CHECKING, Literal
-
-if TYPE_CHECKING:
-	from browser_use.dom.views import EnhancedDOMTreeNode
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -69,9 +66,6 @@ def exact_reference(current: PageFrame, previous: PageFrame, step: int, *, full:
 	)
 
 
-_CONTROL = re.compile(
-	r'^(\t*(?:\|SHADOW\((?:open|closed)\)\|)?\*?)\[(\d{1,12})\]<([a-zA-Z][\w:-]*)(.*?) />( <!-- SVG content collapsed -->)?$'
-)
 _EMPTY_WRAPPER = re.compile(
 	r'^\t*\*?\[\d+\]<(?:div|span|i|svg|img|li|ul|p|section|article|header|footer|nav)(?:\s*/)?\s*>(?: <!-- SVG content collapsed -->)?$'
 )
@@ -111,68 +105,6 @@ def compact_isolated_outline(frame: PageFrame) -> PageFrame:
 			out.append(f'{indent}{stripped}')
 		i += 1
 	text = head + '\nInteractive outline (- element, * new, indentation shows nesting):\n' + '\n'.join(out)
-	return (
-		replace(frame, browser_state=text, source_browser_state=frame.browser_state)
-		if len(text) < len(frame.browser_state)
-		else frame
-	)
-
-
-def planner_outline(frame: PageFrame, nodes: dict[int, 'EnhancedDOMTreeNode']) -> PageFrame:
-	"""Project only complete BU rows backed by the same capture. Leave scroll and frame boundaries verbatim."""
-	if _incomplete(frame) or not nodes:
-		return frame
-	head, marker, body = frame.browser_state.partition('\nInteractive elements:\n')
-	if not marker or marker in body:
-		return frame
-	rows = body.split('\n')
-	seen: set[int] = set()
-	for i, line in enumerate(rows):
-		match = _CONTROL.fullmatch(line)
-		if not match:
-			continue
-		prefix, index, tag, attrs, svg = match.groups()
-		key = int(index)
-		node = nodes.get(key)
-		if not node or node.tag_name != tag or key in seen:
-			return frame
-		seen.add(key)
-		# Preserve the exact BU attributes and text. Supplement only explicit accessibility facts.
-		ax = node.ax_node
-		if ax and not ax.ignored:
-			if (
-				ax.role
-				in {
-					'button',
-					'dialog',
-					'alertdialog',
-					'listitem',
-					'link',
-					'tab',
-					'option',
-					'heading',
-					'row',
-					'form',
-					'checkbox',
-					'radio',
-					'combobox',
-				}
-				and ax.role != {'li': 'listitem', 'tr': 'row'}.get(tag, tag)
-				and ' role=' not in attrs
-			):
-				if tag == 'a' and ax.role == 'link':
-					tag = 'link'
-				else:
-					attrs += f' role={ax.role}'
-			for prop in ax.properties or ():
-				if prop.name in {'checked', 'selected', 'pressed', 'expanded', 'invalid'} and f' {prop.name}=' not in attrs:
-					value = str(prop.value).lower()
-					if value in {'true', 'false', 'mixed'}:
-						attrs += f' {prop.name}={value}'
-		rows[i] = f'{prefix}- {tag}{attrs}{svg or ""}'
-	if not seen:
-		return frame
-	text = head + '\nInteractive outline (- control, * new, indentation shows nesting):\n' + '\n'.join(rows)
 	return (
 		replace(frame, browser_state=text, source_browser_state=frame.browser_state)
 		if len(text) < len(frame.browser_state)

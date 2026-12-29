@@ -211,15 +211,13 @@ def test_options_flags_are_independent_and_support_legacy_env_fallback(monkeypat
 		PlannerOptions.configured(True)
 
 
-def test_save_current_suppresses_collect_rule_in_extend_prompt():
+def test_layout_and_finish_rules_in_extend_prompt():
 	from browser_use.agent.jev.planner_options import COLLECT_RULE, REVIEW_RULE, PlannerOptions
 
 	opts = PlannerOptions(layout=True, finish=True)
-	legacy_ext = opts.extend_prompt(None, save_current=False)
-	source_ext = opts.extend_prompt(None, save_current=True)
-	assert legacy_ext is not None and COLLECT_RULE in legacy_ext and REVIEW_RULE in legacy_ext
-	assert source_ext is not None and COLLECT_RULE not in source_ext and REVIEW_RULE in source_ext
-	assert 'For finish only, set memory to ""' in source_ext
+	ext = opts.extend_prompt(None)
+	assert ext is not None and COLLECT_RULE in ext and REVIEW_RULE in ext
+	assert 'For finish only, set memory to ""' in ext
 
 
 def test_calendar_is_refreshed_when_date_changes(monkeypatch, tmp_path):

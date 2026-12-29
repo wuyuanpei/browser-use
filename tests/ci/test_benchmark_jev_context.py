@@ -26,13 +26,18 @@ def _settings(monkeypatch):
 
 def test_context_requires_isolated_and_preserves_the_existing_presets(monkeypatch):
 	default = runtime_settings(mode='isolated', screenshot_policy='smart')
-	assert default.jev_context_mode == 'legacy'
+	assert default.jev_context_mode == 'aligned'
+	assert runtime_settings(mode='direct').jev_context_mode == 'legacy'
+	assert runtime_settings(mode='collaborative').jev_context_mode == 'legacy'
+	monkeypatch.setenv(JEV_CONTEXT_MODE_ENV, 'legacy')
+	legacy = runtime_settings(mode='isolated', screenshot_policy='smart')
+	assert legacy == default.model_copy(update={'jev_context_mode': 'legacy'})
 	monkeypatch.setenv(JEV_CONTEXT_MODE_ENV, 'aligned')
 	for mode in ('direct', 'collaborative'):
 		with pytest.raises(ValueError, match='isolated'):
 			runtime_settings(mode=mode)
 	aligned = runtime_settings(mode='isolated', screenshot_policy='smart')
-	assert aligned == default.model_copy(update={'jev_context_mode': 'aligned'})
+	assert aligned == default
 	monkeypatch.setenv(JEV_CONTEXT_MODE_ENV, 'invalid')
 	with pytest.raises(ValueError, match='jev_context_mode'):
 		runtime_settings(mode='isolated')

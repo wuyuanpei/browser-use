@@ -43,7 +43,6 @@ class SystemPrompt:
 		jev_screenshot_policy: Literal['off', 'always', 'smart'] = 'off',
 		jev_compact_output: bool = False,
 		jev_component_view: bool = False,
-		jev_save_current: bool = False,
 		jev_skills: bool = False,
 		jev_finish_answer: bool = False,
 	):
@@ -86,10 +85,6 @@ class SystemPrompt:
 						'Rich-text body item inside "action": {"edit_rich_text":{"mode":"replace","html":"<p style=\'font-size:16pt\'>...</p>","reason":"..."}}.',
 					)
 				)
-			if jev_mode == 'isolated' and jev_save_current:
-				from browser_use.agent.jev.prompts import source_prompt
-
-				prompt = source_prompt(prompt)
 			if jev_mode == 'collaborative':
 				from browser_use.agent.jev.prompts import COLLABORATIVE_EXTENSION
 
@@ -154,7 +149,7 @@ class SystemPrompt:
 		if override_system_message is None and jev_mode == 'isolated' and jev_finish_answer:
 			from browser_use.agent.jev.prompts import finish_answer_prompt
 
-			prompt = finish_answer_prompt(prompt, save_current=jev_save_current)
+			prompt = finish_answer_prompt(prompt)
 		if override_system_message is None and jev_mode == 'isolated' and jev_skills:
 			from browser_use.agent.jev.skill_runtime import planner_prompt
 

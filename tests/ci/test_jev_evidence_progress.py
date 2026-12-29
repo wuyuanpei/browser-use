@@ -18,7 +18,8 @@ URL = 'https://example.test/reviews'
 
 
 async def test_planner_retry_reports_safe_budget_and_real_field_errors(tmp_path, monkeypatch):
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
+	monkeypatch.setenv('JEV_SKILLS', '0')
 	agent = make_agent(
 		'Read the reports',
 		[],
@@ -98,7 +99,7 @@ def test_source_research_uses_safe_current_task_captures(tmp_path):
 
 @pytest.mark.parametrize('context_mode', ['legacy', 'aligned'])
 async def test_follow_up_starts_fresh_source_index_and_preserves_legacy_history(tmp_path, monkeypatch, context_mode):
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	agent = make_agent(
 		'Capture the reviews',
 		[],

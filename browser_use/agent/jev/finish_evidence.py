@@ -90,7 +90,6 @@ class FinishEvidence:
 
 	committed: dict[int, tuple[bytes, bytes]] = field(default_factory=dict)
 	pending: tuple[int, tuple[bytes, bytes]] | None = None
-	retained: tuple[int, str] | None = None
 
 	def prepare(self, step: int, frame: PageFrame, text: str, links: list[dict[str, str]]) -> None:
 		self.pending = None
@@ -106,10 +105,8 @@ class FinishEvidence:
 				del self.committed[next(iter(self.committed))]
 		self.pending = None
 
-	def saved_current(self, records: Sequence[Capture], step: int, *, save_requested: bool) -> str | None:
-		"""Resolve a successful current save or a saved capture of the same observed frame."""
-		if save_requested:
-			return self.retained[1] if self.retained and self.retained[0] == step else None
+	def saved_current(self, records: Sequence[Capture], step: int) -> str | None:
+		"""Resolve a saved capture of the same observed frame."""
 		view = self.pending[1] if self.pending and self.pending[0] == step else self.committed.get(step)
 		if view is None:
 			return None

@@ -326,6 +326,17 @@ def test_workbench_probability_floors_can_be_set_to_zero(monkeypatch):
 	target = 'BROWSER_USE_BENCHMARK_JEV_MIN_TARGET_PROBABILITY'
 	monkeypatch.delenv(operation, raising=False)
 	monkeypatch.delenv(target, raising=False)
+	default_isolated = runtime_settings('jev', 'isolated')
+	assert default_isolated.jev_probability_options() == {
+		'min_operation_probability': 0.0,
+		'min_target_probability': 0.0,
+	}
+	assert default_isolated.screenshot_policy == 'smart'
+	assert default_isolated.effective_candidate_pipeline == 'extended'
+	assert default_isolated.jev_context_mode == 'aligned'
+	assert runtime_settings('jev', 'isolated', screenshot_policy='off').screenshot_policy == 'off'
+	monkeypatch.setenv(operation, '0.8')
+	monkeypatch.setenv(target, '0.8')
 	assert runtime_settings('jev', 'isolated').jev_probability_options() == {
 		'min_operation_probability': 0.8,
 		'min_target_probability': 0.8,
@@ -342,6 +353,7 @@ def test_workbench_probability_floors_can_be_set_to_zero(monkeypatch):
 		'min_target_probability': 0.0,
 	}
 	assert runtime_settings().jev_probability_options() == {}
+	assert runtime_settings().screenshot_policy == 'off'
 	monkeypatch.setenv(target, '1.1')
 	with pytest.raises(ValidationError, match='min_target_probability'):
 		runtime_settings('jev', 'isolated')

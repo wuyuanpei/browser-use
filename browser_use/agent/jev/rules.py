@@ -43,6 +43,21 @@ _SITE_FAMILIES = (
 	frozenset({'163.com', '126.com', 'yeah.net'}),
 	frozenset({'qq.com', 'weixin.qq.com'}),
 )
+_REGULATORY_HOSTS = frozenset({'beian.miit.gov.cn', 'beian.gov.cn', 'beian.mps.gov.cn'})
+
+
+def is_regulatory_host(host: str) -> bool:
+	return bool(host) and any(host == domain or host.endswith('.' + domain) for domain in _REGULATORY_HOSTS)
+
+
+def is_regulatory_url(url: object) -> bool:
+	if not isinstance(url, str) or not url:
+		return False
+	try:
+		host = (urlsplit(url).hostname or '').lower().rstrip('.')
+	except ValueError:
+		return False
+	return is_regulatory_host(host)
 
 
 def http_url(value: object) -> bool:

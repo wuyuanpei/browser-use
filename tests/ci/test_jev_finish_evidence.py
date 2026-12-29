@@ -32,9 +32,8 @@ def finish(answer=None, refs=None, **kwargs):
 
 
 def offline_agent(tmp_path, monkeypatch, enabled=True, task='Report the original evidence'):
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	monkeypatch.setenv('JEV_FINISH_ANSWER', '1' if enabled else '0')
-	monkeypatch.delenv('JEV_FINISH_RECOVERY', raising=False)
 	return make_agent(
 		task,
 		[],
@@ -131,7 +130,6 @@ async def test_natural_answer_is_unchanged_and_url_check_only_records_counts(tmp
 		'unverified_requirements',
 		'answer',
 		'refs',
-		'save_current',
 	}
 	result = await registry.execute_action('finish', params)
 	await finalize_offline(agent, params, result)
@@ -149,7 +147,7 @@ async def test_current_reference_requires_saved_matching_view(tmp_path, monkeypa
 	agent = offline_agent(tmp_path, monkeypatch)
 	assert agent._jev is not None
 	await render_offline(agent)
-	assert agent._jev._retain_viewport() is None
+	agent._jev.captures.add(None, agent._jev.step, {'url': PAGE, 'title': 'Item', 'text': TITLE, 'links': LINKS}, summarize=False)
 	await agent._jev.on_executed(agent, [])
 	agent.state.n_steps += 1
 	await render_offline(agent, document=document)
@@ -168,24 +166,11 @@ async def test_current_reference_requires_saved_matching_view(tmp_path, monkeypa
 		helper.assert_awaited_once()
 
 
-async def test_finish_resolves_current_and_item_refs_from_an_explicit_save(tmp_path, monkeypatch):
-	agent = offline_agent(tmp_path, monkeypatch)
-	assert agent._jev is not None
-	await render_offline(agent)
-	answer = AsyncMock()
-	monkeypatch.setattr(agent._jev.helpers, 'answer', answer)
-	params = finish('See [[p1.1]] at [[current]].', ['current'], save_current=True)
-	result = await agent.tools.registry.execute_action('finish', params)
-	await finalize_offline(agent, params, result)
-	assert result.success and result.extracted_content == f'See {TITLE} ({ITEM}) at {PAGE}.'
-	answer.assert_not_awaited()
-
-
 async def test_follow_up_excludes_previous_task_captures_from_draft_and_fallback(tmp_path, monkeypatch):
 	agent = offline_agent(tmp_path, monkeypatch)
 	assert agent._jev is not None
 	await render_offline(agent)
-	assert agent._jev._retain_viewport() is None
+	agent._jev.captures.add(None, agent._jev.step, {'url': PAGE, 'title': 'Item', 'text': TITLE, 'links': LINKS}, summarize=False)
 	await agent._jev.on_executed(agent, [])
 	agent.state.n_steps += 1
 	await agent.eventbus.stop(clear=True)
@@ -246,7 +231,7 @@ async def test_empty_or_internal_protocol_falls_back_once_with_original_payload(
 	agent = offline_agent(tmp_path, monkeypatch)
 	assert agent._jev is not None
 	await render_offline(agent)
-	assert agent._jev._retain_viewport() is None
+	agent._jev.captures.add(None, agent._jev.step, {'url': PAGE, 'title': 'Item', 'text': TITLE, 'links': LINKS}, summarize=False)
 	reply = 'Synthesis with https://not-seen.test and [1].'
 	answer = AsyncMock(return_value=reply)
 	read = AsyncMock(return_value={'url': PAGE, 'title': 'Item', 'text': 'live final viewport'})
@@ -268,7 +253,7 @@ async def test_missing_partial_answer_uses_saved_results_without_claiming_succes
 	agent = offline_agent(tmp_path, monkeypatch)
 	assert agent._jev is not None
 	await render_offline(agent)
-	assert agent._jev._retain_viewport() is None
+	agent._jev.captures.add(None, agent._jev.step, {'url': PAGE, 'title': 'Item', 'text': TITLE, 'links': LINKS}, summarize=False)
 	answer = AsyncMock(return_value=f'Only one item verified: {TITLE}.')
 	monkeypatch.setattr(agent._jev.helpers, 'answer', answer)
 	monkeypatch.setattr(agent._jev, '_read_viewport_text', AsyncMock(return_value={'url': PAGE, 'text': TITLE}))
@@ -333,22 +318,6 @@ async def test_fallback_failure_is_incomplete_and_removes_internal_refs(tmp_path
 	assert result.success is False and result.extracted_content and '[[p9]]' not in result.extracted_content
 	assert result.metadata and result.metadata['finish_status'] == 'partial'
 	answer.assert_awaited_once()
-
-
-async def test_save_failure_precedes_answer_gap_and_keeps_existing_recovery(tmp_path, monkeypatch):
-	agent = offline_agent(tmp_path, monkeypatch, task='Find and return a title and link')
-	assert agent._jev is not None
-	agent._jev.finish_recovery = True
-	await render_offline(agent)
-	monkeypatch.setattr(agent._jev, '_retain_viewport', lambda: 'The viewport could not be saved.')
-	params = finish('Title: Item. Link not found.', save_current=True)
-	registry = agent.tools.registry
-	result = await registry.execute_action('finish', params)
-	assert not result.is_done and 'viewport was not saved' in result.error and not agent._jev._finish_gap_reviewed
-	result = await registry.execute_action('finish', params)
-	await finalize_offline(agent, params, result)
-	assert result.is_done and result.success is False and result.extracted_content == params['answer']
-	assert not events(tmp_path, 'finish_gap')
 
 
 async def test_disabled_contract_still_returns_original_action_reason(tmp_path, monkeypatch):

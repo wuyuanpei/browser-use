@@ -57,15 +57,13 @@ class PlannerOptions:
 		self,
 		extension: str | None,
 		*,
-		save_current: bool = False,
 		wave4_collection: bool = False,
 	) -> str | None:
 		rules = []
 		if self.layout:
-			if not save_current:
-				rules.append(f'If COLLECT is available: {COLLECT_RULE}')
+			rules.append(f'If COLLECT is available: {COLLECT_RULE}')
 			rules.append(f'On handback: {REVIEW_RULE}')
-		if wave4_collection and not save_current:
+		if wave4_collection:
 			rules.append(
 				'Collection efficiency: When <viewport_links> already lists the requested item URLs alongside complete visible details, '
 				'answer directly without opening each link. On filtered list pages (such as hotels, products, or rankings) where every '

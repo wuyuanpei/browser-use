@@ -358,35 +358,11 @@ class FinishParams(JevModel):
 	)
 
 
-class SourceDelegateParams(DelegateSubgoalParams):
-	save_current: bool = Field(default=False, description='Save the current viewport as evidence before the next stage.')
-	read_across_scroll: bool = Field(
-		default=False,
-		description='Keep earlier views while scrolling to read one source. State the object, remaining items and conditions in completion.',
-	)
-	collection_batch: bool = Field(
-		default=False,
-		description='Read-only multi-item collection stage (requires may_submit=false, forbids writes). Automatically captures each visited item before leaving so several homogeneous items can be gathered in one stage.',
-	)
-
-
-class SourceDelegateParamsSmart(SourceDelegateParams, DelegateSubgoalParamsSmart):
-	pass
-
-
-class SourceFinishParams(FinishParams):
-	save_current: bool = Field(default=False, description='Save the current viewport as evidence for the answer.')
-
-
 class AnswerFinishParams(FinishParams):
 	answer: str | None = Field(default=None, description='Final user-facing response, omit if original evidence needs review.')
 	refs: list[str] | None = Field(
 		default=None, description='Optional capture IDs for placeholders, e.g. p1 or current for a saved current view.'
 	)
-
-
-class SourceAnswerFinishParams(SourceFinishParams, AnswerFinishParams):
-	pass
 
 
 class ScrollRegionParams(JevModel):
@@ -572,9 +548,6 @@ class SubgoalRun(JevModel):
 	review_delegation: bool = False
 	screenshot_declared: bool | None = None
 	rejected_fingerprint: str | None = None  # set when this run re-delegates a rejected STEP_DONE
-	batch_hub_url: str | None = Field(default=None, exclude=True)
-	batch_route_visits: dict[tuple[str, str, int, str], int] = Field(default_factory=dict, exclude=True)
-	batch_stalled_detail: str | None = Field(default=None, exclude=True)
 	status: Literal['active', 'handed_back'] = 'active'
 	handback: Handback | None = None
 

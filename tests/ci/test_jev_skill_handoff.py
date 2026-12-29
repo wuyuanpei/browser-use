@@ -275,10 +275,9 @@ async def test_disabled_skills_preserve_literal_route(tmp_path, monkeypatch):
 	await off_ex.aclose()
 
 
-@pytest.mark.parametrize('pilot', ['Source', 'D'])
-async def test_rich_editor_skill_wire_contract(tmp_path, monkeypatch, pilot):
+async def test_rich_editor_skill_wire_contract(tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_SKILLS', '1')
-	monkeypatch.setenv('JEV_COST_PILOT', pilot)
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	page = 'https://zhuanlan.zhihu.com/write'
 	picks = json.dumps(
 		{
@@ -306,7 +305,7 @@ async def test_rich_editor_skill_wire_contract(tmp_path, monkeypatch, pilot):
 	draw = str(actions)
 	assert 'edit_rich_text' in draw and 'select_text' in tools['delegate_subgoal'].param_model.model_fields
 	assert 'source_body' not in draw and 'formatted_body' not in draw and 'paste_body' not in tools
-	assert ('save_current' in finish_fields) == (pilot == 'Source')
+	assert 'save_current' not in finish_fields
 	assert action_names(agent.PlannerDoneAgentOutput) == {'finish'}
 	wire = AsyncMock(wraps=ex.usage.invoke)
 	monkeypatch.setattr(ex.usage, 'invoke', wire)

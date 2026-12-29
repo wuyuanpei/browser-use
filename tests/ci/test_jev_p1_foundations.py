@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from browser_use.agent.jev.helpers import ModelHelpers, SummaryReply
-from browser_use.agent.jev.prompts import SUMMARY_PROMPT, source_prompt
+from browser_use.agent.jev.prompts import SUMMARY_PROMPT
 from browser_use.agent.jev.views import JevSettings
 from browser_use.agent.prompts import SystemPrompt
 from browser_use.benchmark import archive
@@ -94,11 +94,6 @@ def test_e1_planner_prompts_remove_contradictory_never_saved_text(use_thinking, 
 	)
 	assert 'never the saved text' not in content
 	assert 'Saved captures include original text excerpts and summaries; verify facts from originals.' in content
-	src = source_prompt(content)
-	assert 'You see the original text in observations and saved evidence.' in src
-	# Legacy templates using the old phrasing still transform cleanly via source_prompt().
-	legacy_src = source_prompt('You see only URL, title, summary and counts, never the saved text.')
-	assert legacy_src == 'You see the original text in observations and saved evidence. Use summaries only to locate it.'
 
 
 async def test_e2_summary_receives_fixed_task_date_across_year_boundary():

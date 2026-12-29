@@ -473,7 +473,6 @@ class SkillStore:
 	def __init__(self, include_candidates: bool = False) -> None:
 		self._skills: list[SkillDefinition] = []
 		self._active: list[SkillDefinition] = []
-		self._host_index: dict[str, list[SkillDefinition]] = {}
 		self._rejected: list[SkillAddResult] = []
 		self._include_candidates = include_candidates
 
@@ -508,9 +507,6 @@ class SkillStore:
 		self._reindex()
 		return result
 
-	def add_markdown(self, markdown: str) -> bool:
-		return self.add(markdown).accepted
-
 	def rejected(self) -> list[SkillAddResult]:
 		return list(self._rejected)
 
@@ -519,27 +515,6 @@ class SkillStore:
 
 	def _reindex(self) -> None:
 		self._active = [skill for skill in self._skills if self._is_active(skill)]
-		self._host_index.clear()
-		for skill in self._active:
-			for raw_site in skill.sites:
-				pattern = raw_site.lower()
-				if pattern == '*':
-					continue
-				key = pattern[2:] if pattern.startswith('*.') else pattern
-				bucket = self._host_index.setdefault(key, [])
-				if skill not in bucket:
-					bucket.append(skill)
-
-	def for_host(self, host: str) -> list[SkillDefinition]:
-		found: list[SkillDefinition] = []
-		rest = host.lower()
-		while rest:
-			for skill in self._host_index.get(rest, ()):
-				if skill not in found:
-					found.append(skill)
-			dot = rest.find('.')
-			rest = '' if dot < 0 else rest[dot + 1 :]
-		return found
 
 	def size(self) -> int:
 		return len(self._active)
@@ -611,9 +586,6 @@ class SkillStore:
 
 	def all(self) -> list[SkillDefinition]:
 		return list(self._active)
-
-	def list_summaries(self) -> list[str]:
-		return [f'- {skill.name}: {skill.description}' for skill in self._active]
 
 
 def _menu_line(entry: SkillCatalogEntry) -> str:

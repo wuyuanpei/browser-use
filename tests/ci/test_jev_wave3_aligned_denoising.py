@@ -151,10 +151,10 @@ async def test_aligned_mode_coexists_with_planner_options_and_applies_purify_cal
 		await ex.aclose()
 
 
-async def test_static_system_prompt_for_skills_finish_answer_source_and_max_tokens_floor(tmp_path, monkeypatch):
+async def test_static_system_prompt_for_skills_finish_answer_and_max_tokens_floor(tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_SKILLS', '1')
 	monkeypatch.setenv('JEV_FINISH_ANSWER', '1')
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	ds = ChatDeepSeek(model='deepseek-chat', api_key='test-key', max_tokens=None)
 	agent = Agent(
 		task='Read source and finish directly',
@@ -170,18 +170,17 @@ async def test_static_system_prompt_for_skills_finish_answer_source_and_max_toke
 	ex = agent._jev
 	assert ex is not None
 	try:
-		assert ex.skills is not None and ex._finish_answer is True and ex.save_current is True
+		assert ex.skills is not None and ex._finish_answer is True
 		assert getattr(agent.llm, 'max_tokens', None) == 4096
 
 		sys_msg = agent._message_manager.system_prompt
 		sys_text = str(sys_msg.content)
 		assert '<skill_protocol>' in sys_text
 		assert '"answer":"..."' in sys_text
-		assert '"save_current":true' in sys_text
+		assert '"save_current":true' not in sys_text
 		assert 'Choose one available action. Output exactly one action per step.' in sys_text
-		assert 'Keep the outer action array.' in sys_text
 		assert 'delegate_subgoal, edit_rich_text, or finish' not in sys_text
-		assert 'If COLLECT is available:' not in sys_text
+		assert 'If COLLECT is available:' in sys_text
 		assert 'On handback:' in sys_text
 
 		# invoke_llm must NOT mutate messages[0] even when finish_only flips to True (preserving KV cache).
@@ -229,14 +228,12 @@ async def test_static_system_prompt_for_skills_finish_answer_source_and_max_toke
 
 
 @pytest.mark.parametrize(('use_thinking', 'flash_mode'), [(True, False), (False, False), (True, True)])
-@pytest.mark.parametrize('save_current', [False, True])
-def test_skills_and_finish_answer_combined_prompt_is_consistent_across_templates(use_thinking, flash_mode, save_current):
+def test_skills_and_finish_answer_combined_prompt_is_consistent_across_templates(use_thinking, flash_mode):
 	sp = SystemPrompt(
 		use_thinking=use_thinking,
 		flash_mode=flash_mode,
 		jev_mode='isolated',
 		jev_component_view=True,
-		jev_save_current=save_current,
 		jev_skills=True,
 		jev_finish_answer=True,
 	)
@@ -246,11 +243,8 @@ def test_skills_and_finish_answer_combined_prompt_is_consistent_across_templates
 	assert 'Choose one available action.' in content
 	assert 'delegate_subgoal, edit_rich_text, or finish' not in content
 	assert 'You have three actions:' not in content
-	if save_current:
-		assert '[[p1.2]]' in content
-	else:
-		assert '[[p1.2]]' not in content
-		assert 'Output exactly one action.' in content
+	assert '[[p1.2]]' not in content
+	assert 'Output exactly one action.' in content
 	assert 'ALWAYS use edit_rich_text (not delegate_subgoal)' in content
 	assert 'Rich-text body item inside "action": {"edit_rich_text":' in content
 	assert (

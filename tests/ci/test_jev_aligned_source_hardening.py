@@ -4,7 +4,6 @@ import json
 from copy import deepcopy
 from datetime import datetime as real_datetime
 from typing import Any, Literal
-from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
 import pytest
@@ -22,8 +21,6 @@ from browser_use.agent.jev.views import (
 	DelegateSubgoalParamsSmart,
 	Handback,
 	JevSettings,
-	SourceDelegateParams,
-	SourceDelegateParamsSmart,
 	SubgoalRun,
 )
 from browser_use.agent.prompts import AgentMessagePrompt
@@ -32,11 +29,7 @@ from browser_use.browser.views import BrowserStateSummary, PageInfo, TabInfo
 from browser_use.dom.views import SerializedDOMState
 from browser_use.filesystem.file_system import FileSystem
 from browser_use.llm.schema import SchemaOptimizer
-from tests.ci.conftest import create_mock_llm
-from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
-from tests.ci.jev_support import serve_page
-from tests.ci.test_jev_agent_integration import make_agent, planner_action, subgoal
-from tests.ci.test_jev_executor import _VisionJev
+from tests.ci.test_jev_agent_integration import make_agent
 from tests.ci.test_jev_latency_phase1 import _sample_dom_state
 
 URL = 'https://example.test/items'
@@ -120,71 +113,60 @@ def _make_step_run(step: int, *, executed: bool = True) -> SubgoalRun:
 
 
 def test_reverse_smart_inheritance_mro_and_validators():
-	non_smart_classes: list[type[DelegateSubgoalParams]] = [SourceDelegateParams]
-	smart_pairs: list[tuple[type[DelegateSubgoalParams], type[DelegateSubgoalParamsSmart]]] = [
-		(SourceDelegateParams, SourceDelegateParamsSmart),
-	]
-
-	for cls in non_smart_classes:
-		assert issubclass(cls, DelegateSubgoalParams)
-		assert not issubclass(cls, DelegateSubgoalParamsSmart)
-		assert 'screenshot_required' not in cls.model_fields
-		assert 'screenshot_reason' not in cls.model_fields
-		with pytest.raises(ValidationError):
-			cls.model_validate(
-				{
-					'objective': 'Read page',
-					'completion': 'Read',
-					'reason': 'Verify',
-					'screenshot_required': True,
-				}
-			)
-
-	for base_cls, smart_cls in smart_pairs:
-		assert issubclass(smart_cls, base_cls)
-		assert issubclass(smart_cls, DelegateSubgoalParamsSmart)
-		assert 'screenshot_required' in smart_cls.model_fields
-		assert 'screenshot_reason' in smart_cls.model_fields
-		# _recover_missing_reason uses screenshot_reason fallback on Smart classes and objective on non-Smart classes
-		recovered_non_smart = base_cls.model_validate({'objective': 'Open report', 'completion': 'Opened', 'reason': '   '})
-		assert recovered_non_smart.reason == 'Open report'
-		recovered_smart = smart_cls.model_validate(
+	assert not issubclass(DelegateSubgoalParams, DelegateSubgoalParamsSmart)
+	assert 'screenshot_required' not in DelegateSubgoalParams.model_fields
+	assert 'screenshot_reason' not in DelegateSubgoalParams.model_fields
+	with pytest.raises(ValidationError):
+		DelegateSubgoalParams.model_validate(
 			{
-				'objective': 'Open report',
-				'completion': 'Opened',
-				'reason': '',
+				'objective': 'Read page',
+				'completion': 'Read',
+				'reason': 'Verify',
 				'screenshot_required': True,
-				'screenshot_reason': 'Need visual verification of chart',
 			}
 		)
-		assert recovered_smart.reason == 'Need visual verification of chart'
-		assert recovered_smart.screenshot_required is True
-		# _validate_select_occurrence preserved on both
-		with pytest.raises(ValidationError, match='select_occurrence'):
-			base_cls.model_validate({'objective': 'A', 'completion': 'B', 'reason': 'C', 'select_occurrence': 0})
-		with pytest.raises(ValidationError, match='select_occurrence'):
-			smart_cls.model_validate({'objective': 'A', 'completion': 'B', 'reason': 'C', 'select_occurrence': -2})
+
+	assert issubclass(DelegateSubgoalParamsSmart, DelegateSubgoalParams)
+	assert 'screenshot_required' in DelegateSubgoalParamsSmart.model_fields
+	assert 'screenshot_reason' in DelegateSubgoalParamsSmart.model_fields
+	recovered_non_smart = DelegateSubgoalParams.model_validate(
+		{'objective': 'Open report', 'completion': 'Opened', 'reason': '   '}
+	)
+	assert recovered_non_smart.reason == 'Open report'
+	recovered_smart = DelegateSubgoalParamsSmart.model_validate(
+		{
+			'objective': 'Open report',
+			'completion': 'Opened',
+			'reason': '',
+			'screenshot_required': True,
+			'screenshot_reason': 'Need visual verification of chart',
+		}
+	)
+	assert recovered_smart.reason == 'Need visual verification of chart'
+	assert recovered_smart.screenshot_required is True
+	with pytest.raises(ValidationError, match='select_occurrence'):
+		DelegateSubgoalParams.model_validate({'objective': 'A', 'completion': 'B', 'reason': 'C', 'select_occurrence': 0})
+	with pytest.raises(ValidationError, match='select_occurrence'):
+		DelegateSubgoalParamsSmart.model_validate({'objective': 'A', 'completion': 'B', 'reason': 'C', 'select_occurrence': -2})
 
 
 @pytest.mark.parametrize('policy', ['always', 'off', 'smart'])
 @pytest.mark.parametrize(
-	('pilot', 'skills', 'expected_fields', 'forbidden_fields'),
+	('skills', 'expected_fields', 'forbidden_fields'),
 	[
-		('D', '0', set(), {'save_current', 'read_across_scroll', 'skill_refs'}),
-		('Source', '0', {'save_current', 'read_across_scroll'}, {'skill_refs'}),
-		('Source', '1', {'save_current', 'read_across_scroll', 'skill_refs'}, set()),
+		('0', set(), {'save_current', 'read_across_scroll', 'collection_batch', 'skill_refs'}),
+		('1', {'skill_refs'}, {'save_current', 'read_across_scroll', 'collection_batch'}),
 	],
 )
 async def test_outbound_schema_audit_via_schema_optimizer(
 	tmp_path,
 	monkeypatch,
 	policy: Literal['always', 'off', 'smart'],
-	pilot: str,
 	skills: str,
 	expected_fields: set[str],
 	forbidden_fields: set[str],
 ):
-	monkeypatch.setenv('JEV_COST_PILOT', pilot)
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	monkeypatch.setenv('JEV_SKILLS', skills)
 	agent = make_agent(
 		'Audit outbound schema',
@@ -212,50 +194,45 @@ async def test_outbound_schema_audit_via_schema_optimizer(
 			assert 'screenshot_reason' in delegate_props
 
 		for field in expected_fields:
-			assert field in delegate_props, f'Missing expected field {field!r} for pilot={pilot} policy={policy}'
+			assert field in delegate_props, f'Missing expected field {field!r} for policy={policy}'
 		for field in forbidden_fields:
-			assert field not in delegate_props, f'Unexpected field {field!r} for pilot={pilot} policy={policy}'
+			assert field not in delegate_props, f'Unexpected field {field!r} for policy={policy}'
 
-		if pilot == 'Source':
-			finish_props = _find_action_props(optimized, 'finish')
-			assert 'save_current' in finish_props
+		finish_props = _find_action_props(optimized, 'finish')
+		assert 'save_current' not in finish_props
 	finally:
 		await agent.eventbus.stop(clear=True, timeout=3)
 		await agent._jev.aclose()
 
 
 # ---------------------------------------------------------------------------
-# 2. Real runtime checks in always/off: run_config, Source, stagnation
+# 2. Real runtime checks in always/off: run_config, stagnation
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
 	(
 		'context_mode',
-		'pilot',
 		'policy',
 		'planner_max_tokens',
-		'expected_save_current',
 		'expected_experiment',
 	),
 	[
-		('aligned', 'Source', 'always', 2048, True, 'Source'),
-		('aligned', 'Source', 'off', 4096, True, 'Source'),
-		('aligned', 'D', 'always', None, False, 'D'),
-		('legacy', 'Source', 'always', 2048, False, None),
+		('aligned', 'always', 2048, 'D'),
+		('aligned', 'off', 4096, 'D'),
+		('aligned', 'always', None, 'D'),
+		('legacy', 'always', 2048, None),
 	],
 )
 async def test_run_config_audit_fields_across_modes_and_policies(
 	tmp_path,
 	monkeypatch,
 	context_mode: Literal['legacy', 'aligned'],
-	pilot: str,
 	policy: Literal['always', 'off', 'smart'],
 	planner_max_tokens: int | None,
-	expected_save_current: bool,
 	expected_experiment: str | None,
 ):
-	monkeypatch.setenv('JEV_COST_PILOT', pilot)
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	monkeypatch.delenv('JEV_SKILLS', raising=False)
 	trace_path = tmp_path / 'trace.jsonl'
 	agent = make_agent(
@@ -271,10 +248,10 @@ async def test_run_config_audit_fields_across_modes_and_policies(
 	)
 	assert agent._jev is not None
 	try:
-		assert agent._jev.save_current is expected_save_current
 		events = [json.loads(line) for line in trace_path.read_text(encoding='utf-8').splitlines()]
 		run_config = next(e for e in events if e['event'] == 'run_config')
-		assert run_config['save_current'] is expected_save_current
+		assert 'save_current' not in run_config
+		assert 'finish_recovery' not in run_config
 		assert run_config['planner_context_experiment'] == expected_experiment
 		assert run_config['planner_max_tokens'] == planner_max_tokens
 		assert run_config['screenshot_policy'] == policy
@@ -312,76 +289,6 @@ async def test_stagnation_prompt_gates_screenshot_hint_to_smart_only(tmp_path, p
 	finally:
 		await agent.eventbus.stop(clear=True, timeout=3)
 		await agent._jev.aclose()
-
-
-@pytest.mark.parametrize('policy', ['always', 'off'])
-async def test_source_runtime_save_current_and_read_across_scroll_without_smart(
-	httpserver, tmp_path, monkeypatch, policy: Literal['always', 'off']
-):
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
-	monkeypatch.setenv('JEV_SKILLS', '0')
-
-	intro_url = serve_page(httpserver, '/intro', '<h1>Intro evidence</h1><p>Initial note</p>')
-	article_url = serve_page(
-		httpserver,
-		'/article',
-		'<div style="height:110vh">Earlier scroll section</div><p>Later scroll section</p><div style="height:75vh"></div>',
-	)
-	fake = _VisionJev(httpserver, [{'operation': 'SCROLL_DOWN', 'target': 'whole page'}, {'operation': 'STEP_DONE'}])
-	trace_path = tmp_path / f'trace-{policy}.jsonl'
-	agent = make_agent(
-		f'Visit {intro_url}, save it, then read both sections of the scrollable article.',
-		[
-			subgoal(
-				'Read the scrollable article',
-				'Both sections are visible',
-				start_url=article_url,
-				save_current=True,
-				read_across_scroll=True,
-			),
-			planner_action('finish', success=True, reason='Saved intro and both scroll views', unverified_requirements=[]),
-		],
-		JevSettings(
-			context_mode='aligned',
-			screenshot_policy=policy,
-			jev_base_url=httpserver.url_for('/'),
-			jev_api_key='local-test',
-			trace_path=trace_path,
-			time_budget_seconds=345,
-			answer_llm=create_mock_llm(['{"text":"Collected all three views"}']),
-		),
-	)
-	assert agent._jev is not None
-	answer = AsyncMock(wraps=agent._jev.helpers.answer)
-	monkeypatch.setattr(agent._jev.helpers, 'answer', answer)
-
-	history = await agent.run(max_steps=6)
-	assert not fake.errors and history.is_successful()
-	assert agent._jev.save_current is True
-	assert len(agent._jev.captures.records) == 3
-
-	intro_cap, scroll_first, scroll_last = agent._jev.captures.records
-	assert intro_cap.url == intro_url and 'Intro evidence' in intro_cap.text and intro_cap.scroll_start is None
-	assert scroll_first.url == article_url and 'Earlier scroll section' in scroll_first.text
-	assert scroll_first.scroll_start is not None
-	assert scroll_last.url == article_url and 'Later scroll section' in scroll_last.text
-	assert scroll_last.scroll_start is not None
-
-	assert answer.await_args is not None
-	collected_pages = answer.await_args.args[0]['collected_pages']
-	assert len(collected_pages) == 3
-	assert any('Intro evidence' in page['text'] for page in collected_pages)
-	assert any('Earlier scroll section' in page['text'] for page in collected_pages)
-	assert any('Later scroll section' in page['text'] for page in collected_pages)
-
-	events = [json.loads(line) for line in trace_path.read_text(encoding='utf-8').splitlines()]
-	run_config = next(e for e in events if e['event'] == 'run_config')
-	assert run_config['save_current'] is True
-	assert run_config['screenshot_policy'] == policy
-	assert run_config['planner_context_experiment'] == 'Source'
-	capture_sources = [e['source'] for e in events if e['event'] == 'capture']
-	assert capture_sources.count('planner_viewport') == 1
-	assert capture_sources.count('scroll_viewport') == 2
 
 
 # ---------------------------------------------------------------------------
@@ -641,7 +548,7 @@ def test_context_text_source_modes_and_compact_branch1(tmp_path, monkeypatch):
 	assert '"text_source":"viewport of observation step 1"' in turn_b2[len(turn_b1) :]
 
 	# (b) full frame emits text_source; delta frame falls back to full data['text']
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	ctx_delta = PlannerContext()
 	# Ambiguous [0]literal forces mode='full' on step 1
 	full_dom = indexed_dom + '\n[0]literal'
@@ -817,9 +724,7 @@ def test_compact_dom_contract_component_views_and_purified_rows(tmp_path, monkey
 		summary_status='skipped',
 	)
 	evidence.prepare(2, frame_comp, frame_comp.viewport, sample_links)
-	assert evidence.saved_current([saved_record], 2, save_requested=False) == 'p1'
-	evidence.retained = (2, 'p2')
-	assert evidence.saved_current([saved_record], 2, save_requested=True) == 'p2'
+	assert evidence.saved_current([saved_record], 2) == 'p1'
 
 	# Multi-turn PlannerContext prefix monotonicity across component view -> purified -> delta -> exact_reference
 	ctx = PlannerContext()

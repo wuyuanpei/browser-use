@@ -127,12 +127,10 @@ def test_changed_field_with_identical_viewport(tmp_path, reason, status, expecte
 	assert json.loads(path.read_text(encoding='utf8').splitlines()[-1])['mode'] == expected
 
 
-@pytest.mark.parametrize('pilot', ['D', 'Source'])
-async def test_smart_jevs_hand_back_verified_changes_without_repeating_actions(httpserver, tmp_path, monkeypatch, pilot):
-	monkeypatch.setenv('JEV_COST_PILOT', pilot)
+async def test_smart_jevs_hand_back_verified_changes_without_repeating_actions(httpserver, tmp_path, monkeypatch):
+	monkeypatch.setenv('JEV_COST_PILOT', 'D')
 	monkeypatch.setenv('JEV_SKILLS', '0')
-	if pilot == 'Source':
-		monkeypatch.setenv('BROWSER_USE_JEV_COMPONENT_VIEW', 'off')
+	monkeypatch.setenv('JEV_WAVE4_COLLECTION', '0')
 	url = serve_page(
 		httpserver,
 		'/form',
@@ -162,7 +160,7 @@ async def test_smart_jevs_hand_back_verified_changes_without_repeating_actions(h
 	before, after = (call.args[0] for call in predict.await_args_list)
 	assert before[0].text == after[0].text
 	assert before[1].text.count('<browser_state>') == 1 and before[1].text.count('</browser_state>') == 1
-	assert ('Interactive outline' in before[1].text) == (pilot == 'Source')
+	assert 'Interactive outline' not in before[1].text
 	assert 'Do not write the final answer yourself' in before[0].text
 	assert history.final_result() == 'Selected'
 	assert 'Book 19' in before[1].text
@@ -325,63 +323,7 @@ def test_new_text_references_preserve_transient_duplicate_and_truncated_evidence
 	assert run.handback and run.handback.new_text == lines
 
 
-def test_outline_uses_same_dom_without_changing_bindings(monkeypatch, tmp_path):
-	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
-	from browser_use.agent.jev.snapshot import planner_outline
-	from browser_use.dom.views import EnhancedAXNode, EnhancedAXProperty, SerializedDOMState, SimplifiedNode
-	from tests.ci.test_jev_dom_perception import _make_node
-
-	nodes = {i: _make_node('div', node_id=i, attrs={'title': f'Book {i}'}) for i in range(20)}
-	nodes[3].ax_node = EnhancedAXNode('3', False, 'tab', None, None, [EnhancedAXProperty('selected', True)], None)
-	root = SimplifiedNode(
-		_make_node('main', node_id=100), [SimplifiedNode(n, [], is_interactive=True, selector_index=i) for i, n in nodes.items()]
-	)
-	dom = SerializedDOMState(root, nodes)
-	raw = dom.llm_representation(['title'])
-	text = (
-		'Current tab: 1234\n<page_info>1 page below</page_info>\nInteractive elements:\n'
-		+ raw
-		+ '\n\tDate 08-10, Author A, ¥39\n|scroll element|<div />\n[99]<input value=2010 invalid=true />'
-	)
-	nodes[99] = _make_node('input', node_id=99)
-	page = PageFrame(text, 'dialog\nvisible only', DOC)
-	before = list(nodes.items())
-	out = planner_outline(page, nodes)
-	assert 'Interactive outline' in out.browser_state and 'title=Book 3 role=tab selected=true' in out.browser_state
-	assert 'Date 08-10, Author A, ¥39\n|scroll element|<div />\n- input value=2010 invalid=true' in out.browser_state
-	assert out.viewport == page.viewport and out.document == DOC and list(nodes.items()) == before
-	assert dom.llm_representation(['title']) == raw
-	assert planner_outline(page, {99: nodes[99]}) == page
-	from dataclasses import replace
-
-	renumbered = planner_outline(replace(page, browser_state=text.replace('[99]', '[100]')), {**nodes, 100: nodes[99]})
-	assert renumbered.browser_state == out.browser_state
-	ctx = PlannerContext()
-	trace = JevTrace(tmp_path / 'trace.jsonl', 'agent')
-	ctx.render('request', 'state', out, run=None, handback=None, captures=[], trace=trace, step=1)
-	ctx.commit(None, [])
-	run = SubgoalRun(
-		id='sg',
-		params=DelegateSubgoalParams(objective='Read', completion='Visible', reason='Check'),
-		identity='read',
-		max_actions=2,
-		started_step=1,
-		start_url=URL,
-		start_site='example.test',
-		handback=Handback(step=2, reason='step_done', detail='review'),
-	)
-	for current in (renumbered, out):
-		result = ctx.render('request', 'state', current, run=run, handback='receipt', captures=[], trace=trace, step=2)
-		assert ('identical to full observation step 1' in result) == (current is out)
-	for bad in (
-		PageFrame(text, 'x\n[truncated]', DOC),
-		PageFrame(text + '\n[3]<div />', 'x', DOC),
-		PageFrame(text, 'x', DOC, True),
-	):
-		assert planner_outline(bad, nodes) == bad
-
-
-@pytest.mark.parametrize('pilot', ['ABC', 'Loaded', 'Read', 'RichBatch'])
+@pytest.mark.parametrize('pilot', ['ABC', 'Loaded', 'Read', 'RichBatch', 'Source'])
 def test_retired_pilot_never_runs_a_mislabeled_baseline(monkeypatch, pilot):
 	monkeypatch.setenv('JEV_COST_PILOT', pilot)
 	with pytest.raises(ValueError, match='Retired JEV_COST_PILOT'):

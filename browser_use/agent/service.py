@@ -633,7 +633,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 		if self._jev is not None:
 			extend_system_message = self._jev.planner_options.extend_prompt(
 				extend_system_message,
-				save_current=self._jev.save_current,
 				wave4_collection=self._jev.wave4_collection,
 			)
 		self._message_manager = MessageManager(
@@ -650,7 +649,6 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				jev_mode=active_jev.mode if active_jev is not None and active_jev.mode != 'off' else None,
 				jev_screenshot_policy=active_jev.screenshot_policy if active_jev is not None else 'off',
 				jev_component_view=self._jev is not None and self._jev.input_views.planner,
-				jev_save_current=self._jev is not None and self._jev.save_current,
 				jev_skills=self._jev is not None and bool(self._jev.skills),
 				jev_finish_answer=self._jev is not None and self._jev._finish_answer,
 				jev_compact_output=self._use_compact_planner_output(),

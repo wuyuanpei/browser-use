@@ -409,13 +409,12 @@ def planner_hints(
 	purify: bool = False,
 	omit_new_marker: bool = False,
 ) -> ComponentRendering:
-	effective_purify = purify
 	hints: dict[int, str] = {}
 	for i, fields in facts.items():
 		parts = [
 			f'{name}={_quote(value)}'
 			for name, value in fields.items()
-			if not (effective_purify and name == 'field_hint' and _AUTO_ELEMENT_ID_RE.fullmatch(value))
+			if not (purify and name == 'field_hint' and _AUTO_ELEMENT_ID_RE.fullmatch(value))
 		]
 		if parts:
 			hints[i] = ' '.join(parts)
@@ -424,7 +423,7 @@ def planner_hints(
 		covered or {},
 		keep_indices=keep_indices,
 		render_row=_compact_row if compact_rows and not keep_indices else None,
-		purify=effective_purify,
+		purify=purify,
 		omit_new_marker=omit_new_marker,
 	)
 

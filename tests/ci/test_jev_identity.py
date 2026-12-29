@@ -193,7 +193,6 @@ async def test_captured_page_text_email_cannot_authorize_self_send(tmp_path: Pat
 	ex.observations = [compose_obs]
 	ex.captures = captures
 	ex.planner_context = None
-	ex.save_current = False
 	ex._task_start_step = 0
 	ex._first_capture = 0
 	ex._first_action = 0
@@ -898,7 +897,6 @@ async def test_planner_start_tab_return_preserves_native_self_compose(tmp_path: 
 	ex.observations = [obs_compose]
 	ex.captures = CaptureStore(tmp_path / 'captures', 'agent-1')
 	ex.planner_context = None
-	ex.save_current = False
 	ex._task_start_step = 0
 	ex._first_capture = 0
 	ex._first_action = 0

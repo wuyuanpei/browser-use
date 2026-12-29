@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 from browser_use.agent.jev.skill_catalog import SkillPick, SkillSession, create_builtin_skill_store, parse_skill_picks
-from browser_use.agent.jev.skill_runtime import Load, Opening
+from browser_use.agent.jev.skill_runtime import Load, Opening, adapt
 from browser_use.agent.jev.snapshot import PageFrame, render_snapshot
 from browser_use.agent.jev.views import JevSettings
 from browser_use.dom.views import SerializedDOMState
@@ -15,6 +15,19 @@ from tests.ci.test_jev_agent_integration import make_agent
 from tests.ci.test_jev_research import observation
 
 DOC = ('target-1', 1000.0, 'https://example.test/page')
+
+
+def test_all_builtin_skills_load_and_adapt_without_dead_collection_arguments(recwarn):
+	store = create_builtin_skill_store()
+	assert store.rejected() == []
+	assert store.size() == 25
+	for skill in store.all():
+		text = SkillSession(store).load(skill.name)
+		assert text.startswith(f'## Skill: {skill.name}')
+		for executor in (False, True):
+			guide = adapt(text, executor=executor)
+			assert 'page_text' not in guide and 'full_page' not in guide, skill.name
+	assert not recwarn.list
 
 
 def test_render_snapshot_does_not_double_wrap_trailing_newline_browser_state():

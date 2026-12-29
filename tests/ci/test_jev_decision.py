@@ -10,6 +10,8 @@ from browser_use.agent.jev.views import ActionRecord, Candidate, DelegateSubgoal
 from browser_use.agent.jev.vision import PreparedImage
 from browser_use.tools.service import Tools
 from browser_use.tools.views import NoParamsAction
+from tests.ci.test_jev_executor import close_driver
+from tests.ci.test_jev_finish_evidence import offline_agent
 
 
 @pytest.fixture
@@ -156,6 +158,59 @@ def test_completion_rules(trigger, obs, run):
 	run.actions.append(record(2))
 	run.applied = True
 	assert not d.completion_blocked(obs, run)
+
+
+@pytest.mark.parametrize(
+	('requires_action', 'mode', 'can_finish'),
+	[(False, 'enforce', True), (False, 'record', True), (True, 'enforce', False), (True, 'record', True)],
+)
+async def test_first_navigation_request_matches_action_obligation(
+	obs, run, tmp_path, monkeypatch, requires_action, mode, can_finish
+):
+	agent = offline_agent(tmp_path, monkeypatch)
+	ex = agent._jev
+	assert ex is not None
+	run.params.start_url = run.start_url
+	run.params.requires_action = requires_action
+	ex.gate.checks.completion = mode
+	registered = set(d.SYSTEM1_ACTIONS)
+	offered = d.offered_operations(obs, run, registered, ex.gate)
+	targets = d.select_targets(obs, run, offered, registered, ex.settings.max_candidates)
+	request = ex._system1_request(run, obs, agent.task, registered, offered, None, None, targets, {'before': 0}, None)
+	subgoal = request.state['current_subgoal']
+	operation = (request.wire_questions or request.questions)['operation']
+	assert subgoal['requires_action'] is requires_action
+	if requires_action:
+		assert subgoal['pending_apply'] is True
+	else:
+		assert 'pending_apply' not in subgoal
+	assert (prompts.PENDING_APPLY in operation['instructions']) is requires_action
+	assert ('STEP_DONE' in operation['criteria']) is can_finish
+	await close_driver(agent)
+
+
+def test_segment_receipt_requires_successful_click_and_current_evidence(obs, run):
+	url = 'https://example.test/mail#read'
+	click = ActionRecord(
+		n=1,
+		step=2,
+		run_id=run.id,
+		operation='CLICK',
+		bu_action={'click': {'index': 2}},
+		fingerprint_before='inbox',
+		url_before='https://example.test/mail',
+		url_after=url,
+		status='executed_ok',
+	)
+	receipts = {url: d.ActionReceipt('p1', 'o1', 2)}
+	run.actions = [click]
+	state = d.build_state(obs, run, 'Read mail', run.actions, receipts=receipts)
+	assert state['segment_actions'] == [
+		{'n': 1, 'operation': 'CLICK', 'result': 'ok', 'collected_capture': 'p1', 'collected_object': 'o1'}
+	]
+	for change in ({'step': 3}, {'url_after': None}, {'status': 'executed_failed'}, {'operation': 'GO_BACK'}):
+		other = click.model_copy(update=change)
+		assert d.action_state(other, receipts=receipts) == d.action_state(other)
 
 
 def test_state_visible_evidence_and_history(obs, run):

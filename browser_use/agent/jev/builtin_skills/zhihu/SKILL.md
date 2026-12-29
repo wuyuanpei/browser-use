@@ -3,7 +3,7 @@ name: zhihu
 description: "Zhihu (知乎) — 热榜 hot topics, searching answers (读书推荐, 创业经验 …), reading a question's answers, columns, following lists, publishing a 想法 with topic / poll, writing an article draft, profile and account settings."
 metadata:
   kind: site
-  version: "2"
+  version: "3"
   status: verified
   sites: "zhihu.com, *.zhihu.com"
   keywords: "zhihu, 知乎"
@@ -34,7 +34,7 @@ A signin / login URL, or 扫码登录 with no 创作 button, is a login wall. A 
 - Profile fields (性别, 一句话介绍, 居住地, 所在行业, 职业经历 …) open one at a time, each with its own 保存 / 取消. When the task says not to save or submit, that per-field 保存 counts too: fill the field and leave it unsaved. 居住地 is an autocomplete box: after typing, browser_wait once and take browser_snapshot for its suggestion list, then click the option that is exactly the place; never press Enter in it — Enter takes the first suggestion (typing 上海 then Enter gave 上海美食).
 
 ## Read comments
-- Comments: a question's 「N 条评论」 opens a dialog over the page; an answer's 「N 条评论」 expands under the answer and its open panel covers the buttons below it. Read the comments in one go — browser_read the "newContent" ref the click's effect names, or browser_read({"page_text": true}) — instead of reading them element by element. Then close the dialog with its 关闭 button, or collapse the panel with 收起评论, before opening the next one. Only the first 10–20 comments load at first; scroll the panel for more when the task needs them.
+- Comments: 「N 条评论」 opens a dialog on questions or an inline panel covering the controls below an answer. Read <browser_state> and <viewport>. Only the first 10–20 comments may be loaded. Scroll the comment panel for more. Use System1 COLLECT when offered to retain comments with their source answer. Close with 关闭 or 收起评论 before switching answers.
 
 ## Following list and asking a question
 - Following list: open the user's page from the avatar, then 关注了 N.

@@ -8,7 +8,7 @@ import logging
 import os
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
@@ -31,6 +31,7 @@ from browser_use.agent.jev import (
 	scroll_regions,
 	skill_runtime,
 	state,
+	url_filters,
 )
 from browser_use.agent.jev.backends import (
 	REQUEST_SCOPED_IMAGE_REJECTIONS,
@@ -115,6 +116,43 @@ _INCREMENT_CONTROL = re.compile(
 	re.I,
 )
 _PAGE_NUMBER_CONTROL = re.compile(r'^(?:\d{1,4}|[pP]\d{1,4}|[←→])$|(?:go\s+to\s+)?\bpage\s*\d{1,4}\b|第\s*\d{1,4}\s*页', re.I)
+
+
+_INTERSTITIAL_VIEW = (
+	'({...'
+	+ state.VISIBLE_TEXT_SCRIPT
+	+ """, controls: Array.from(document.querySelectorAll(
+		'input, textarea, select, button, a[href], [role="button"], [contenteditable="true"], [onclick]'
+	)).some(el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible')})"""
+)
+
+
+def _loading_only(title: str, text: str) -> bool:
+	if re.search(
+		r'扫码|登录|密码|验证码|访问受限|错误|失败|暂无结果|无结果|未找到|ERR_|sign in|log in|password|captcha|error',
+		title + '\n' + text,
+		re.I,
+	):
+		return False
+	return all(
+		line == title.strip()
+		or re.fullmatch(r'(?:正在)?(?:加载中?|跳转中?|请稍候|请稍等|loading|redirecting)[.。…\s]*', line, re.I)
+		for line in rules.content_lines(text)
+	)
+
+
+def _carousel_indicator(text: str) -> str | None:
+	# A bare 1/10 is indistinguishable from a date. Require a gallery label or a standalone spaced counter.
+	for line in rules.content_lines(text):
+		match = re.search(
+			r'(?:轮播图?|图集|图片|照片|幻灯片|\bslide)\s*[:：]?\s*(\d{1,2}\s*/\s*\d{1,2})(?![\d/.年月日分星杯页])', line, re.I
+		)
+		counter = match[1] if match else line
+		if match or re.fullmatch(r'\d{1,2} / \d{1,2}', line):
+			current, total = map(int, counter.split('/'))
+			if 1 <= current <= total and total >= 2:
+				return counter
+	return None
 
 
 def _norm_click_name(label: str) -> str:
@@ -614,6 +652,10 @@ class JevExecutor:
 		return make_backend(
 			self.settings, self.settings.jev_api_key or os.getenv('TYPESAFE_API_KEY'), self.agent.llm, invoke=self._invoke_system1
 		)
+
+	@property
+	def collection_skills_enabled(self) -> bool:
+		return self.wave4_collection and self.skills is not None
 
 	def _task_scoped_captures(self) -> bool:
 		return self.planner_context is not None
@@ -1297,7 +1339,7 @@ class JevExecutor:
 		capture_step = self.step
 		media_stub: dict[str, Any] | None = None
 		try:
-			media_stub = self._detect_media_stub(self._routed_observation, page['text'])
+			media_stub = self._detect_media_stub(self._routed_observation, page['text'], verified=self.collection_skills_enabled)
 		except Exception as exc:
 			logger.debug('Could not inspect media stub during collect: %s', exc)
 		record = self.captures.add(
@@ -1325,6 +1367,7 @@ class JevExecutor:
 				file=str(self.captures.path(record)),
 				summary_status=record.summary_status,
 				source='wave4_collect',
+				**({'media_stub': media_stub} if self.collection_skills_enabled and media_stub else {}),
 			)
 			return ActionResult(
 				long_term_memory=f'Saved capture {record.id}: {record.url} | {record.title}',
@@ -1369,8 +1412,10 @@ class JevExecutor:
 		)
 
 	@staticmethod
-	def _detect_media_stub(summary: BrowserStateSummary | None, visible_text: str) -> dict[str, Any] | None:
-		"""Zero-cost DOM inspection detecting video or multi-slide image carousels for SummaryHelper only."""
+	def _detect_media_stub(
+		summary: BrowserStateSummary | None, visible_text: str, *, verified: bool = True
+	) -> dict[str, Any] | None:
+		"""Read media hints for collection diagnostics, preserving the legacy SummaryHelper input when disabled."""
 		if summary is None or summary.dom_state is None:
 			return None
 		root = getattr(summary.dom_state, '_root', None)
@@ -1382,30 +1427,112 @@ class JevExecutor:
 			while stack and visited < 1500:
 				node = stack.pop()
 				visited += 1
-				tag = getattr(node, 'tag_name', None)
-				if tag == 'video':
-					rect = getattr(node, 'absolute_position', None)
-					if rect is None or (rect.width >= 160 and rect.height >= 120):
-						has_video = True
-				elif tag == 'img':
-					rect = getattr(node, 'absolute_position', None)
-					if rect is not None and rect.width >= 200 and rect.height >= 200:
-						large_images += 1
-				children = getattr(node, 'children', None)
-				if children:
+				orig = getattr(node, 'original_node', node) if verified else node
+				if verified and (getattr(node, 'excluded_by_parent', False) or getattr(node, 'ignored_by_paint_order', False)):
+					continue
+				if children := getattr(node, 'children', None):
 					stack.extend(children)
-		carousel_match = re.search(r'(?<!\d)(?:1|2)\s*/\s*([3-9]|[1-9]\d)(?!\d)', visible_text)
-		has_carousel = carousel_match is not None
-		if not has_video and not has_carousel and large_images < 3:
+				tag = getattr(orig, 'tag_name', None)
+				if tag not in ('video', 'img') or (verified and not getattr(orig, 'is_visible', False)):
+					continue
+				rect = getattr(orig, 'absolute_position', None)
+				if verified and rect is None:
+					rect = getattr(getattr(orig, 'snapshot_node', None), 'bounds', None)
+				if rect is None:
+					if tag == 'video' and not verified:
+						has_video = True
+					continue
+				if tag == 'video' and rect.width >= 160 and rect.height >= 120:
+					has_video = True
+				elif tag == 'img' and rect.width >= 200 and rect.height >= 200:
+					large_images += 1
+		if verified:
+			indicator = _carousel_indicator(visible_text)
+		else:
+			match = re.search(r'(?<!\d)(?:1|2)\s*/\s*([3-9]|[1-9]\d)(?!\d)', visible_text)
+			indicator = match[0] if match else None
+		if not has_video and not indicator and large_images < 3:
 			return None
 		stub: dict[str, Any] = {}
 		if has_video:
 			stub['has_video'] = True
-		if has_carousel:
-			stub['carousel_indicator'] = carousel_match.group(0).strip()
+		if indicator:
+			stub['carousel_indicator'] = indicator
 		if large_images >= 2:
 			stub['large_images'] = large_images
 		return stub
+
+	async def capture_step_browser_state(
+		self, *, include_recent_events: bool, check_stop_or_pause: Callable[[], Awaitable[None]], step_remaining: float
+	) -> BrowserStateSummary:
+		"""Only the step entry may wait, before selecting actions, opening skills or planning."""
+		step_deadline = monotonic() + step_remaining
+		summary = await self.capture_browser_state(include_recent_events=include_recent_events)
+		if (
+			not self.wave4_collection
+			or self.skills is None
+			or self.skills.opening is not None
+			or self.active_run is not None
+			or len(self.runs) != self._first_run
+			or summary.state_error
+			or summary.is_pdf_viewer
+			or summary.dom_state.selector_map
+			or not url_filters.is_known_transient_interstitial(summary.url)
+		):
+			return summary
+		view = summary.jev_viewport
+		if (
+			not view
+			or not view.get('target_id')
+			or view.get('url') != summary.url
+			or not _loading_only(summary.title, view.get('text', ''))
+		):
+			return summary
+		started = monotonic()
+		budget = min(6.0, step_deadline - started)
+		if (remaining := self._time_remaining()) is not None:
+			budget = min(budget, remaining - self._wrap_up_seconds())
+		if budget <= 0:
+			return summary
+
+		deadline = started + budget
+		browser = self.agent.browser_session
+		target = view['target_id']
+		while browser.agent_focus_target_id == target:
+			if (left := deadline - monotonic()) <= 0:
+				break
+			try:
+				async with asyncio.timeout(left):
+					cdp = await browser.get_or_create_cdp_session(target, focus=False)
+					result = await cdp.cdp_client.send.Runtime.evaluate(
+						params={'expression': _INTERSTITIAL_VIEW, 'returnByValue': True}, session_id=cdp.session_id
+					)
+			except TimeoutError:
+				break
+			except Exception as exc:
+				logger.debug('Recapturing after interstitial navigation: %s', exc)
+				return await self.capture_browser_state(include_recent_events=include_recent_events)
+			live = result['result'].get('value')
+			if (
+				not isinstance(live, dict)
+				or browser.agent_focus_target_id != target
+				or live.get('url') != summary.url
+				or live.get('document') != view.get('document')
+				or live.get('controls')
+				or not _loading_only(live.get('title', ''), live.get('text', ''))
+			):
+				return await self.capture_browser_state(include_recent_events=include_recent_events)
+			await check_stop_or_pause()
+			if (left := deadline - monotonic()) <= 0:
+				break
+			await asyncio.sleep(min(1.5, left))
+			await check_stop_or_pause()
+		# Navigation may finish during the last sleep. The cached target needs no further CDP poll.
+		focused = browser.get_focused_target()
+		if browser.agent_focus_target_id != target or (focused and focused.url != summary.url):
+			return await self.capture_browser_state(include_recent_events=include_recent_events)
+		self.trace.write('initial_interstitial_timeout', self.step, elapsed=monotonic() - started)
+		return summary
 
 	async def capture_browser_state(
 		self, *, include_recent_events: bool, include_screenshot: bool | None = None
@@ -1604,6 +1731,10 @@ class JevExecutor:
 		url, text = page if page is not None else (summary.url, '')
 		viewport = decision.page_text(text)
 		if self.wave4_collection and not summary.state_error and not summary.jev_alignment_drift:
+			if self.skills is not None and page and document and document[2] == url == summary.url:
+				if filters := url_filters.format_verified_url_filters(url):
+					header = '<browser_state>\n' if browser_state.startswith('<browser_state>\n') else ''
+					browser_state = f'{header}{filters}\n{browser_state.removeprefix(header)}'
 			if vlinks := self._format_viewport_links(summary, text):
 				viewport = f'{viewport}\n{vlinks}'
 			if iframe_status := self._format_iframe_status(summary):
@@ -2377,6 +2508,25 @@ class JevExecutor:
 			self.trace.write('vision_unavailable', self.step, run_id=run.id, vision_trigger=run.vision_source)
 		return image
 
+	def _build_action_receipts(self) -> dict[str, decision.ActionReceipt]:
+		"""Index the latest bound capture for each unambiguous full URL in this task."""
+		if not self.collection_skills_enabled:
+			return {}
+		records = {record.id: record for record in self.captures.records[self._capture_start() :]}
+		objects = {obj.object_id: obj for obj in self.evidence_ledger.objects}
+		by_url: dict[str, dict[str, decision.ActionReceipt]] = {}
+		for binding in self.evidence_ledger.bindings:
+			record = records.get(binding.capture_id)
+			obj = objects.get(binding.object_id)
+			if not record or not obj or not record.url or record.url != binding.url or obj.url != record.url:
+				continue
+			if record.id not in obj.capture_ids:
+				continue
+			receipts = by_url.setdefault(record.url, {})
+			if obj.object_id not in receipts or record.step >= receipts[obj.object_id].step:
+				receipts[obj.object_id] = decision.ActionReceipt(record.id, obj.object_id, record.step)
+		return {url: next(iter(matches.values())) for url, matches in by_url.items() if len(matches) == 1}
+
 	def _system1_request(
 		self,
 		run: SubgoalRun,
@@ -2398,6 +2548,7 @@ class JevExecutor:
 			task,
 			self._task_scoped_actions(),
 			research,
+			receipts=self._build_action_receipts(),
 			vision=(str(uuid4()), image) if image else None,
 		)
 		questions = decision.build_questions(
@@ -3977,7 +4128,10 @@ class JevExecutor:
 			if not remaining:
 				break
 		answer_records = self.captures.records[self._capture_start() :]
-		action_history = [decision.action_state(a, include_run=True) for a in self._task_scoped_actions() if a.executed]
+		receipts = self._build_action_receipts()
+		action_history = [
+			decision.action_state(a, include_run=True, receipts=receipts) for a in self._task_scoped_actions() if a.executed
+		]
 		if self._planner_actions:
 			action_history.extend(self._planner_actions)
 		payload = {

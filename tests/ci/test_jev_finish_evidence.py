@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from pydantic import ValidationError
 
 from browser_use.agent.jev.finish_evidence import required_answer_gap
 from browser_use.agent.jev.views import JevSettings
@@ -12,6 +13,7 @@ from browser_use.browser.views import BrowserStateSummary
 from browser_use.dom.views import SerializedDOMState
 from browser_use.llm.messages import SystemMessage
 from tests.ci.test_jev_agent_integration import make_agent
+from tests.ci.test_jev_executor import close_driver
 
 PAGE = 'https://example.test/details?from=list'
 ITEM = 'https://example.test/entry'
@@ -262,6 +264,28 @@ async def test_missing_partial_answer_uses_saved_results_without_claiming_succes
 	await finalize_offline(agent, params, result)
 	assert result.success is False and result.extracted_content == answer.return_value
 	answer.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+	('gap', 'refs'),
+	[('无法证实最近24小时', ['p1', 'p2']), ('缺少每条笔记的完整链接', ['p3', 'p4', 'p1', 'p2'])],
+	ids=['57-call-35', '61-call-48'],
+)
+async def test_partial_draft_with_unknown_null_never_reaches_finish(tmp_path, monkeypatch, gap, refs):
+	agent = offline_agent(tmp_path, monkeypatch)
+	assert agent._jev is not None
+	try:
+		params = finish('部分结果', refs, success=False, unverified_requirements=[gap])
+		assert agent.PlannerAgentOutput.model_validate({'action': [{'finish': params}]}).action
+		draft = dict(params, unverified_requirements_note=None)
+		with pytest.raises(ValidationError) as rejected:
+			agent.PlannerAgentOutput.model_validate_json(json.dumps({'action': [{'finish': draft}]}))
+		assert any(
+			e['loc'][-1] == 'unverified_requirements_note' and e['type'] == 'extra_forbidden' for e in rejected.value.errors()
+		)
+		assert not events(tmp_path, 'finish_answer')
+	finally:
+		await close_driver(agent)
 
 
 async def test_truncated_structured_finish_uses_separate_answer(tmp_path, monkeypatch):

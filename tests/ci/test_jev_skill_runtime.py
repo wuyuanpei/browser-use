@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from browser_use import Agent
-from browser_use.agent.jev.skill_runtime import Element, Load, Macro
+from browser_use.agent.jev.skill_runtime import Element, Load, Macro, adapt
 from browser_use.agent.jev.views import JevSettings
 from browser_use.agent.views import ActionResult
 from browser_use.llm.exceptions import ModelProviderError
@@ -18,6 +18,7 @@ from tests.ci.jev_support import FakeJev, browser_eval, serve_page
 from tests.ci.jev_support import jev_browser as _browser  # noqa: F401
 from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
 from tests.ci.test_jev_agent_integration import finish, isolated_browser, make_agent, planner_action, subgoal
+from tests.ci.test_jev_executor import close_driver
 
 
 def settings(httpserver, tmp_path):
@@ -34,6 +35,94 @@ def settings(httpserver, tmp_path):
 
 PICKS = [{'name': 'zhihu', 'sections': [4]}, {'name': 'rich-text-editor', 'sections': [1]}]
 OPEN = json.dumps({'decision': True, 'skills': PICKS})
+
+
+@pytest.mark.parametrize('executor', [False, True])
+def test_collection_recipes_read_visible_evidence_without_structure_calls(executor):
+	text = adapt(
+		'Use browser_read({"page_text": true}) or browser_snapshot({"full_page":true}).',
+		executor=executor,
+	)
+	assert 'page_text' not in text and 'full_page' not in text
+	assert 'read_structure' not in text and 'structure check' not in text
+	assert ('page.text' if executor else '<viewport>') in text
+	assert ('request Planner structure check' if executor else 'skill_element read_structure') in adapt(
+		'browser_read with the field ref', executor=executor
+	)
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+async def test_collection_skill_isolation_in_planner_and_executor(monkeypatch, tmp_path, enabled):
+	monkeypatch.setenv('JEV_SKILLS', '1')
+	monkeypatch.setenv('JEV_WAVE4_COLLECTION', '1' if enabled else '0')
+	agent = make_agent(
+		'Collect results', [], JevSettings(jev_api_key='test', context_mode='aligned', trace_path=tmp_path / 'trace.jsonl')
+	)
+	ex = agent._jev
+	assert ex is not None and ex.skills is not None
+	try:
+		skills = ex.skills
+		picks = ['collect-long-list', 'douyin#1', 'zhihu#6']
+		body = skills.session.opening(
+			'', '', ['collect-long-list', {'name': 'douyin', 'sections': [1]}, {'name': 'zhihu', 'sections': [6]}]
+		)
+		planner = skills.render(body)
+		stage = skills.stage(SimpleNamespace(skill_refs=picks), SimpleNamespace(candidates={}))
+		assert list(stage) == picks
+		if enabled:
+			assert '<browser_state>' in planner and '<viewport>' in planner
+			for text in (planner, *stage.values()):
+				assert 'COLLECT' in text and 'page_text' not in text and 'full_page' not in text
+				assert 'read_structure' not in text and 'structure check' not in text
+			assert all('page.text' in text for text in stage.values())
+		else:
+			assert 'skill_element read_structure({"page_text": true})' in planner
+			assert 'request Planner structure check({"page_text": true})' in stage['collect-long-list']
+			assert 'use its ref' in stage['collect-long-list']
+			assert 'full_page' in stage['douyin#1']
+			assert 'newContent' in stage['zhihu#6']
+		for name, indicators in {
+			'baidu-netdisk': ('新建笔记', '.xlsx', '数据不足'),
+			'ctrip-travel': ('双早', '起价', '广告'),
+			'jd-shopping': ('97%好评',),
+			'qq-mail': ('login_jump.html',),
+			'weibo': ('s.weibo.com/top/summary', 'm.weibo.cn', '更多资料', 'check the new query'),
+			'xiaohongshu': ('...<7hex>', 'play-s', 'Recheck the time filter'),
+		}.items():
+			text = skills.render(skills.session.load(name))
+			assert text.startswith(f'## Skill: {name}')
+			for indicator in indicators:
+				assert (indicator in text) is enabled, (name, indicator)
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize(
+	('mode', 'wave4', 'skills'), [('legacy', '1', '0'), ('aligned', '0', '1'), ('aligned', '1', '0'), ('aligned', '1', '1')]
+)
+async def test_only_collection_skills_add_static_planner_checks(tmp_path, monkeypatch, mode, wave4, skills):
+	monkeypatch.setenv('JEV_SKILLS', skills)
+	monkeypatch.setenv('JEV_WAVE4_COLLECTION', wave4)
+	agent = make_agent(
+		'Read the first results', [], JevSettings(jev_api_key='test', context_mode=mode, trace_path=tmp_path / 'trace.jsonl')
+	)
+	assert agent._jev is not None
+	try:
+		system = agent._message_manager.system_prompt.text
+		enabled = mode == 'aligned' and wave4 == skills == '1'
+		for rule in (
+			'...<7hex>',
+			'start_url/start_tab',
+			'checkout - checkin = nights',
+			'field=value',
+			'first list item',
+			'Verified URL filters',
+			'every candidate was excluded',
+		):
+			assert (rule in system) is enabled
+		assert ('Collection efficiency:' in system) is (mode == 'aligned' and wave4 == '1')
+	finally:
+		await close_driver(agent)
 
 
 def test_opt_in_only(monkeypatch, tmp_path):

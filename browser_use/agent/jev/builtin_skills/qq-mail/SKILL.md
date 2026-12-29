@@ -3,7 +3,7 @@ name: qq-mail
 description: "QQ Mail (QQ邮箱, wx.mail.qq.com) — compose and send with formatted body, links and in-mail 日程; reply / forward; search mail incl. 近7天; read the 已发送 folder; star / unstar a mail."
 metadata:
   kind: site
-  version: "4"
+  version: "5"
   status: verified
   sites: "mail.qq.com, *.mail.qq.com"
   keywords: "qq邮箱, qqmail, qq mail, QQ邮箱"
@@ -11,7 +11,7 @@ metadata:
 
 # QQ邮箱
 
-Entry: `https://wx.mail.qq.com/`. Logged in = the URL settles on `…/home/index…#/list/…` and the folder list shows. It is a login wall only when the URL contains `login_jump` / `cancel_login` / `login`, or the page shows 未登录 / 扫码 with no folders → agent_request_takeover. A missing mail row is not a login problem.
+Entry: `https://wx.mail.qq.com/`. The folder list at `…/home/index…#/list/…` confirms login. A blank or loading `login_jump.html` may redirect. Wait and recheck. If it stays blank, report loading unresolved. For a stable login screen without folders (扫码登录, 未登录 or a sign-in form), use agent_request_takeover. A missing mail row says nothing about login.
 
 Use the mail skill for addressing, reading and forwarding messages. For formatted bodies, see rich-text-editor.
 

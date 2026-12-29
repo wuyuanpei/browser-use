@@ -58,6 +58,7 @@ class PlannerOptions:
 		extension: str | None,
 		*,
 		wave4_collection: bool = False,
+		collection_skills: bool = False,
 	) -> str | None:
 		rules = []
 		if self.layout:
@@ -74,6 +75,17 @@ class PlannerOptions:
 				'[iframe] lines as the full body and report them verbatim without extra scroll retries. Keep thinking, '
 				'evaluation_previous_goal, next_goal, and reason ultra-brief (<=1 short phrase/sentence each, no repetition); keep '
 				'objective, completion, and finish.answer complete and faithful to observed evidence.'
+			)
+		if wave4_collection and collection_skills:
+			rules.append(
+				'Copy ...<7hex> URL aliases verbatim. The system restores full URLs. Never edit or drop query parameters or tokens. '
+				'Set requires_action=false for landing only when start_url/start_tab handles navigation and observation alone '
+				'meets completion. Keep it true for any remaining action. Use plain values or field=value in inputs, preserving '
+				'colons in times, URLs and text. Before editing relative dates, check task_date and checkout - checkin = nights. '
+				'For top N, verify the first list item in <browser_state>. After changing a query or filter, confirm it in '
+				'Verified URL filters or on the page. Report no match only if the task permits it, the full scope was searched '
+				'with plain terms, stable results show an explicit empty state, count or end, every candidate was excluded by '
+				'type or content, and nothing is loading, unvisited or on a next page.'
 			)
 		if self.finish:
 			rules.append(

@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from browser_use.agent.jev import decision, skill_dom, state
 from browser_use.agent.jev.views import Candidate, Observation, SubgoalRun
@@ -136,14 +137,38 @@ _COUNTER = re.compile(r'\d+(?:[,.]\d+)*\s*(?:[万亿千kKmM])?\+?')
 _OPTION = re.compile(rf'[^\d\s][^，。！？\n]{{0,18}}?\s*[(（]?{_COUNTER.pattern}[)）]?')
 
 
-def _card_facts(card: EnhancedDOMTreeNode, indexed: dict[int, int]) -> dict[int, dict[str, str]]:
+@dataclass
+class _Card:
+	first: int
+	links: dict[int, str]
+	authors: set[int]
+	titled: set[int]
+	has_heading: bool
+	confirmed: bool
+	primary: str | None
+
+
+def _link_shape(href: str) -> tuple[str, str] | None:
+	try:
+		url = urlsplit(href)
+	except ValueError:
+		return None
+	if url.scheme not in ('', 'http', 'https') or url.username is not None:
+		return None
+	segment = url.path.lstrip('/').partition('/')[0]
+	if not re.fullmatch(r'[a-zA-Z][\w-]*', segment):
+		return None
+	return url.netloc.lower(), segment
+
+
+def _card_facts(card: EnhancedDOMTreeNode, indexed: dict[int, int]) -> _Card | None:
 	"""Keep each boundary and its link roles within one item of a repeated group."""
 	pending: list[tuple[EnhancedDOMTreeNode, int | None]] = [(child, None) for child in reversed(card.children)]
 	links: dict[int, str] = {}
 	authors: set[int] = set()
 	titled: set[int] = set()
 	first = None
-	has_heading = has_counter = False
+	has_heading = has_counter = has_metadata = False
 	while pending:
 		child, owner = pending.pop()
 		attrs = child.attributes
@@ -164,33 +189,61 @@ def _card_facts(card: EnhancedDOMTreeNode, indexed: dict[int, int]) -> dict[int,
 				has_heading |= bool(state._scope_text(child))
 			if child.tag_name == 'a' and attrs.get('href'):
 				owner = id(child)
+				links[owner] = attrs['href']
 				if 'author' in attrs.get('rel', '').split() or attrs.get('itemprop') == 'author':
 					authors.add(owner)
-				else:
-					links[owner] = attrs['href']
 			if child.tag_name == '#text' and (text := child.node_value.strip()):
 				if owner is not None:
 					titled.add(owner)
-				elif _COUNTER.fullmatch(text):
-					has_counter = True
+				else:
+					has_metadata = True
+					has_counter |= bool(_COUNTER.fullmatch(text))
 		pending.extend((descendant, owner) for descendant in reversed(child.children))
-	if first is None or not (links or has_heading) or not (authors or has_counter):
-		return {}
-	hints = {first: {'card': 'start'}}
-	# A cover and its title can point to the same detail page. Never infer roles from link order.
-	counts = Counter(links.values())
-	primary = [href for href, count in counts.items() if count > 1 or (len(counts) == 1 and (authors or not has_heading))]
-	if len(primary) == 1:
-		details = {node for node, href in links.items() if href == primary[0]}
-		if not has_heading and details.isdisjoint(titled):
-			hints[first]['card_title'] = 'missing'
-		for node in details:
+	if first is None or not (links or has_heading):
+		return None
+	confirmed = bool(authors or has_counter)
+	if not confirmed and not has_metadata and len(set(links.values())) < 2:
+		return None
+	counts = Counter(href for node, href in links.items() if node not in authors)
+	primary = [href for href, count in counts.items() if count > 1 or (authors and len(counts) == 1)]
+	return _Card(first, links, authors, titled, has_heading, confirmed, primary[0] if len(primary) == 1 else None)
+
+
+def _mark_cards(cards: list[_Card], indexed: dict[int, int], facts: dict[int, dict[str, str]]) -> None:
+	if sum(card.confirmed for card in cards) < 2:
+		return
+	seeds = [card for card in cards if card.primary]
+	shapes = {_link_shape(card.primary) for card in seeds if card.primary}
+	shape = next(iter(shapes)) if len(shapes) == 1 and any(card.confirmed for card in seeds) else None
+	if shape and any(
+		_link_shape(href) == shape
+		for card in seeds
+		for node, href in card.links.items()
+		if href != card.primary or node in card.authors
+	):
+		shape = None
+
+	for card in cards:
+		primary = card.primary if card.confirmed else None
+		if shape and not primary:
+			matches = {href for node, href in card.links.items() if node not in card.authors and _link_shape(href) == shape}
+			primary = next(iter(matches)) if len(matches) == 1 else None
+		if not card.confirmed and not primary:
+			continue
+		if not shape and not card.has_heading and not card.authors and len(card.links) == 1:
+			(primary,) = card.links.values()
+		start = facts.setdefault(card.first, {})
+		start['card'] = 'start'
+		if primary:
+			details = {node for node, href in card.links.items() if href == primary and node not in card.authors}
+			if not card.has_heading and details.isdisjoint(card.titled):
+				start['card_title'] = 'missing'
+			for node in details:
+				if node in indexed:
+					facts.setdefault(indexed[node], {})['link_role'] = 'detail'
+		for node in card.authors:
 			if node in indexed:
-				hints.setdefault(indexed[node], {})['link_role'] = 'detail'
-	for node in authors:
-		if node in indexed:
-			hints.setdefault(indexed[node], {})['link_role'] = 'author'
-	return hints
+				facts.setdefault(indexed[node], {})['link_role'] = 'author'
 
 
 def _row_state(node: EnhancedDOMTreeNode) -> str:
@@ -284,11 +337,8 @@ def _collection_relations(nodes: dict[int, EnhancedDOMTreeNode], facts: dict[int
 		if role in _ROW_ROLES:
 			_mark_rows(list(items.values()), facts)
 		if role in _CARD_ROOTS:
-			cards = [_card_facts(node, indexed) for node, _ in items.values()]
-			if sum(bool(card) for card in cards) >= 2:
-				for card in cards:
-					for key, fields in card.items():
-						facts.setdefault(key, {}).update(fields)
+			cards = [card for node, _ in items.values() if (card := _card_facts(node, indexed))]
+			_mark_cards(cards, indexed, facts)
 
 
 def relations(

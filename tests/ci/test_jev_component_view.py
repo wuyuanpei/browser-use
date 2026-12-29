@@ -835,7 +835,9 @@ def test_editable_anchors_expose_safe_href_only_inside_editors():
 	assert 'https://outside.example/' not in rendered
 
 
-def collection_dom(offset: int = 0, *, selected: int = 0) -> SerializedDOMState:
+def collection_dom(
+	offset: int = 0, *, selected: int = 0, card_rows: list[tuple[list[tuple[int, str, str]], str]] | None = None
+) -> SerializedDOMState:
 	"""A compact feed, filter strip, list and two icon rows for offline DOM comparisons."""
 	from browser_use.dom.views import EnhancedDOMTreeNode, EnhancedSnapshotNode
 
@@ -868,6 +870,13 @@ def collection_dom(offset: int = 0, *, selected: int = 0) -> SerializedDOMState:
 		if index is not None:
 			nodes[index] = n
 		return SimplifiedNode(n, items, is_interactive=index is not None, selector_index=index)
+
+	if card_rows is not None:
+		sections = [
+			el('section', *[el('a', key=key, href=href, text=text) for key, href, text in links], el('span', text=count))
+			for links, count in card_rows
+		]
+		return SerializedDOMState(_root=el('main', *sections), selector_map=nodes)
 
 	feed = el(
 		'main',
@@ -951,6 +960,68 @@ def test_collection_boundaries_and_actions_survive_serialization_and_stay_local(
 	wire = components.compact_questions({'page': {}, 'current_subgoal': {}}, qs, facts)['click_target']['criteria']
 	assert '所在地' in wire['60'] and '排序' not in wire['60'] and '排序' in wire['61']
 	assert 'link_role="author"' in wire['11'] and 'clickable_option="好评 5万+"' in wire['40']
+
+
+def _untagged_cards():
+	return [
+		([(86, '/items/blank?src=feed', ''), (87, '/people/one', '甲作者')], '1172'),
+		([(10, '/items/a', ''), (11, '/items/a', '有标题 A'), (12, '/people/two', '乙作者')], '385'),
+		([(20, '/people/three', '丙作者'), (21, '/items/b', '有标题 B'), (22, '/items/b', '')], '901'),
+		([(30, '/items/new#image', ''), (31, '/people/four', '丁作者')], '赞'),
+	]
+
+
+def test_untagged_cards_infer_only_unique_detail_routes_without_link_order():
+	dom = collection_dom(card_rows=_untagged_cards())
+	facts = components.relations(dom.selector_map, collection=True)
+	for key in (86, 30):
+		assert facts[key] == {'card': 'start', 'card_title': 'missing', 'link_role': 'detail'}
+	for key in (10, 11, 21, 22):
+		assert facts[key]['link_role'] == 'detail' and 'card_title' not in facts[key]
+	for key in (87, 12, 20, 31):
+		assert 'link_role' not in facts.get(key, {})
+	rendered = _collection_frame(dom).browser_state
+	assert rendered.count('card="start"') == 4 and rendered.count('card_title="missing"') == 2
+	assert 'link_role="author"' not in rendered
+
+
+def test_explicit_author_confirms_the_group_without_inventing_roles_for_other_links():
+	dom = collection_dom()
+	dom.selector_map[11].attributes.pop('rel')
+	dom.selector_map[21].attributes.pop('rel')
+	dom.selector_map[21].attributes['itemprop'] = 'author'
+	facts = components.relations(dom.selector_map, collection=True)
+	assert facts[10]['link_role'] == 'detail' and facts[10]['card_title'] == 'missing'
+	assert 'link_role' not in facts.get(11, {})
+	assert facts[21]['link_role'] == facts[31]['link_role'] == 'author'
+	dom.selector_map[31].attributes['href'] = '/story/other'
+	conflict = components.relations(dom.selector_map, collection=True)
+	assert 'link_role' not in conflict[10] and 'card_title' not in conflict[10]
+
+
+@pytest.mark.parametrize('case', ['collision', 'conflict', 'other_host', 'multiple', 'no_seeds', 'too_few', 'navigation'])
+def test_card_route_inference_fails_closed(case):
+	rows = _untagged_cards()
+	if case == 'collision':
+		rows[1][0][-1] = (12, '/items/category', '同一路径分类')
+	elif case == 'conflict':
+		rows[2][0][1:] = [(21, '/other/b', '另一路径'), (22, '/other/b', '')]
+	elif case == 'other_host':
+		rows[0][0][0] = (86, 'https://other.example/items/blank', '')
+	elif case == 'multiple':
+		rows[0][0][1] = (87, '/items/second', '同一路径另一项')
+	elif case == 'no_seeds':
+		rows = [([(1, '/a/one', 'A'), (2, '/b/two', 'B')], '8'), ([(3, '/a/three', 'C'), (4, '/b/four', 'D')], '9')]
+	elif case == 'too_few':
+		rows = rows[1:2] + rows[3:]
+	else:
+		rows = [([(1, '/a/one', '首页'), (2, '/b/two', '目录')], ''), ([(3, '/a/three', '推荐'), (4, '/b/four', '更多')], '')]
+	facts = components.relations(collection_dom(card_rows=rows).selector_map, collection=True)
+	assert not any('link_role' in facts.get(key, {}) or 'card_title' in facts.get(key, {}) for key in (86, 87))
+	if case in ('navigation', 'too_few'):
+		assert not any('card' in fields for fields in facts.values())
+	if case == 'no_seeds':
+		assert not any('link_role' in fields for fields in facts.values())
 
 
 def test_collection_renumbering_preserves_outline_and_row_change_is_local():

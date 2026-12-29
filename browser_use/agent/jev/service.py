@@ -2599,14 +2599,11 @@ class JevExecutor:
 				continue
 			if record.url != binding.url or obj.url != record.url:
 				continue
-			if obj.foreground:
-				if (
-					not obj.object_identity
-					or not record.foreground_projection
-					or obj.object_identity != record.foreground_projection.object_identity
-				):
-					continue
-			elif url_counts[record.url] != 1:
+			if obj.foreground and (
+				not record.foreground_projection or obj.object_identity != record.foreground_projection.object_identity
+			):
+				continue
+			if not obj.object_identity and url_counts[record.url] != 1:
 				continue
 			step = record.step - 1
 			while action := actions.get((record.run_id, step)):

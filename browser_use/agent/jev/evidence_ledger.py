@@ -105,10 +105,17 @@ class EvidenceLedger:
 		# Exact full URL including query and fragment (never strip fragment via document_key).
 		exact_url = record.url
 		if projection := record.foreground_projection:
-			if not projection.object_identity:
-				return None
 			for obj in reversed(self._objects):
-				if obj.url == exact_url and obj.object_identity == projection.object_identity:
+				if not obj.foreground or obj.url != exact_url or obj.object_identity != projection.object_identity:
+					continue
+				if projection.object_identity:
+					return obj
+				if record.scroll_start is not None:
+					if obj.run_id != record.run_id:
+						continue
+					if record.scroll_start > 0:
+						return obj
+				if anchor and obj.anchor and SequenceMatcher(None, obj.anchor, anchor).ratio() >= _SAME_URL_OVERLAP_THRESHOLD:
 					return obj
 			return None
 		title = _clean_text(record.title or '', _TITLE_CHARS)
@@ -132,7 +139,7 @@ class EvidenceLedger:
 		if existing := self._capture_to_binding.get(record.id):
 			obj = next(o for o in self._objects if o.object_id == existing.object_id)
 			return obj, existing, False
-		anchor = _content_anchor(record.text)
+		anchor = _content_anchor(record.foreground_projection.body if record.foreground_projection else record.text)
 		obj = self._find_matching_object(record, anchor)
 		title = _clean_text(record.title or '', _TITLE_CHARS)
 		if obj is None:

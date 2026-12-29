@@ -238,6 +238,58 @@ async def test_only_the_contiguous_opener_can_receive_a_capture(tmp_path, monkey
 		await close_driver(agent)
 
 
+@pytest.mark.parametrize('same_url', [False, True])
+async def test_foreground_without_id_needs_a_unique_destination_for_a_receipt(tmp_path, monkeypatch, same_url):
+	agent = offline_agent(tmp_path, monkeypatch)
+	ex = agent._jev
+	assert ex is not None
+	try:
+		click = mail_click(1, 1)
+		url = click.url_after
+		assert url
+		if same_url:
+			click.url_before = url
+		ex.task_actions.append(click)
+
+		def save(body, *, run='sg1', offset=None):
+			record = ex.captures.add(
+				run,
+				len(ex.captures.records) + 2,
+				{'url': url, 'title': 'Shared title', 'text': 'Same background'},
+				foreground_projection=ForegroundProjection('Shared preview', body),
+				scroll_start=offset,
+				summarize=False,
+			)
+			ex._bind_evidence(record, 'collect' if offset is None else 'scroll')
+
+		save('葡萄成熟时节的小村庄与远山')
+		save('葡萄成熟时节的小村庄与远山。')
+		save('另一段完全不同的连续滚动正文', offset=40)
+		(obj,) = ex.evidence_ledger.objects
+		assert obj.capture_ids == ['p1', 'p2', 'p3'] and obj.anchor == '葡萄成熟时节的小村庄与远山'
+		(row,) = mail_history(ex)
+		assert row['result'] == 'ok'
+		if same_url:
+			assert 'collected_capture' not in row and 'collected_object' not in row
+		else:
+			assert row['collected_capture'] == 'p1' and row['collected_object'] == 'o1'
+
+		second = mail_click(1, 5, n=2)
+		second.url_before = url
+		ex.task_actions.append(second)
+		save('铁路信号机维护及值班安排', offset=0)
+		assert len(ex.evidence_ledger.objects) == 2
+		assert all('collected_capture' not in r and 'collected_object' not in r for r in mail_history(ex))
+		save('铁路信号机维护及值班安排', offset=0)
+		assert ex.evidence_ledger.objects[-1].capture_ids == ['p4', 'p5']
+		save('铁路信号机维护及值班安排', run='sg2', offset=40)
+		assert len(ex.evidence_ledger.objects) == 3
+		save('天体物理实验数据', run='sg2')
+		assert len(ex.evidence_ledger.objects) == 4
+	finally:
+		await close_driver(agent)
+
+
 async def test_receipt_requires_one_bound_object_in_the_current_task(tmp_path, monkeypatch):
 	monkeypatch.setenv('JEV_WAVE4_COLLECTION', '1')
 	monkeypatch.setenv('JEV_SKILLS', '1')

@@ -130,15 +130,15 @@ def test_foreground_ledger_keeps_scroll_revisions_separate_from_other_details_an
 	again = add(ForegroundProjection('Changed preview', 'Later content', 'object-a'), scroll=True)
 	assert first is again and first.capture_ids == ['p1', 'p3'] and first.evidence_revision == 2
 	assert first.object_identity == 'object-a' and other.object_identity == 'object-b'
-	assert first.anchor == 'Same background'
+	assert first.anchor == 'First paragraph'
 	assert first is not other
 	assert add(ForegroundProjection('Initial title', 'First paragraph', 'object-a'), address=url + '2') is not first
 	unknown = ForegroundProjection('Initial title', 'First paragraph')
 	unknown_one, unknown_two = add(unknown), add(unknown, scroll=True)
-	assert unknown_one is not unknown_two and unknown_one.foreground and unknown_two.foreground
+	assert unknown_one is unknown_two and unknown_one.foreground and unknown_one.evidence_revision == 2
 	plain = add(None)
 	assert not plain.foreground and add(None, scroll=True) is plain
-	assert len(ledger.objects) == 6
+	assert len(ledger.objects) == 5
 
 
 def _capture_rows(message):

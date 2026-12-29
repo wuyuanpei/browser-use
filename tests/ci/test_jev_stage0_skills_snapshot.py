@@ -30,6 +30,7 @@ def test_render_snapshot_does_not_double_wrap_trailing_newline_browser_state():
 async def test_skills_with_source_experiment_preserves_numeric_indices(monkeypatch, tmp_path):
 	monkeypatch.setenv('JEV_SKILLS', '1')
 	monkeypatch.setenv('JEV_COST_PILOT', 'Source')
+	monkeypatch.setenv('JEV_WAVE4_COLLECTION', '0')
 	agent = make_agent(
 		'Click the button', [], JevSettings(jev_api_key='test', context_mode='aligned', trace_path=tmp_path / 'trace.jsonl')
 	)

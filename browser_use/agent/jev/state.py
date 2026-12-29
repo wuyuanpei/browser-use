@@ -21,13 +21,14 @@ from math import isfinite
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
 
-from browser_use.agent.jev import rules, scroll_regions
+from browser_use.agent.jev import foreground, rules, scroll_regions
 from browser_use.agent.jev.views import (
 	VISIBLE_TEXT_LIMIT,
 	Candidate,
 	CandidateOmission,
 	CheckMode,
 	DiagnosticOmission,
+	ForegroundState,
 	JevSettings,
 	Observation,
 	OmissionReason,
@@ -271,6 +272,8 @@ _VIEWPORT_WITH_REGIONS = (
 	+ 'return [JSON.stringify({...viewport, regions}), centerElement, ...regionNodes]; })()'
 )
 
+_VIEWPORT_WITH_FOREGROUND = _VIEWPORT_BODY + scroll_regions.OBSERVE_JS + foreground.OBSERVE_JS
+
 
 _CROSS_ORIGIN_EDITOR_TEXT = (
 	"""function(clip, limit) {
@@ -298,7 +301,16 @@ async def _legacy_viewport(cdp) -> dict:
 	return {**value, 'target_id': cdp.target_id}
 
 
-async def read_visible_text(browser_session: BrowserSession, *, include_regions: bool = True) -> dict[str, Any]:
+def _backend_id(item: dict, earlier: list[dict]) -> int | None:
+	"""CDP can encode the foreground root as a reference to the center or a scroll-region node."""
+	if 'value' not in item and (ref := item.get('weakLocalObjectReference')) is not None:
+		item = next((node for node in earlier if node.get('weakLocalObjectReference') == ref), item)
+	return (item.get('value') or {}).get('backendNodeId')
+
+
+async def read_visible_text(
+	browser_session: BrowserSession, *, include_regions: bool = True, include_foreground: bool = False
+) -> dict[str, Any]:
 	"""Read visible text, including same-origin frames, and top-level links in one CDP request."""
 	try:
 		cdp = await browser_session.get_or_create_cdp_session()
@@ -307,7 +319,7 @@ async def read_visible_text(browser_session: BrowserSession, *, include_regions:
 		try:
 			result = await cdp.cdp_client.send.Runtime.evaluate(
 				params={
-					'expression': _VIEWPORT_WITH_REGIONS,
+					'expression': _VIEWPORT_WITH_FOREGROUND if include_foreground else _VIEWPORT_WITH_REGIONS,
 					'serializationOptions': {'serialization': 'deep', 'maxDepth': 2, 'additionalParameters': {'maxNodeDepth': 0}},
 				},
 				session_id=cdp.session_id,
@@ -326,8 +338,15 @@ async def read_visible_text(browser_session: BrowserSession, *, include_regions:
 				value = json.loads(items[0]['value'])
 				center = items[1].get('value') or {}
 				value['centerBackendNodeId'] = center.get('backendNodeId')
-				for region, item in zip(value['regions'], items[2:], strict=True):
+				end = 2 + len(value['regions'])
+				for region, item in zip(value['regions'], items[2:end], strict=True):
 					region['backendNodeId'] = (item.get('value') or {}).get('backendNodeId')
+				if detail := value.get('foregroundDiagnostics'):
+					if len(items) == end + 2 and (root := _backend_id(items[end], items[1:end])):
+						detail['rootBackendNodeId'] = root
+						detail['closeBackendNodeId'] = _backend_id(items[end + 1], items[1:end])
+					else:
+						value.pop('foregroundDiagnostics')
 				return {**value, 'target_id': cdp.target_id}
 		finally:
 			if object_id := remote.get('objectId'):
@@ -349,7 +368,7 @@ def _center_scroll_pair(view: dict) -> tuple | list | None:
 def _alignment(view: dict) -> dict:
 	# The PR5 fields include the document identity. Only a region's node identity and scroll position
 	# affect this comparison; labels, lazy-loaded dimensions and moving boxes can change independently.
-	stable = {k: v for k, v in view.items() if k not in ('regions', 'scrollDiagnostics')}
+	stable = {k: v for k, v in view.items() if k not in ('regions', 'scrollDiagnostics', 'foregroundDiagnostics')}
 	if (center := _center_scroll_pair(view)) is not None:
 		# Preserve None vs int while stripping scrollHeight-dependent remaining distance (center[1]).
 		stable['centerScroll'] = center[0]
@@ -515,6 +534,80 @@ def _minor_alignment_drift(before: dict, after: dict, comparison: dict) -> bool:
 	return max(comparison['text'].values()) <= line_limit
 
 
+def _foreground_stable(before: dict[str, Any], after: dict[str, Any]) -> bool:
+	"""Check projected evidence separately from the normal DOM alignment contract."""
+	first = before.get('foregroundDiagnostics')
+	last = after.get('foregroundDiagnostics')
+	return bool(
+		first
+		and last
+		and first.get('rootBackendNodeId')
+		and first.get('body')
+		and all(before.get(key) and before[key] == after.get(key) for key in ('target_id', 'document', 'url'))
+		and all(
+			first.get(key) == last.get(key)
+			for key in (
+				'rootBackendNodeId',
+				'objectIdentity',
+				'body',
+				'closeBackendNodeId',
+				'hasVideo',
+				'largeImages',
+				'gallerySize',
+			)
+		)
+	)
+
+
+def foreground_state(summary: BrowserStateSummary, clicks: list[Candidate]) -> ForegroundState | None:
+	"""Resolve only the sampled close control, using the active selector map and current CLICK candidates."""
+	view = summary.jev_viewport
+	doc = captured_document(summary)
+	if (
+		not view
+		or not doc
+		or doc[2] != summary.url
+		or not isfinite(doc[1])
+		or doc[1] <= 0
+		or summary.state_error
+		or summary.jev_alignment_drift
+	):
+		return None
+	detail = view.get('foregroundDiagnostics')
+	if not detail or not detail.get('body') or not (root := detail.get('rootBackendNodeId')):
+		return None
+	close_key = None
+	if close := detail.get('closeBackendNodeId'):
+		for c in clicks:
+			if c.kind != 'element' or c.index is None or c.states.get('disabled') or c.is_submit or c.risky_effect:
+				continue
+			node = summary.dom_state.selector_map.get(c.index)
+			if node is None or node.target_id != doc[0] or node.backend_node_id != close:
+				continue
+			if not re.fullmatch(
+				r'关闭(?:弹窗|窗口|对话框|详情|面板)?|close(?: dialog| modal)?|dismiss|×|✕', c.name.strip(), re.I
+			):
+				continue
+			for parent in _control_ancestors(node, limit=32):
+				if parent.target_id != doc[0] or parent.frame_id != node.frame_id:
+					break
+				if parent.backend_node_id == root:
+					close_key = c.key
+					break
+	return ForegroundState(
+		target_id=doc[0],
+		document=doc[1],
+		url=doc[2],
+		body=detail['body'],
+		object_identity=detail.get('objectIdentity'),
+		root_backend_id=root,
+		close_control_key=close_key,
+		has_video=detail.get('hasVideo', False),
+		large_images=detail.get('largeImages', 0),
+		gallery_size=detail.get('gallerySize', 0),
+	)
+
+
 def viewport_aligned(before: dict[str, Any] | None, after: dict[str, Any] | None) -> bool:
 	"""Return True when two viewport snapshots represent the same aligned page state."""
 	if not before or not after:
@@ -534,6 +627,7 @@ async def capture_aligned_state(
 	*,
 	include_recent_events: bool,
 	include_regions: bool = True,
+	include_foreground: bool = False,
 	include_screenshot: bool = True,
 	alignment_mode: CheckMode = 'enforce',
 	screenshot_format: Literal['png', 'jpeg'] = 'png',
@@ -541,6 +635,8 @@ async def capture_aligned_state(
 ) -> BrowserStateSummary:
 	"""Bracket the native DOM capture with viewport reads to catch navigation and delayed content."""
 	read = read_visible_text if include_regions else partial(read_visible_text, include_regions=False)
+	if include_foreground and include_regions:
+		read = partial(read_visible_text, include_foreground=True)
 	before = await read(browser)
 	rejected: list[dict[str, Any]] = []
 	for attempt in range(1, 3):
@@ -558,6 +654,10 @@ async def capture_aligned_state(
 		summary.jev_alignment_drift = None
 		summary.jev_screenshot_deferred = not include_screenshot
 		if matches_url and after['url'] and _alignment(before) == _alignment(after):
+			if 'foregroundDiagnostics' in after and (
+				not include_foreground or summary.state_error or not _foreground_stable(before, after)
+			):
+				after = {k: v for k, v in after.items() if k != 'foregroundDiagnostics'}
 			summary.jev_viewport = after
 			return summary
 		comparison = _alignment_attempt(attempt, before, after, summary.url)
@@ -569,7 +669,9 @@ async def capture_aligned_state(
 			comparison['unmasked_numeric_drift'] = True
 		minor = alignment_mode != 'enforce' and _minor_alignment_drift(before, after, comparison)
 		if safe_counter or minor:
-			summary.jev_viewport = after
+			summary.jev_viewport = (
+				{k: v for k, v in after.items() if k != 'foregroundDiagnostics'} if 'foregroundDiagnostics' in after else after
+			)
 			summary.jev_alignment_drift = comparison
 			if not safe_counter and alignment_mode != 'enforce' and set(comparison['components']) - {'links'}:
 				summary.screenshot = None

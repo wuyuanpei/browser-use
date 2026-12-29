@@ -1,10 +1,13 @@
 import json
+from dataclasses import FrozenInstanceError
+from typing import Any, Literal
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import BaseModel, ConfigDict, Field
 
-from browser_use.agent.jev.research import CaptureStore
-from browser_use.agent.jev.views import ActionRecord, DelegateSubgoalParams, Observation, SubgoalRun
+from browser_use.agent.jev.research import Capture, CaptureStore, ForegroundProjection
+from browser_use.agent.jev.views import ActionRecord, DelegateSubgoalParams, ForegroundState, Observation, SubgoalRun
 from tests.ci.test_jev_executor import close_driver
 from tests.ci.test_jev_finish_evidence import finalize_offline, finish, offline_agent
 
@@ -60,6 +63,89 @@ def test_capture_durability_incremental_page_and_source(tmp_path):
 	assert research and research['current_page_saved'] and research['collected_pages'][0]['id'] == 'p1'
 	assert 'text' not in research['collected_pages'][0]
 	assert p.links == [{'text': 'Next', 'url': 'https://test.example/next'}]
+
+
+class _OriginalCapture(BaseModel):
+	model_config = ConfigDict(extra='forbid')
+	id: str
+	agent_id: str
+	run_id: str | None
+	step: int
+	url: str
+	title: str
+	observed_at: str
+	text: str
+	links: list[dict[str, str]]
+	summary: str | None = None
+	summary_status: Literal['pending', 'ok', 'failed', 'skipped'] = 'pending'
+	summary_error: str | None = None
+	scroll_start: int | None = None
+	link_titles: dict[str, str] = Field(default_factory=dict, exclude_if=lambda titles: not titles)
+
+
+@pytest.mark.parametrize('projected', [False, True])
+@pytest.mark.parametrize('scroll_start', [None, 1])
+def test_capture_projection_is_memory_only_and_old_readers_keep_all_raw_data(tmp_path, projected, scroll_start):
+	store = CaptureStore(tmp_path, 'agent')
+	page: dict[str, Any] = {
+		'url': 'https://example.test/list#one',
+		'title': 'List',
+		'text': 'Footer\nDetails',
+		'links': [{'text': 'Details', 'url': 'https://example.test/one'}],
+	}
+	view = ForegroundProjection('Detail preview', 'Details', 'item-1', 'video', 'close-12') if projected else None
+	rec = store.add('sg1', 2, page, summarize=False, scroll_start=scroll_start, foreground_projection=view)
+	rec.summary = 'Footer'
+	store.write(rec)
+	assert rec.foreground_projection == view
+	if view:
+		with pytest.raises(FrozenInstanceError):
+			setattr(view, 'summary', 'other')
+	legacy = _OriginalCapture(
+		id='p1',
+		agent_id='agent',
+		run_id='sg1',
+		step=2,
+		observed_at=rec.observed_at,
+		url=page['url'],
+		title=page['title'],
+		text=page['text'],
+		links=page['links'],
+		summary='Footer',
+		summary_status='skipped',
+		scroll_start=scroll_start,
+	)
+	raw_json = store.path(rec).read_bytes()
+	assert rec.model_dump() == legacy.model_dump()
+	assert json.loads(raw_json) == legacy.model_dump(exclude={'scroll_start'} if scroll_start is None else None)
+	assert _OriginalCapture.model_validate(rec.model_dump()) == _OriginalCapture.model_validate_json(raw_json) == legacy
+	assert Capture.model_validate_json(raw_json).foreground_projection is None
+
+
+def test_foreground_identity_is_used_by_both_collect_availability_and_summary(tmp_path):
+	store = CaptureStore(tmp_path, 'agent')
+	url = 'https://example.test/search#feed'
+	text = 'Repeated background\nSame title'
+	obs = observation(url, text)
+	view = ForegroundProjection('A' * 350, 'First detail', 'item-1')
+	rec = store.add('sg1', 2, {'url': url, 'title': 'Feed', 'text': text}, summarize=False, foreground_projection=view)
+	rec.summary = 'Background'
+	assert store.is_saved(url, text) and store.is_saved(url, text, object_identity='item-1')
+	assert not store.is_saved(url, text + '\nMore', object_identity='item-1')
+	assert not store.is_saved(url, text, object_identity='item-2')
+	for identity, saved in (('item-1', True), ('item-2', False), (None, True)):
+		obs.foreground_state = ForegroundState(target_id='tab', document=7, url=url, body='Detail', object_identity=identity)
+		state = store.research_state(obs)
+		assert state is not None and state['current_page_saved'] == saved
+		assert state['collect_available'] == store.available(obs) == (not saved)
+		assert state['collected_pages'][0]['summary'] == 'A' * 300
+		message = store.planner_state('isolated', 'jev', None, (url, text), object_identity=identity)
+		assert ('Current page saved: yes' in message) == saved
+	assert rec.summary == 'Background'
+	store.start_task()
+	assert not store.is_saved(url, text, object_identity='item-1')
+	store.add('sg1', 1, {'url': url, 'title': 'Feed', 'text': text}, summarize=False)
+	assert store.is_saved(url, text, object_identity='item-2')
 
 
 INBOX = 'https://example.test/mail?folder=inbox'

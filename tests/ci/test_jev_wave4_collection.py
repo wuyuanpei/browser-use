@@ -1,10 +1,12 @@
 """Behavioral tests for Wave-4a EvidenceLedger and Wave-4 collection primitives."""
 
+import json
+
 import pytest
 
 from browser_use.agent.jev.context import PlannerContext, _rank_capture_links
 from browser_use.agent.jev.evidence_ledger import EvidenceLedger
-from browser_use.agent.jev.research import CaptureStore
+from browser_use.agent.jev.research import CaptureStore, ForegroundProjection
 from browser_use.agent.jev.snapshot import PageFrame
 from browser_use.agent.jev.trace import JevTrace
 from browser_use.agent.jev.views import (
@@ -105,6 +107,209 @@ def test_evidence_ledger_preserves_fragment_identity_and_scroll_aggregation(tmp_
 	# Reset on new task clears all objects/bindings.
 	ledger.start_task()
 	assert ledger.objects == [] and ledger.bindings == []
+
+
+def test_foreground_ledger_keeps_scroll_revisions_separate_from_other_details_and_ordinary_pages(tmp_path):
+	store = CaptureStore(tmp_path, 'agent')
+	ledger = EvidenceLedger()
+	url = 'https://example.test/feed#tab'
+
+	def add(view, *, scroll=False, address=url):
+		step = len(store.records) + 1
+		capture = store.add(
+			'sg1',
+			step,
+			{'url': address, 'title': 'Same title', 'text': 'Same background'},
+			foreground_projection=view,
+			scroll_start=step - 1 if scroll else None,
+		)
+		return ledger.bind(capture, trigger='scroll' if scroll else 'collect')[0]
+
+	first = add(ForegroundProjection('Initial title', 'First paragraph', 'object-a'))
+	other = add(ForegroundProjection('Initial title', 'First paragraph', 'object-b'))
+	again = add(ForegroundProjection('Changed preview', 'Later content', 'object-a'), scroll=True)
+	assert first is again and first.capture_ids == ['p1', 'p3'] and first.evidence_revision == 2
+	assert first.object_identity == 'object-a' and other.object_identity == 'object-b'
+	assert first.anchor == 'Same background'
+	assert first is not other
+	assert add(ForegroundProjection('Initial title', 'First paragraph', 'object-a'), address=url + '2') is not first
+	unknown = ForegroundProjection('Initial title', 'First paragraph')
+	unknown_one, unknown_two = add(unknown), add(unknown, scroll=True)
+	assert unknown_one is not unknown_two and unknown_one.foreground and unknown_two.foreground
+	plain = add(None)
+	assert not plain.foreground and add(None, scroll=True) is plain
+	assert len(ledger.objects) == 6
+
+
+def _capture_rows(message):
+	return {row['id']: row for line in message.splitlines() if line.startswith('{"id":"p') and (row := json.loads(line))}
+
+
+def test_foreground_visible_in_referenced_viewport_restores_original_after_compaction(tmp_path):
+	ctx = PlannerContext(max_uncompacted_observations=2, keep_recent_observations=1)
+	ledger = EvidenceLedger()
+	trace = JevTrace(tmp_path / 'trace.jsonl', 'agent')
+	url = 'https://example.test/feed'
+	store = CaptureStore(tmp_path, 'agent')
+	body = 'Author and date\nFull detail text'
+	original = f'Navigation\n{body}\nFooter'
+	cap = store.add(
+		'sg1',
+		1,
+		{'url': url, 'title': 'Feed', 'text': original},
+		summarize=False,
+		foreground_projection=ForegroundProjection('Detail preview', body, 'object-1'),
+	)
+	cap.summary = 'Background preview'
+	ledger.bind(cap, trigger='collect')
+
+	def render(step, viewport):
+		frame = PageFrame('[1]<button>View</button>', viewport, ('tab', 1.0, url))
+		return ctx.render(
+			'Read',
+			'',
+			frame,
+			run=None,
+			handback=None,
+			captures=[cap],
+			trace=trace,
+			step=step,
+			force_full=True,
+			evidence_ledger=ledger,
+		)
+
+	first = _capture_rows(render(1, original + '\n<viewport_links>\n...'))['p1']
+	assert first['text_source'] == 'viewport of observation step 1' and 'text' not in first
+	assert first['summary'] == 'Detail preview' and cap.summary == 'Background preview'
+	ctx.commit(None, [])
+	render(2, 'List')
+	ctx.commit(None, [])
+	restored = _capture_rows(render(3, 'Another view'))['p1']
+	assert ctx.compaction_count == 1
+	assert 'text_source' not in restored and restored['text'] == original and restored['summary'] == 'Detail preview'
+
+
+@pytest.mark.parametrize('previous_frame', [False, True])
+def test_foreground_missing_from_truncated_viewport_is_shown_with_metadata_and_links(tmp_path, previous_frame):
+	ctx = PlannerContext()
+	store = CaptureStore(tmp_path, 'agent')
+	trace = JevTrace(tmp_path / 'trace.jsonl', 'agent')
+	ledger = EvidenceLedger()
+	url = 'https://example.test/feed'
+	body = 'Author • 12/28\n热榜\n' + 'x' * 1600
+	text = 'Header\n' + 'a' * 6200 + '\n' + body
+	frame = PageFrame('[1]<button>Open</button>', 'Header\n[truncated]', ('tab', 1.0, url))
+	if previous_frame:
+		ctx.render('Read', '', frame, run=None, handback=None, captures=[], trace=trace, step=1, evidence_ledger=ledger)
+		ctx.commit(None, [])
+		frame = PageFrame('Item list', 'Other page', ('tab', 2.0, url + '/other'))
+	topic = {'url': 'https://example.test/topic', 'text': '热榜'}
+	links = [{'url': f'{url}/{n}', 'text': f'Navigation section {n}'} for n in range(12)] + [topic]
+	cap = store.add(
+		'sg1',
+		1,
+		{'url': url, 'title': 'List', 'text': text, 'links': links},
+		summarize=False,
+		foreground_projection=ForegroundProjection('Preview', body, 'item-1'),
+	)
+	ledger.bind(cap, trigger='collect')
+	rendered = ctx.render(
+		'Read',
+		'',
+		frame,
+		run=None,
+		handback=None,
+		captures=[cap],
+		trace=trace,
+		step=2 if previous_frame else 1,
+		evidence_ledger=ledger,
+	)
+	row = _capture_rows(rendered)['p1']
+	assert 'text_source' not in row and 'summary' not in row
+	assert row['text'] == body[:1199] + '…' and row['links'][0] == topic
+	assert cap.text == text and cap.links == links
+
+
+def test_natural_ellipsis_is_not_a_synthetic_cutoff(tmp_path):
+	store = CaptureStore(tmp_path, 'agent')
+	ledger = EvidenceLedger()
+	for step, body in enumerate(['A complete sentence…', 'A complete sentence…\nLater detail'], 1):
+		record = store.add(
+			'sg1',
+			step,
+			{'url': 'https://example.test/feed', 'title': 'Feed', 'text': body},
+			foreground_projection=ForegroundProjection('Preview', body, 'object'),
+		)
+		ledger.bind(record, trigger='collect')
+	frame = PageFrame('Index', 'Other page', ('tab', 1.0, 'https://example.test/'))
+	message = PlannerContext().render(
+		'Read',
+		'',
+		frame,
+		run=None,
+		handback=None,
+		captures=store.records,
+		trace=JevTrace(tmp_path / 'trace.jsonl', 'agent'),
+		step=3,
+		evidence_ledger=ledger,
+	)
+	assert _capture_rows(message)['p2']['text'] == 'Later detail'
+
+
+def test_incremental_foreground_only_suppresses_complete_displayed_lines_of_the_same_object(tmp_path):
+	store = CaptureStore(tmp_path, 'agent')
+	url = 'https://example.test/feed'
+	ledger = EvidenceLedger()
+	ctx = PlannerContext()
+	trace = JevTrace(tmp_path / 'trace.jsonl', 'agent')
+	frame = PageFrame('List', 'Other', ('tab', 1.0, url))
+	partial = 'z' * 400
+	first = 'Heading\n' + 'a' * 1000 + '\n' + partial + '\nHidden'
+	next_body = 'Heading\n' + partial + '\nHidden\nBackground'
+	for step, (identity, body) in enumerate([('one', first), ('one', next_body), ('two', next_body)], 1):
+		record = store.add(
+			'sg1',
+			step,
+			{'url': url, 'title': 'Feed', 'text': 'Background\n' + body},
+			summarize=False,
+			foreground_projection=ForegroundProjection('Preview', body, identity),
+		)
+		ledger.bind(record, trigger='collect')
+		message = ctx.render(
+			'Read', '', frame, run=None, handback=None, captures=store.records, trace=trace, step=step, evidence_ledger=ledger
+		)
+		ctx.commit(None, [])
+		row = _capture_rows(message)[record.id]
+		if step == 1:
+			assert len(row['text']) == 1200 and row['text'].endswith('…')
+		elif step == 2:
+			assert row['incremental'] and row['text'] == partial + '\nHidden\nBackground'
+		else:
+			assert row['text'] == next_body and 'incremental' not in row
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_unshown_ordinary_lines_can_reappear_only_with_collection_skills_enabled(tmp_path, enabled):
+	store = CaptureStore(tmp_path, 'agent')
+	ledger = EvidenceLedger()
+	url = 'https://example.test/list'
+	for step, text in enumerate(('Heading\n' + 'x' * 1500 + '\nHidden', 'Heading\nHidden\nNew'), 1):
+		cap = store.add('sg1', step, {'url': url, 'title': 'List', 'text': text}, summarize=False)
+		cap.summary = 'List'
+		ledger.bind(cap, trigger='collect')
+	msg = PlannerContext().render(
+		'Read',
+		'',
+		PageFrame('Back', 'Other page', ('tab', 1.0, 'https://example.test')),
+		run=None,
+		handback=None,
+		captures=store.records,
+		trace=JevTrace(tmp_path / 'trace.jsonl', 'agent'),
+		step=3,
+		evidence_ledger=ledger,
+		collection_skills=enabled,
+	)
+	assert _capture_rows(msg)['p2']['text'] == ('Hidden\nNew' if enabled else 'New')
 
 
 def test_rank_capture_links_prioritizes_content_links_over_navbar(tmp_path):

@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -12,6 +13,16 @@ from pydantic import BaseModel, ConfigDict, Field
 from browser_use.agent.jev.planner_options import COLLECT_RULE
 from browser_use.agent.jev.rules import content_lines, document_key, http_url, is_regulatory_host, observed_link_pairs
 from browser_use.agent.jev.views import Observation, SubgoalRun
+
+
+@dataclass(frozen=True)
+class ForegroundProjection:
+	summary: str
+	body: str
+	object_identity: str | None = None
+	media_note: str | None = None
+	close_control_key: str | None = None
+	confidence: Literal['high'] = 'high'
 
 
 class Capture(BaseModel):
@@ -31,6 +42,12 @@ class Capture(BaseModel):
 	summary_error: str | None = None
 	scroll_start: int | None = None
 	link_titles: dict[str, str] = Field(default_factory=dict, exclude_if=lambda titles: not titles)
+
+	foreground_projection: ForegroundProjection | None = Field(default=None, exclude=True)
+
+	@property
+	def display_summary(self) -> str | None:
+		return self.foreground_projection.summary[:300] if self.foreground_projection else self.summary
 
 	def recover_link_titles(self, obs: Observation) -> None:
 		"""Bind a card's visible heading to its saved URL using the same observation's link candidates."""
@@ -88,7 +105,7 @@ class CaptureStore:
 		self.directory = directory
 		self.agent_id = agent_id
 		self.records: list[Capture] = []
-		self._saved_text: dict[str, list[str]] = {}
+		self._saved_text: dict[str, list[tuple[Capture, str]]] = {}
 		self._exact_url_lines: dict[str, set[str]] = {}
 
 	def start_task(self) -> None:
@@ -96,9 +113,18 @@ class CaptureStore:
 		self._saved_text.clear()
 		self._exact_url_lines.clear()
 
-	def is_saved(self, url: str, text: str) -> bool:
+	def is_saved(self, url: str, text: str, *, object_identity: str | None = None) -> bool:
 		previous = self._saved_text.get(document_key(url), [])
-		return bool(previous) and all(any(line in body for body in previous) for line in content_lines(text))
+		if object_identity:
+			# Only a verified different object can bypass ordinary text deduplication.
+			previous = [
+				(record, body)
+				for record, body in previous
+				if not (projection := record.foreground_projection)
+				or not projection.object_identity
+				or (record.url, projection.object_identity) == (url, object_identity)
+			]
+		return bool(previous) and all(any(line in body for _, body in previous) for line in content_lines(text))
 
 	def is_exact_url_covered(self, url: str, text: str) -> bool:
 		"""Exact full-URL+fragment coverage check (safe for SPA views sharing one base URL)."""
@@ -108,11 +134,15 @@ class CaptureStore:
 		seen = self._exact_url_lines.get(url)
 		return bool(seen) and all(line in seen for line in lines)
 
+	def _observation_saved(self, obs: Observation) -> bool:
+		foreground = obs.foreground_state
+		return self.is_saved(obs.url, obs.visible_text, object_identity=foreground.object_identity if foreground else None)
+
 	def available(self, obs: Observation) -> bool:
 		return (
 			urlsplit(obs.url).scheme in {'http', 'https'}
 			and bool(content_lines(obs.visible_text))
-			and not self.is_saved(obs.url, obs.visible_text)
+			and not self._observation_saved(obs)
 		)
 
 	def path(self, record: Capture) -> Path:
@@ -135,6 +165,7 @@ class CaptureStore:
 		summarize: bool = True,
 		scroll_start: int | None = None,
 		observation: Observation | None = None,
+		foreground_projection: ForegroundProjection | None = None,
 	) -> Capture:
 		record = Capture(
 			id=f'p{len(self.records) + 1}',
@@ -148,6 +179,7 @@ class CaptureStore:
 			links=observed_link_pairs(page.get('links', [])),
 			summary_status='pending' if summarize else 'skipped',
 			scroll_start=scroll_start,
+			foreground_projection=foreground_projection,
 		)
 		if (
 			observation is not None
@@ -161,7 +193,7 @@ class CaptureStore:
 		self.write(record)
 		self.records.append(record)
 		if scroll_start is None:
-			self._saved_text.setdefault(document_key(record.url), []).append(' '.join(content_lines(record.text)))
+			self._saved_text.setdefault(document_key(record.url), []).append((record, ' '.join(content_lines(record.text))))
 		self._exact_url_lines.setdefault(record.url, set()).update(content_lines(record.text))
 		return record
 
@@ -198,6 +230,7 @@ class CaptureStore:
 			if r.scroll_start is not None:
 				continue
 			item = r.model_dump(include={'id', 'url', 'title', 'summary'})
+			item['summary'] = r.display_summary
 			if item['summary'] is None:
 				preview = self._preview_summary(r)
 				if preview:
@@ -206,7 +239,7 @@ class CaptureStore:
 		return {
 			**({'collected_objects': collected_objects} if collected_objects else {}),
 			'collect_available': available,
-			'current_page_saved': self.is_saved(obs.url, obs.visible_text),
+			'current_page_saved': self._observation_saved(obs),
 			'collected_pages': pages,
 		}
 
@@ -221,6 +254,7 @@ class CaptureStore:
 		first_capture: int = 0,
 		omit_objective: bool = False,
 		collect_in_prompt: bool = False,
+		object_identity: str | None = None,
 	) -> str:
 		records = self.records[first_capture:]
 		last = 'Last subgoal: none.'
@@ -228,7 +262,7 @@ class CaptureStore:
 			objective = '' if omit_objective else f' "{run.params.objective}"'
 			last = f'Last subgoal: {run.id}{objective} - handed back ({run.handback.reason}) after {len(run.executed_actions)} of {run.max_actions} actions.'
 		during = sum(r.run_id == run.id for r in records) if run else 0
-		saved = bool(page and self.is_saved(*page))
+		saved = bool(page and self.is_saved(*page, object_identity=object_identity))
 		available = bool(page and urlsplit(page[0]).scheme in {'http', 'https'} and content_lines(page[1]) and not saved)
 		lines = [
 			'<jev_state>',
@@ -243,7 +277,7 @@ class CaptureStore:
 		if not include_records:
 			return '\n'.join([*lines, '</jev_state>'])
 		for record in records:
-			summary_text = record.summary
+			summary_text = record.display_summary
 			if summary_text is None:
 				preview = self._preview_summary(record)
 				summary_text = f'[preview] {preview}' if preview else '(summary unavailable)'

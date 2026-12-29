@@ -833,3 +833,261 @@ def test_editable_anchors_expose_safe_href_only_inside_editors():
 	assert 'javascript:void(0)' not in rendered
 	assert 'https://island.example/' not in rendered
 	assert 'https://outside.example/' not in rendered
+
+
+def collection_dom(offset: int = 0, *, selected: int = 0) -> SerializedDOMState:
+	"""A compact feed, filter strip, list and two icon rows for offline DOM comparisons."""
+	from browser_use.dom.views import EnhancedDOMTreeNode, EnhancedSnapshotNode
+
+	nodes: dict[int, EnhancedDOMTreeNode] = {}
+	serial = 0
+
+	def el(tag: str, *children: SimplifiedNode, text: str = '', key: int | None = None, **attrs: str) -> SimplifiedNode:
+		nonlocal serial
+		serial += 1
+		n = _make_node(node_id=serial, tag_name=tag, attributes=attrs)
+		items = list(children)
+		if text:
+			serial += 1
+			value = _make_node(node_id=serial, tag_name='#text', node_type=NodeType.TEXT_NODE, node_value=text)
+			value.snapshot_node = EnhancedSnapshotNode(
+				is_clickable=False,
+				cursor_style=None,
+				bounds=value.absolute_position,
+				clientRects=value.absolute_position,
+				scrollRects=None,
+				computed_styles={},
+				paint_order=None,
+				stacking_contexts=None,
+			)
+			items.append(SimplifiedNode(value, []))
+		n.children_nodes = [item.original_node for item in items]
+		for child in n.children_nodes:
+			child.parent_node = n
+		index = None if key is None else key + offset
+		if index is not None:
+			nodes[index] = n
+		return SimplifiedNode(n, items, is_interactive=index is not None, selector_index=index)
+
+	feed = el(
+		'main',
+		*[
+			el(
+				'section',
+				el('a', key=key, href=f'/story/{key}', text=title),
+				el('footer', el('a', key=key + 1, href=f'/author/{key}', rel='author', text=author), el('span', text=likes)),
+			)
+			for key, title, author, likes in [
+				(10, '', '甲作者', '1172'),
+				(20, '同名标题', '乙作者', '385'),
+				(30, '同名标题', '丙作者', '901'),
+			]
+		],
+	)
+	filters = el(
+		'div',
+		*[
+			el('div', el('span', text=label), el('span', text=count), key=key)
+			for key, label, count in [(40, '好评', '5万+'), (41, '中评', '253'), (42, '差评', '114')]
+		],
+	)
+	messages = el(
+		'ul',
+		*[
+			el('li', key=50 + i, text='同一主题', **{'class': 'row is-active' if selected == i else 'row', 'data-id': str(i)})
+			for i in range(3)
+		],
+	)
+	areas = [
+		el(
+			'section',
+			el('h2', text=title),
+			el('div', el('span', text=label), el('div', el('i'), key=key, **{'aria-expanded': 'false'})),
+		)
+		for key, title, label in [(60, '个人资料', '所在地'), (61, '动态', '排序')]
+	]
+	return SerializedDOMState(_root=el('body', feed, filters, messages, *areas), selector_map=nodes)
+
+
+def _collection_frame(dom: SerializedDOMState):
+	from browser_use.agent.jev.snapshot import PageFrame, compact_isolated_outline
+
+	hints = components.planner_hints(
+		components.relations(dom.selector_map, collection=True), keep_indices=True, purify=True, omit_new_marker=True
+	)
+	raw = components.planner_dom(dom, None, False, hints)
+	frame = PageFrame(
+		'Current tab: T1\nInteractive elements:\n' + raw, 'Visible results', ('T1', 1.0, 'https://example.org/feed')
+	)
+	return compact_isolated_outline(frame, keep_indices=components.skill_indices(dom.selector_map))
+
+
+def test_collection_boundaries_and_actions_survive_serialization_and_stay_local():
+	dom = collection_dom()
+	nodes = dom.selector_map
+	facts = components.relations(nodes, collection=True)
+	controls = [Candidate(key=str(i), index=i, kind='element', role='button', name='') for i in nodes]
+	assert components.relations(nodes, controls=controls, collection=True) == facts
+	assert facts[10] == {'card': 'start', 'card_title': 'missing', 'link_role': 'detail'}
+	assert facts[11]['link_role'] == 'author'
+	assert 'card_title' not in facts[20] and 'card_title' not in facts[30]
+	assert facts[40]['clickable_option'] == '好评 5万+'
+	assert facts[50]['row_state'] == 'suspected_current'
+	assert facts[60] == {'icon_region': '个人资料', 'icon_near': '所在地', 'expanded': 'false'}
+	assert facts[61]['icon_region'] == '动态' and facts[61]['icon_near'] == '排序'
+	assert not components.relations(nodes)
+	output = _collection_frame(dom).browser_state
+	_, first, second, third = output.split('card="start"')
+	assert 'missing' in first and '甲作者' in first and '1172' in first and '同名标题' not in first
+	assert '乙作者' in second and '385' in second and '同名标题' in second and '丙作者' not in second
+	assert '丙作者' in third and '901' in third and '同名标题' in third
+	assert output.count('clickable_option="好评 5万+"') == 1 and '[40]' not in output
+	assert 'selected=true' not in output and 'row_state="suspected_current"' in output
+	assert 'icon_near="所在地"' in output and 'icon_near="排序"' in output
+	qs = {
+		'operation': {'instructions': 'Click', 'criteria': {'CLICK': {}}},
+		'click_target': {'instructions': 'Choose', 'criteria': {c.key: c.criterion() for c in controls}},
+	}
+	wire = components.compact_questions({'page': {}, 'current_subgoal': {}}, qs, facts)['click_target']['criteria']
+	assert '所在地' in wire['60'] and '排序' not in wire['60'] and '排序' in wire['61']
+	assert 'link_role="author"' in wire['11'] and 'clickable_option="好评 5万+"' in wire['40']
+
+
+def test_collection_renumbering_preserves_outline_and_row_change_is_local():
+	from browser_use.agent.jev.snapshot import render_snapshot
+
+	first = _collection_frame(collection_dom())
+	same = _collection_frame(collection_dom(5000))
+	assert same.browser_state == first.browser_state
+	assert same.source_browser_state != first.source_browser_state
+	current = _collection_frame(collection_dom(5000, selected=1))
+	assert current.browser_state != first.browser_state
+	assert current.browser_state.count('suspected_current') == 1
+	assert 'selected=true' not in current.browser_state
+	diff = render_snapshot(current, first)
+	assert diff.mode == 'delta' and '[5051]' not in diff.text
+
+
+def test_collection_explicit_state_overrides_styles_and_ignores_conflicting_classes():
+	from browser_use.dom.views import EnhancedAXNode, EnhancedAXProperty
+
+	nodes = collection_dom().selector_map
+	nodes[51].attributes['aria-selected'] = 'true'
+	nodes[52].attributes['aria-current'] = 'page'
+	rows = components.relations(nodes, collection=True)
+	assert 'row_state' not in rows.get(50, {})
+	assert rows[51]['row_state'] == 'selected' and rows[52]['row_state'] == 'current'
+	nodes[51].attributes.pop('aria-selected')
+	nodes[50].attributes['aria-current'] = 'false'
+	assert components.relations(nodes, collection=True)[50]['row_state'] == 'not_current'
+	nodes[50].attributes.pop('aria-current')
+	nodes[52].attributes.pop('aria-current')
+	nodes[51].attributes['class'] = 'row focused'
+	assert all('row_state' not in v for v in components.relations(nodes, collection=True).values())
+	nodes[51].ax_node = EnhancedAXNode(
+		ax_node_id='51',
+		ignored=False,
+		role='listitem',
+		name=None,
+		description=None,
+		properties=[EnhancedAXProperty(name='selected', value=True)],
+		child_ids=None,
+	)
+	assert components.relations(nodes, collection=True)[51]['row_state'] == 'selected'
+
+
+def test_collection_indices_require_an_actual_nonsensitive_editor_or_structured_root():
+	from browser_use.agent.jev.snapshot import PageFrame, compact_isolated_outline
+
+	nodes = {
+		0: _make_node(node_id=1, tag_name='div', attributes={'contenteditable': 'true'}),
+		3: _make_node(node_id=3, tag_name='div'),
+		4: _make_node(node_id=4, tag_name='table'),
+		5: _make_node(node_id=5, tag_name='input', attributes={'type': 'password'}),
+		6: _make_node(node_id=6, tag_name='div', attributes={'role': 'grid'}),
+		7: _make_node(node_id=7, tag_name='textarea'),
+		8: _make_node(node_id=8, tag_name='button'),
+		9: _make_node(node_id=9, tag_name='input', attributes={'type': 'number'}),
+	}
+	indices = components.skill_indices(nodes)
+	assert indices == {0, 4, 6, 7}
+	raw = (
+		'Current tab: T1\nInteractive elements:\n'
+		+ '\n'.join(f'[{i}]<{node.tag_name}>' for i, node in nodes.items())
+		+ '\n[99]<textarea>\n|SHADOW(open)|[100]<button>\n|scroll element[101]<div>'
+	)
+	frame = PageFrame(raw, 'Body', ('T1', 1.0, 'https://example.org'))
+	enabled = compact_isolated_outline(frame, keep_indices=indices).browser_state
+	disabled = compact_isolated_outline(frame, keep_indices=set()).browser_state
+	assert '|SHADOW(open)|<button>' in enabled and '|scroll element|<div>' in enabled
+	for i in (*nodes, 99, 100, 101):
+		assert (f'[{i}]' in enabled) == (i in indices)
+		assert f'[{i}]' not in disabled
+
+
+@pytest.mark.parametrize('boundary', ['nested', 'frame', 'shadow', 'hidden'])
+def test_card_metadata_cannot_cross_structural_boundaries(boundary):
+	nodes = collection_dom().selector_map
+	footer = nodes[11].parent
+	assert footer is not None
+	if boundary == 'frame':
+		footer.frame_id = 'other'
+	elif boundary == 'shadow':
+		footer.shadow_root_type = 'open'
+	elif boundary == 'nested':
+		footer.node_name = 'SECTION'
+	else:
+		footer.attributes['aria-hidden'] = 'true'
+	facts = components.relations(nodes, collection=True)
+	assert 'card' not in facts.get(10, {})
+	assert 'link_role' not in facts.get(11, {})
+	assert facts[20]['card'] == facts[30]['card'] == 'start'
+
+
+def test_collection_row_evidence_requires_unique_detail_identifier():
+	dom = collection_dom()
+	nodes = dom.selector_map
+	row = nodes[50]
+	assert row.parent and row.parent.parent
+	root = row.parent.parent
+	pane = _make_node(node_id=100, tag_name='article', attributes={'data-id': '0'})
+	root.children.append(pane)
+	facts = components.relations(nodes, collection=True)
+	assert facts[50] == {'row_state': 'suspected_current', 'row_evidence': 'matching_detail'}
+	assert not any('selected' in fields for fields in facts.values())
+	nodes[51].attributes['data-id'] = '0'
+	assert 'row_evidence' not in components.relations(nodes, collection=True)[50]
+
+
+async def test_collection_facts_on_real_selectors_and_unsupported_controls(jev_browser, httpserver):
+	from browser_use.agent.jev import state
+	from browser_use.agent.jev.views import JevSettings
+	from tests.ci.jev_support import serve_page
+
+	page = """
+	<main>
+	  <section><a href="/a">封面一</a><footer><a rel="author" href="/u1">甲作者</a><span>1172</span></footer></section>
+	  <section><a href="/b">封面二</a><footer><a rel="author" href="/u2">乙作者</a><span>385</span></footer></section>
+	</main>
+	<div><div onclick="void(0)"><span>好评</span><span>5万+</span></div>
+	<div onclick="void(0)"><span>中评</span><span>235</span></div></div>
+	<section aria-label="个人资料"><span>所在地</span><div onclick="void(0)" style="height:25px;width:25px"><i></i></div></section>
+	<ul><li onclick="void(0)" class="row">同一主题</li><li onclick="void(0)" class="row is-current">同一主题</li></ul>
+	<textarea>正文</textarea><button>下一页</button>
+	"""
+	await jev_browser.navigate_to(serve_page(httpserver, '/collection', page))
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	dom = summary.dom_state
+	before = dom.llm_representation()
+	obs = await state.observe(jev_browser, summary, JevSettings(), 1)
+	nodes = dom.selector_map
+	facts = components.relations(nodes, collection=True)
+	assert facts == components.relations(nodes, controls=obs.candidates['CLICK'], collection=True)
+	output = _collection_frame(dom).browser_state
+	assert dom.llm_representation() == before
+	assert output.count('card="start"') == 2
+	assert output.count('clickable_option="好评 5万+"') == 1
+	assert 'icon_region="个人资料"' in output and 'icon_near="所在地"' in output
+	assert output.count('suspected_current') == 1
+	(editor,) = [index for index, node in nodes.items() if node.tag_name == 'textarea']
+	assert components.skill_indices(nodes) == {editor} and f'[{editor}]' in output

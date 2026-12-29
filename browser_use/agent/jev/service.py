@@ -47,7 +47,7 @@ from browser_use.agent.jev.finish_evidence import FinishEvidence, answer_url_cou
 from browser_use.agent.jev.helpers import ModelHelpers, checked_finish_answer, has_finish_refs, scrub_finish_refs
 from browser_use.agent.jev.planner_options import PlannerOptions, delegation
 from browser_use.agent.jev.prompts import COLLECTION_EVIDENCE_PROMPT, handback_header, render_handback
-from browser_use.agent.jev.research import Capture, CaptureStore
+from browser_use.agent.jev.research import Capture, CaptureStore, ForegroundProjection
 from browser_use.agent.jev.snapshot import PageFrame, compact_isolated_outline
 from browser_use.agent.jev.trace import JevTrace
 from browser_use.agent.jev.usage import Role, UsageLedger
@@ -80,6 +80,7 @@ from browser_use.agent.jev.views import (
 	EditRichTextParams,
 	FinalBrowserObservation,
 	FinishParams,
+	ForegroundState,
 	Handback,
 	HandbackReason,
 	JevSettings,
@@ -157,6 +158,26 @@ def _carousel_indicator(text: str, *, gallery_size: int = 0) -> str | None:
 			if 1 <= current <= total and total >= 2:
 				return counter
 	return None
+
+
+def _foreground_projection(fg: ForegroundState, media: dict[str, Any] | None) -> ForegroundProjection:
+	notes = []
+	if media:
+		if media.get('has_video'):
+			notes.append('video visible')
+		if counter := media.get('carousel_indicator'):
+			notes.append(f'carousel {counter}')
+		elif images := media.get('large_images'):
+			notes.append(f'{images} large images')
+	media_note = ', '.join(notes) or None
+	suffix = f' [{media_note}]' if media_note else ''
+	return ForegroundProjection(
+		summary=' '.join(fg.body.split())[: 300 - len(suffix)] + suffix,
+		body=fg.body,
+		object_identity=fg.object_identity,
+		media_note=media_note,
+		close_control_key=fg.close_control_key,
+	)
 
 
 def _norm_click_name(label: str) -> str:
@@ -1328,22 +1349,46 @@ class JevExecutor:
 		except Exception as exc:
 			logger.debug('Could not refresh rich-text format before handback: %s', exc)
 
+	def _capture_foreground(self, obs: Observation) -> ForegroundState | None:
+		fg = obs.foreground_state
+		summary = self._routed_observation
+		if not self.collection_skills_enabled or not fg or not summary or obs.state_error or summary.state_error:
+			return None
+		view = summary.jev_viewport
+		if (
+			self._routed_target != (obs.step, fg.target_id)
+			or not view
+			or obs.url != fg.url
+			or view.get('text') != obs.visible_text
+			or view.get('links') != obs.links
+			or state.foreground_state(summary, obs.candidates.get('CLICK', [])) != fg
+		):
+			return None
+		return fg
+
 	async def collect(self, session: BrowserSession) -> ActionResult:
 		action = self.pending_record
 		obs = self.last_observation
+		fg = None
 		if obs is not None and obs.step == self.step:
+			fg = self._capture_foreground(obs)
 			page = {'url': obs.url, 'title': obs.title, 'text': obs.visible_text, 'links': obs.links}
 		else:
 			page = await self._read_viewport_text(session)
 		if not rules.content_lines(page['text']):
 			return ActionResult(error='No visible page text to collect.')
-		if self.captures.is_saved(page['url'], page['text']):
+		if self.captures.is_saved(page['url'], page['text'], object_identity=fg.object_identity if fg else None):
 			return ActionResult(long_term_memory='The visible text is already saved; nothing new to collect.')
 		run = self.active_run
 		capture_step = self.step
 		media_stub: dict[str, Any] | None = None
 		try:
-			media_stub = self._detect_media_stub(self._routed_observation, page['text'], verified=self.collection_skills_enabled)
+			if fg:
+				media_stub = self._detect_media_stub(self._routed_observation, fg.body, foreground=fg)
+			elif not self.collection_skills_enabled or (obs and obs.step == self.step):
+				media_stub = self._detect_media_stub(
+					self._routed_observation, page['text'], verified=self.collection_skills_enabled
+				)
 		except Exception as exc:
 			logger.debug('Could not inspect media stub during collect: %s', exc)
 		record = self.captures.add(
@@ -1351,6 +1396,7 @@ class JevExecutor:
 			capture_step,
 			page,
 			summarize=not self.wave4_collection,
+			foreground_projection=_foreground_projection(fg, media_stub) if fg else None,
 		)
 		self._bind_evidence(record, 'collect')
 		if action is not None and action.operation == 'COLLECT' and action.status == 'dispatched' and action.step == capture_step:
@@ -1417,14 +1463,18 @@ class JevExecutor:
 
 	@staticmethod
 	def _detect_media_stub(
-		summary: BrowserStateSummary | None, visible_text: str, *, verified: bool = True
+		summary: BrowserStateSummary | None,
+		visible_text: str,
+		*,
+		verified: bool = True,
+		foreground: ForegroundState | None = None,
 	) -> dict[str, Any] | None:
 		"""Read media hints for collection diagnostics, preserving the legacy SummaryHelper input when disabled."""
 		if summary is None or summary.dom_state is None:
 			return None
-		root = getattr(summary.dom_state, '_root', None)
-		has_video = False
-		large_images = 0
+		root = None if foreground else getattr(summary.dom_state, '_root', None)
+		has_video = foreground.has_video if foreground else False
+		large_images = foreground.large_images if foreground else 0
 		if root is not None:
 			stack = [root]
 			visited = 0
@@ -1453,7 +1503,7 @@ class JevExecutor:
 				elif tag == 'img' and rect.width >= 200 and rect.height >= 200:
 					large_images += 1
 		if verified:
-			indicator = _carousel_indicator(visible_text)
+			indicator = _carousel_indicator(visible_text, gallery_size=foreground.gallery_size if foreground else 0)
 		else:
 			match = re.search(r'(?<!\d)(?:1|2)\s*/\s*([3-9]|[1-9]\d)(?!\d)', visible_text)
 			indicator = match[0] if match else None
@@ -1559,6 +1609,7 @@ class JevExecutor:
 			self.agent.browser_session,
 			include_recent_events=include_recent_events,
 			include_regions=self.settings.effective_candidate_pipeline != 'pr5',
+			include_foreground=self.collection_skills_enabled,
 			include_screenshot=include_screenshot,
 			alignment_mode=mode,
 			screenshot_format='jpeg',
@@ -1604,7 +1655,7 @@ class JevExecutor:
 						self.trace.write('state_reused', self.step, hit=False, reason='tabs_changed')
 					return None
 		try:
-			live = await self._read_viewport_text(browser)
+			live = await self._read_viewport_text(browser, include_foreground=self.collection_skills_enabled)
 		except Exception:
 			if self.settings.record_latency_metrics:
 				self.trace.write('state_reused', self.step, hit=False, reason='read_error')
@@ -1630,6 +1681,8 @@ class JevExecutor:
 			reused = replace(cached, screenshot=shot, jev_screenshot_deferred=False)
 		elif not include_screenshot and cached.screenshot is not None:
 			reused = replace(cached, screenshot=None, jev_screenshot_deferred=True)
+		if 'foregroundDiagnostics' in viewport and not state._foreground_stable(viewport, live):
+			reused = replace(reused, jev_viewport={k: v for k, v in viewport.items() if k != 'foregroundDiagnostics'})
 		browser._cached_browser_state_summary = reused
 		if reused.dom_state is not None:
 			browser.update_cached_selector_map(reused.dom_state.selector_map)
@@ -1642,9 +1695,11 @@ class JevExecutor:
 			)
 		return reused
 
-	async def _read_viewport_text(self, browser: BrowserSession) -> dict[str, Any]:
+	async def _read_viewport_text(self, browser: BrowserSession, *, include_foreground: bool = False) -> dict[str, Any]:
 		if self.settings.effective_candidate_pipeline == 'pr5':
 			return await state.read_visible_text(browser, include_regions=False)
+		if include_foreground:
+			return await state.read_visible_text(browser, include_foreground=True)
 		return await state.read_visible_text(browser)
 
 	def _wrap_up_seconds(self) -> float:
@@ -1755,7 +1810,14 @@ class JevExecutor:
 			unsafe=bool(not page or summary.state_error or summary.jev_alignment_drift or url != summary.url),
 		)
 		if self.wave4_collection and self.settings.mode == 'isolated':
-			frame = compact_isolated_outline(frame)
+			keep = None
+			if self.skills:
+				keep = (
+					components.skill_indices(summary.dom_state.selector_map)
+					if not frame.unsafe and 'skill_element' in self.agent.tools.registry.registry.actions
+					else set()
+				)
+			frame = compact_isolated_outline(frame, keep_indices=keep)
 		if self._finish_evidence is not None:
 			if document and self._routed_target == (self.step, document[0]):
 				links = (summary.jev_viewport or {}).get('links', [])
@@ -1782,6 +1844,7 @@ class JevExecutor:
 			trace=self.trace,
 			step=self.step,
 			evidence_ledger=self.evidence_ledger if self.wave4_collection else None,
+			collection_skills=self.collection_skills_enabled,
 		)
 
 	def _planner(self, page: tuple[str, str] | None = None) -> RouteResult:
@@ -1799,6 +1862,11 @@ class JevExecutor:
 				items = self.agent._message_manager._visible_history_items()
 				if any(delegation(item) == (run.id, run.params.objective) for item in items):
 					handback = handback_header(run, reference=True) + handback[len(header) :]
+		foreground = None
+		if self.collection_skills_enabled and page and (summary := self._routed_observation):
+			view = summary.jev_viewport
+			if view and (view.get('url'), view.get('text')) == page:
+				foreground = state.foreground_state(summary, [])
 		context = self.captures.planner_state(
 			self.settings.mode,
 			self.settings.system1,
@@ -1808,6 +1876,7 @@ class JevExecutor:
 			first_capture=self._capture_start(),
 			omit_objective=omit_objective or (self.planner_context is not None and bool(self._handback_message)),
 			collect_in_prompt=self.planner_options.layout,
+			object_identity=foreground.object_identity if foreground else None,
 		)
 		messages = [UserMessage(content=context)]
 		if self.planner_context is not None:
@@ -2528,16 +2597,29 @@ class JevExecutor:
 			obj = objects.get(binding.object_id)
 			if not record or not obj or not record.run_id or not record.url or record.id not in obj.capture_ids:
 				continue
-			if record.url != binding.url or obj.url != record.url or url_counts[record.url] != 1:
+			if record.url != binding.url or obj.url != record.url:
+				continue
+			if obj.foreground:
+				if (
+					not obj.object_identity
+					or not record.foreground_projection
+					or obj.object_identity != record.foreground_projection.object_identity
+				):
+					continue
+			elif url_counts[record.url] != 1:
 				continue
 			step = record.step - 1
 			while action := actions.get((record.run_id, step)):
-				if action.status != 'executed_ok' or action.url_after != record.url:
+				if (
+					action.status != 'executed_ok'
+					or action.url_after != record.url
+					or action.foreground_identity != obj.object_identity
+				):
 					break
 				if action.operation == 'WAIT' and action.url_before == record.url:
 					step -= 1
 					continue
-				if action.operation == 'CLICK' and action.url_before != record.url:
+				if action.operation == 'CLICK' and (action.url_before != record.url or obj.object_identity):
 					receipts[(record.run_id, step)] = decision.ActionReceipt(record.id, obj.object_id, record.step)
 				break
 		return receipts
@@ -3109,7 +3191,9 @@ class JevExecutor:
 		run = self.active_run
 		if not run:
 			if self.input_views.planner and not browser_state_summary.state_error:
-				self.component_facts = components.relations(browser_state_summary.dom_state.selector_map)
+				self.component_facts = components.relations(
+					browser_state_summary.dom_state.selector_map, collection=self.collection_skills_enabled
+				)
 			await self._drain_summary_tasks()
 			if self.skills:
 				remaining = self._time_remaining()
@@ -3153,10 +3237,25 @@ class JevExecutor:
 			return await self._handback_after_drain(
 				run, ('unsupported_page', f'Could not observe the current page: {type(exc).__name__}'), None
 			)
+		if self.collection_skills_enabled and not obs.state_error:
+			obs.foreground_state = state.foreground_state(browser_state_summary, obs.candidates.get('CLICK', []))
+			if fg := obs.foreground_state:
+				self.trace.write(
+					'foreground_observed',
+					self.step,
+					run_id=run.id,
+					root_backend_id=fg.root_backend_id,
+					has_identity=bool(fg.object_identity),
+					body_chars=len(fg.body),
+					close_control_key=fg.close_control_key,
+					gallery_size=fg.gallery_size,
+					has_video=fg.has_video,
+				)
 		if (self.input_views.planner or self.input_views.jev) and not obs.state_error:
 			self.component_facts = components.relations(
 				browser_state_summary.dom_state.selector_map,
 				controls=(*obs.candidates.get('CLICK', []), *obs.candidates.get('TYPE_TEXT', [])),
+				collection=self.collection_skills_enabled,
 			)
 		previous = self.last_observation
 		self.last_observation = obs
@@ -3797,6 +3896,16 @@ class JevExecutor:
 		target = self._record_target
 		readback = None
 		record.url_after = obs.url
+		if self.collection_skills_enabled and previous and previous.step == record.step and (fg := obs.foreground_state):
+			before = previous.foreground_state
+			if record.operation == 'CLICK' and (not before or before.object_identity != fg.object_identity):
+				record.foreground_identity = fg.object_identity
+			elif (
+				record.operation == 'WAIT'
+				and before
+				and (before.target_id, before.document, before.object_identity) == (fg.target_id, fg.document, fg.object_identity)
+			):
+				record.foreground_identity = fg.object_identity
 		record.state_after = self._evidence_key if not obs.state_error else None
 		record.progress_after = self._progress_state_key if not obs.state_error else None
 		record.subgoal_progress_after = self._subgoal_progress_key if not obs.state_error else None

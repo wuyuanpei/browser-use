@@ -10,6 +10,9 @@ from browser_use.agent.jev.views import DelegateSubgoalParams, JevChecks, JevSet
 from browser_use.browser.views import BrowserStateSummary
 from browser_use.dom.views import SerializedDOMState
 from tests.ci.conftest import create_mock_llm
+from tests.ci.jev_support import browser_eval, serve_page
+from tests.ci.jev_support import jev_browser as _browser  # noqa: F401
+from tests.ci.jev_support import jev_httpserver as _server  # noqa: F401
 
 
 def viewport(text='A\nB', **changes):
@@ -279,3 +282,182 @@ async def test_screenshot_internal_type_error_is_propagated_once(monkeypatch, de
 		else:
 			await state.capture_aligned_state(browser, include_recent_events=False, screenshot_format='jpeg')
 	capture.assert_awaited_once()
+
+
+def _detail_view(**changes) -> dict[str, Any]:
+	return {
+		**viewport(),
+		'foregroundDiagnostics': {
+			'rootBackendNodeId': 71,
+			'objectIdentity': 'id:123',
+			'body': 'Title\nThe full post',
+			'closeBackendNodeId': 72,
+			**changes,
+		},
+	}
+
+
+@pytest.mark.parametrize(
+	'change',
+	[
+		{'rootBackendNodeId': 111},
+		{'body': 'changed'},
+		{'objectIdentity': 'id:333'},
+		{'closeBackendNodeId': 73},
+		{'gallerySize': 6},
+		{'box': [0, 0, 123, 456]},
+	],
+)
+async def test_foreground_drift_only_discards_the_projection(monkeypatch, change):
+	before, after = _detail_view(), _detail_view(**change)
+	assert state.viewport_aligned(before, after)
+	assert not state.viewport_aligned(before, {**after, 'url': 'https://example.org/another'})
+	assert not state._foreground_stable(before, {**before, 'document': 8})
+	monkeypatch.setattr(state, 'read_visible_text', AsyncMock(side_effect=[before, after]))
+	browser = Mock(agent_focus_target_id='tab', get_browser_state_summary=AsyncMock(return_value=native_summary()))
+	got = await state.capture_aligned_state(browser, include_recent_events=False, include_foreground=True)
+	assert got.jev_viewport is not None and got.jev_alignment_drift is None and not got.state_error
+	assert ('foregroundDiagnostics' in got.jev_viewport) is ('box' in change)
+	assert 'foregroundDiagnostics' in after
+
+
+@pytest.mark.parametrize('changed', [False, True])
+async def test_reusing_a_delegate_rechecks_foreground_without_changing_cached_dom(monkeypatch, tmp_path, changed):
+	settings = JevSettings(context_mode='aligned', jev_api_key='offline', trace_path=tmp_path / 'trace.jsonl')
+	agent = Agent(task='Read an item', llm=create_mock_llm([]), use_judge=False, jev=settings)
+	executor = agent._jev
+	assert executor is not None
+	try:
+		cached = native_summary()
+		cached.jev_viewport = _detail_view()
+		live = _detail_view(objectIdentity='id:456') if changed else _detail_view()
+		browser = Mock(agent_focus_target_id='tab')
+		agent.browser_session = browser
+		monkeypatch.setattr(executor, '_read_viewport_text', AsyncMock(return_value=live))
+		reused = await executor._try_reuse_delegate_state(cached, include_screenshot=False)
+		assert reused and reused.jev_viewport is not None and reused.dom_state is cached.dom_state
+		assert ('foregroundDiagnostics' in reused.jev_viewport) is not changed
+		assert 'foregroundDiagnostics' in cached.jev_viewport
+	finally:
+		await agent.eventbus.stop(clear=True, timeout=3)
+		await executor.aclose()
+
+
+_OVERLAY = '<section role="dialog" data-item-id="abc" style="position:fixed;inset:10%;background:white;z-index:10;padding:10px">'
+_DETAIL = '<h2>Topic #1</h2><p>Confirmed details and substantive body text.</p>'
+
+
+async def test_foreground_current_click_and_media_are_scoped_to_the_detail(jev_browser, httpserver):
+	images = ''.join(
+		f'<img style="width:210px;height:210px" src="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E#{i}">'
+		for i in range(6)
+	)
+	url = serve_page(
+		httpserver,
+		'/overlay',
+		f"""
+		<nav>Background recommendations</nav><video width="320" height="240"></video>
+		<button>关闭</button>
+		{_OVERLAY}
+			<button>关闭</button><button>关闭自动连播 K</button>
+			{_DETAIL}<div>1/6</div>
+			<div style="overflow:hidden;width:210px;white-space:nowrap">{images}</div>
+			<p style="display:none">Hidden text</p><aside>Unrelated recommendation<video width="180" height="130"></video></aside>
+		</section>
+	""",
+	)
+	await jev_browser.navigate_to(url)
+	normal = await state.read_visible_text(jev_browser)
+	assert 'foregroundDiagnostics' not in normal
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False, include_foreground=True)
+	assert summary.jev_viewport is not None
+	assert state.viewport_aligned(normal, summary.jev_viewport)
+	assert 'Background recommendations' in summary.jev_viewport['text']
+	settings = JevSettings(jev_api_key='offline', candidate_pipeline='extended')
+	obs = await state.observe(jev_browser, summary, settings, 1)
+	clicks = obs.candidates['CLICK']
+	detail = state.foreground_state(summary, clicks)
+	assert detail and detail.object_identity == 'id:abc'
+	assert 'Confirmed details' in detail.body and 'Background' not in detail.body and 'Hidden text' not in detail.body
+	assert 'Unrelated' not in detail.body and detail.gallery_size == 6 and not detail.has_video and detail.large_images == 1
+	player = next(c for c in clicks if '关闭自动连播 K' in c.name)
+	assert detail.close_control_key and detail.close_control_key != player.key
+	without_close = state.foreground_state(summary, [c for c in clicks if c.key != detail.close_control_key])
+	assert without_close and without_close.close_control_key is None
+	await browser_eval(jev_browser, "document.querySelector('section button').remove()")
+	updated = await state.capture_aligned_state(jev_browser, include_recent_events=False, include_foreground=True)
+	next_obs = await state.observe(jev_browser, updated, settings, 2)
+	without_button = state.foreground_state(updated, next_obs.candidates['CLICK'])
+	assert without_button and without_button.close_control_key is None
+
+
+async def test_foreground_ignores_ordinary_pages_and_blocking_layers(jev_browser, httpserver):
+	url = serve_page(httpserver, '/gated', _DETAIL)
+	await jev_browser.navigate_to(url)
+	plain = await state.read_visible_text(jev_browser)
+	assert await state.read_visible_text(jev_browser, include_foreground=True) == plain
+	for fragment in [
+		'',
+		'<h2>扫码登录</h2>',
+		'<p>Cookie consent</p>',
+		'<h1>确认删除</h1>',
+		'<input type=password>',
+		'<iframe sandbox srcdoc="<p>Other origin</p>"></iframe>',
+		'<section role="dialog">Another modal</section>',
+	]:
+		html = _OVERLAY + (fragment + _DETAIL if fragment else '') + '<button>关闭</button></section>'
+		await browser_eval(jev_browser, 'document.body.innerHTML = ' + json.dumps(html))
+		view = await state.read_visible_text(jev_browser, include_foreground=True)
+		assert view['url'] == url and 'foregroundDiagnostics' not in view, fragment
+
+
+async def test_scrollable_overlay_sharing_the_center_node_preserves_scope(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/self-scroll',
+		"""
+		<section role="dialog" style="position:fixed;inset:10%;overflow:auto;background:white">
+			<button>关闭</button><a rel="bookmark" href="/items/345">Topic details</a>
+			<p>First paragraph in the current viewport.</p>
+			<video width="320" height="240"></video><div style="height:3000px">Scrollable text</div>
+			<p>Unseen footer</p>
+		</section>
+	""",
+	)
+	await jev_browser.navigate_to(url)
+	summary = await state.capture_aligned_state(jev_browser, include_recent_events=False, include_foreground=True)
+	view = summary.jev_viewport
+	assert view is not None
+	detail = state.foreground_state(summary, [])
+	assert detail is not None and detail.root_backend_id == view['centerBackendNodeId']
+	assert detail.object_identity == 'path:/items/345' and detail.has_video
+	assert 'First paragraph' in detail.body and 'Unseen footer' not in detail.body
+
+
+async def test_foreground_never_replaces_normal_read_on_failure_or_background_shell(jev_browser, httpserver):
+	url = serve_page(httpserver, '/plain-shell', f'<main style="position:fixed;inset:0">{_DETAIL}</main>') + '?modal_id=289'
+	await jev_browser.navigate_to(url)
+	plain = await state.read_visible_text(jev_browser)
+	assert plain['url'] == url and 'Confirmed details' in plain['text']
+	assert await state.read_visible_text(jev_browser, include_foreground=True) == plain
+	await browser_eval(jev_browser, """document.querySelector('main').setAttribute('role', 'dialog'); true""")
+	with_detail = await state.read_visible_text(jev_browser, include_foreground=True)
+	assert with_detail['foregroundDiagnostics']['objectIdentity'] == 'id:289'
+	await browser_eval(jev_browser, """document.querySelector('main').setAttribute('data-object-id', 'other'); true""")
+	assert await state.read_visible_text(jev_browser, include_foreground=True) == plain
+	await browser_eval(
+		jev_browser, """document.querySelector('main').querySelectorAll = () => {throw new Error('no access')}; true"""
+	)
+	assert await state.read_visible_text(jev_browser, include_foreground=True) == plain
+
+
+async def test_incomplete_cdp_overlay_nodes_leave_viewport_and_regions_intact():
+	browser = Mock()
+	session = Mock(target_id='tab')
+	browser.get_or_create_cdp_session = AsyncMock(return_value=session)
+	payload = _detail_view()
+	payload['regions'][0].pop('backendNodeId')
+	items = [{'value': json.dumps(payload)}, {'value': None}, {'value': {'backendNodeId': 9}}]
+	session.cdp_client.send.Runtime.evaluate = AsyncMock(return_value={'result': {'deepSerializedValue': {'value': items}}})
+	got = await state.read_visible_text(browser, include_foreground=True)
+	assert got == {**viewport(), 'centerBackendNodeId': None}

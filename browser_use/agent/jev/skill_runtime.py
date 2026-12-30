@@ -3,13 +3,14 @@
 import asyncio
 import json
 import re
+from functools import cache
 from hashlib import sha256
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, create_model, field_validator
 
-from browser_use.agent.jev.skill_catalog import SkillSession, clean_name
+from browser_use.agent.jev.skill_catalog import BUILTIN_SKILL_DIR, SkillSession, SkillStore, clean_name
 from browser_use.agent.jev.views import JevModel
 from browser_use.agent.views import ActionResult
 from browser_use.browser.session import BrowserSession
@@ -19,7 +20,8 @@ from browser_use.llm.messages import ContentPartImageParam, ContentPartTextParam
 if TYPE_CHECKING:
 	from browser_use.agent.jev.service import JevExecutor
 
-SKILL_CATALOG_VERSION = '74245143705abf648e4a9b4aa6399d1a44a650b8'
+_PRE_COLLECTION_VERSION = '74245143705abf648e4a9b4aa6399d1a44a650b8'
+SKILL_CATALOG_VERSION = f'{_PRE_COLLECTION_VERSION}+collection.2'
 
 
 class Selection(BaseModel):
@@ -283,10 +285,108 @@ def _form_guide(text: str, executor: bool) -> str:
 	return text
 
 
-def adapt(text: str, *, executor: bool = False) -> str:
+# Resolve the changed lines before SkillSession budgets and selects sections. None omits a new line.
+_PRE_COLLECTION_LINES: dict[str, dict[str, str | None]] = {
+	'baidu-netdisk': {
+		'- For notes, search ': None,
+	},
+	'collect-long-list': {
+		'2. Read ': (
+			'2. Read in bulk: browser_read({"page_text": true}) returns the currently loaded document text (continue '
+			'with "offset"); use browser_snapshot({"full_page": true}) when you also need each item\'s link or '
+			'controls. Neither full_page nor a page_text completion marker proves the result list is exhausted.'
+		),
+		'4. Scroll ': (
+			'4. Scroll the container that holds the list (use its ref; comment panels are often a scrollable '
+			'element, not the window). After scrolling, extract again (or take a snapshot — the new viewport is '
+			'listed in full); skip items already noted.'
+		),
+	},
+	'ctrip-travel': {
+		'- Skip placements marked ': None,
+	},
+	'douyin': {
+		'- Read results ': (
+			'- Read results from the snapshot (browser_snapshot, "full_page" for all of them). The page text of '
+			'`body` only contains the navigation bar.'
+		),
+	},
+	'jd-shopping': {
+		'- For positive reviews, ': None,
+	},
+	'qq-mail': {
+		'Entry:': (
+			'Entry: `https://wx.mail.qq.com/`. Logged in = the URL settles on `…/home/index…#/list/…` and the folder '
+			'list shows. It is a login wall only when the URL contains `login_jump` / `cancel_login` / `login`, or '
+			'the page shows 未登录 / 扫码 with no folders → agent_request_takeover. A missing mail row is not a login '
+			'problem.'
+		),
+	},
+	'weibo': {
+		'- Limit blocks to ': None,
+		'- After changing a ': None,
+		'- Expand the profile ': None,
+	},
+	'xiaohongshu': {
+		'- Time range and sorting:': (
+			'- Time range and sorting: after searching, HOVER 筛选 at the top right (browser_hover — a click closes '
+			'its panel), then choose 最新 / 最多点赞 / 最多评论 / 最多收藏 or the time range. 近一周 / 7天 = 一周内; 近半年 / 6个月 = 半年内. Do '
+			'not confuse the 综合 tab above the results with the 综合 sort option.'
+		),
+		'- Copy links ending ': None,
+	},
+	'zhihu': {
+		'- Comments:': (
+			"- Comments: a question's 「N 条评论」 opens a dialog over the page; an answer's 「N 条评论」 expands under the "
+			'answer and its open panel covers the buttons below it. Read the comments in one go — browser_read the '
+			'"newContent" ref the click\'s effect names, or browser_read({"page_text": true}) — instead of reading '
+			'them element by element. Then close the dialog with its 关闭 button, or collapse the panel with 收起评论, '
+			'before opening the next one. Only the first 10–20 comments load at first; scroll the panel for more '
+			'when the task needs them.'
+		),
+	},
+}
+
+
+@cache
+def _pre_collection_store() -> SkillStore:
+	store = SkillStore()
+	for path in sorted(BUILTIN_SKILL_DIR.glob('*/SKILL.md')):
+		name = path.parent.name
+		changes = _PRE_COLLECTION_LINES.get(name, {})
+		lines = []
+		for line in path.read_text(encoding='utf-8').splitlines():
+			original = next((old for prefix, old in changes.items() if line.startswith(prefix)), line)
+			if original is not None:
+				lines.append(original)
+		store.add('\n'.join(lines), dir_name=name)
+	return store
+
+
+def _collection_guide(text: str, executor: bool) -> str:
+	view = '<browser_state> and <viewport>'
+	if 'page_text' in text or 'full_page' in text:
+		text = re.sub(
+			r'2\. Read in bulk: browser_read\([^\n]*"page_text"[^\n]*',
+			f'2. Read {view} and use System1 COLLECT when offered.',
+			text,
+		)
+		text = text.replace('browser_snapshot, "full_page" for all of them', view)
+		text = text.replace('browser_read the "newContent" ref the click\'s effect names, or ', '')
+		text = re.sub(
+			r'\bbrowser_(?:read\s*\(\s*\{\s*"page_text"|snapshot\s*\(\s*\{\s*"full_page")\s*:\s*true\s*\}\s*\)',
+			view,
+			text,
+		)
+	return text.replace(view, 'page.text and the visible candidates') if executor else text
+
+
+def adapt(text: str, *, executor: bool = False, wave4_collection: bool = True) -> str:
 	"""Keep source examples as data and name the available action equivalents."""
 	text = _editor_guide(text, executor)
 	text = _form_guide(text, executor)
+	if wave4_collection:
+		text = _collection_guide(text, executor)
 	aliases = {
 		'browser_navigate': 'delegate_subgoal.start_url',
 		'browser_click': 'delegate CLICK',
@@ -324,7 +424,7 @@ class SkillRuntime:
 		self.reset()
 
 	def reset(self):
-		self.session = SkillSession()
+		self.session = SkillSession(None if self.executor.wave4_collection else _pre_collection_store())
 		self.opening: str | None = None
 		self.pending: tuple[str, str, str] | None = None
 
@@ -395,7 +495,7 @@ class SkillRuntime:
 		ex.trace.write(
 			'skill_opening',
 			ex.step,
-			version=SKILL_CATALOG_VERSION,
+			version=SKILL_CATALOG_VERSION if ex.wave4_collection else _PRE_COLLECTION_VERSION,
 			image=use_image,
 			image_rejected=image_rejected,
 			fallback=self.session.last_opening_used_fallback,
@@ -410,7 +510,8 @@ class SkillRuntime:
 	def render(self, text):
 		if not text:
 			return ''
-		return adapt(self.session.label_sections(text)) + '\nLoaded references: ' + ', '.join(self.session.sections)
+		guide = adapt(self.session.label_sections(text), wave4_collection=self.executor.wave4_collection)
+		return guide + '\nLoaded references: ' + ', '.join(self.session.sections)
 
 	def resolve(self, refs: list[str]) -> tuple[list[str] | None, str]:
 		resolved, additions, invalid = self.session.resolve_refs(refs)
@@ -443,7 +544,11 @@ class SkillRuntime:
 		if rich and any(ref.partition('#')[0] == 'rich-text-editor' for ref in refs):
 			site = [ref for ref, text in sections.items() if self.session.matches(ref, obs.url) and _RICH_FILL.search(text)]
 			refs = list(dict.fromkeys([*site, *refs]))
-		return {ref: adapt(sections[ref], executor=True) for ref in refs if ref in sections}
+		return {
+			ref: adapt(sections[ref], executor=True, wave4_collection=self.executor.wave4_collection)
+			for ref in refs
+			if ref in sections
+		}
 
 	def landing(self, page):
 		if not self.pending:

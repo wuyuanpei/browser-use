@@ -634,6 +634,7 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 			extend_system_message = self._jev.planner_options.extend_prompt(
 				extend_system_message,
 				wave4_collection=self._jev.wave4_collection,
+				collection_skills=self._jev.collection_skills_enabled,
 			)
 		self._message_manager = MessageManager(
 			task=self.task,
@@ -1308,7 +1309,12 @@ class Agent(Generic[Context, AgentStructuredOutput]):
 				include_screenshot=True, include_recent_events=self.include_recent_events
 			)
 		else:
-			browser_state_summary = await self._jev.capture_browser_state(include_recent_events=self.include_recent_events)
+			elapsed = time.time() - getattr(self, 'step_start_time', time.time())
+			browser_state_summary = await self._jev.capture_step_browser_state(
+				include_recent_events=self.include_recent_events,
+				check_stop_or_pause=self._check_stop_or_pause,
+				step_remaining=self.settings.step_timeout - elapsed,
+			)
 		if browser_state_summary.screenshot:
 			self.logger.debug(f'📸 Got browser state WITH screenshot, length: {len(browser_state_summary.screenshot)}')
 		else:

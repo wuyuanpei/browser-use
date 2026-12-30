@@ -39,7 +39,7 @@ def _content_anchor(text: str) -> str:
 
 
 def _preview_for_capture(record: Capture) -> str:
-	lines = content_lines(record.text)
+	lines = content_lines(record.foreground_projection.body if record.foreground_projection else record.text)
 	if not lines:
 		return ''
 	return _clean_text(' | '.join(lines[:3]), _PREVIEW_CHARS)
@@ -60,6 +60,8 @@ class CollectedObject:
 	link_count: int = 0
 	run_id: str | None = None
 	anchor: str = ''
+	foreground: bool = False
+	object_identity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -102,14 +104,28 @@ class EvidenceLedger:
 	def _find_matching_object(self, record: Capture, anchor: str) -> CollectedObject | None:
 		# Exact full URL including query and fragment (never strip fragment via document_key).
 		exact_url = record.url
+		if projection := record.foreground_projection:
+			for obj in reversed(self._objects):
+				if not obj.foreground or obj.url != exact_url or obj.object_identity != projection.object_identity:
+					continue
+				if projection.object_identity:
+					return obj
+				if record.scroll_start is not None:
+					if obj.run_id != record.run_id:
+						continue
+					if record.scroll_start > 0:
+						return obj
+				if anchor and obj.anchor and SequenceMatcher(None, obj.anchor, anchor).ratio() >= _SAME_URL_OVERLAP_THRESHOLD:
+					return obj
+			return None
 		title = _clean_text(record.title or '', _TITLE_CHARS)
 		if record.scroll_start is not None:
 			for obj in reversed(self._objects):
-				if obj.url == exact_url and (obj.run_id == record.run_id or obj.title == title):
+				if not obj.foreground and obj.url == exact_url and (obj.run_id == record.run_id or obj.title == title):
 					return obj
 			return None
 		for obj in reversed(self._objects):
-			if obj.url != exact_url:
+			if obj.foreground or obj.url != exact_url:
 				continue
 			if title and obj.title and obj.title != title:
 				continue
@@ -123,7 +139,7 @@ class EvidenceLedger:
 		if existing := self._capture_to_binding.get(record.id):
 			obj = next(o for o in self._objects if o.object_id == existing.object_id)
 			return obj, existing, False
-		anchor = _content_anchor(record.text)
+		anchor = _content_anchor(record.foreground_projection.body if record.foreground_projection else record.text)
 		obj = self._find_matching_object(record, anchor)
 		title = _clean_text(record.title or '', _TITLE_CHARS)
 		if obj is None:
@@ -142,6 +158,8 @@ class EvidenceLedger:
 				link_count=0,
 				run_id=record.run_id,
 				anchor=anchor,
+				foreground=record.foreground_projection is not None,
+				object_identity=record.foreground_projection.object_identity if record.foreground_projection else None,
 			)
 			self._objects.append(obj)
 		obj.capture_ids.append(record.id)

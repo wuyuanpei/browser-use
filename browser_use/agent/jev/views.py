@@ -469,6 +469,22 @@ ActionStatus = Literal['predicted', 'dispatched', 'executed_ok', 'executed_faile
 EXECUTED_STATUSES = frozenset({'executed_ok', 'executed_failed', 'unknown'})  # D27
 
 
+class ForegroundState(JevModel):
+	"""Stable detail scope observed on the current document, never an action or a completion signal."""
+
+	model_config = ConfigDict(frozen=True)
+	target_id: str
+	document: float
+	url: str
+	body: str
+	object_identity: str | None = None
+	close_control_key: str | None = None
+	root_backend_id: int | None = None
+	gallery_size: int = 0
+	large_images: int = 0
+	has_video: bool = False
+
+
 class ActionRecord(JevModel):
 	n: int  # 1-based position within the run, counting every record including discarded ones
 	step: int  # BU step number (agent.state.n_steps) of the step that produced it
@@ -496,6 +512,7 @@ class ActionRecord(JevModel):
 	field_value_changed: bool | None = Field(default=None, exclude=True)
 	stalled_click: bool = Field(default=False, exclude=True)
 	capture_saved: bool = Field(default=False, exclude=True)
+	foreground_identity: str | None = Field(default=None, exclude=True)
 	scroll_effect: ScrollEffect | None = None
 	url_after: str | None = None
 	applied: bool = False  # counts as an actual change (D15), set when status becomes executed_ok
@@ -635,6 +652,7 @@ class DiagnosticOmission(CandidateOmission):
 
 
 class Observation(JevModel):
+	foreground_state: ForegroundState | None = Field(default=None, exclude=True)
 	step: int  # agent.state.n_steps when observed
 	url: str
 	title: str

@@ -5,7 +5,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from typing import Any, Literal, Protocol, cast, get_args
+from typing import Any, Literal, NamedTuple, Protocol, cast, get_args
 from urllib.parse import urlsplit
 
 from browser_use.agent.jev import identity
@@ -156,7 +156,15 @@ def page_text(text: str, limit: int = PAGE_TEXT_LIMIT) -> str:
 	return (prefix.rsplit('\n', 1)[0] if '\n' in prefix else prefix) + marker
 
 
-def action_state(record: ActionRecord, *, include_run: bool = False) -> dict[str, Any]:
+class ActionReceipt(NamedTuple):
+	capture_id: str
+	object_id: str
+	step: int
+
+
+def action_state(
+	record: ActionRecord, *, include_run: bool = False, receipts: dict[tuple[str, int], ActionReceipt] | None = None
+) -> dict[str, Any]:
 	row: dict[str, Any] = {'run': record.run_id} if include_run else {'n': record.n}
 	row['operation'] = record.operation
 	if record.target_label:
@@ -172,6 +180,10 @@ def action_state(record: ActionRecord, *, include_run: bool = False) -> dict[str
 	)
 	if record.page_changed is not None:
 		row['page_changed'] = record.page_changed
+	if receipts and record.operation == 'CLICK' and record.status == 'executed_ok' and record.url_after:
+		receipt = receipts.get((record.run_id, record.step))
+		if receipt and receipt.step > record.step:
+			row.update(collected_capture=receipt.capture_id, collected_object=receipt.object_id)
 	return row
 
 
@@ -183,6 +195,7 @@ def build_state(
 	research: dict[str, Any] | None = None,
 	*,
 	vision: tuple[str, PreparedImage] | None = None,
+	receipts: dict[tuple[str, int], ActionReceipt] | None = None,
 ) -> dict[str, Any]:
 	state: dict[str, Any] = {}
 	if research and any(research.get(k) for k in ('collect_available', 'collected_pages', 'collected_objects')):
@@ -218,10 +231,10 @@ def build_state(
 		state['tabs'] = [{k: tab[k] for k in ('key', 'title', 'url')} for tab in obs.tabs]
 	if executed:
 		segment = executed[-SEGMENT_ACTIONS_LIMIT:]
-		state['segment_actions'] = [action_state(record) for record in segment]
+		state['segment_actions'] = [action_state(record, receipts=receipts) for record in segment]
 	prior = [r for r in task_actions if r.executed and r.run_id != run.id]
 	if prior:
-		state['task_actions'] = [action_state(r, include_run=True) for r in prior[-TASK_ACTIONS_LIMIT:]]
+		state['task_actions'] = [action_state(r, include_run=True, receipts=receipts) for r in prior[-TASK_ACTIONS_LIMIT:]]
 	return state
 
 

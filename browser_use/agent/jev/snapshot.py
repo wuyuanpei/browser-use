@@ -69,18 +69,29 @@ def exact_reference(current: PageFrame, previous: PageFrame, step: int, *, full:
 _EMPTY_WRAPPER = re.compile(
 	r'^\t*\*?\[\d+\]<(?:div|span|i|svg|img|li|ul|p|section|article|header|footer|nav)(?:\s*/)?\s*>(?: <!-- SVG content collapsed -->)?$'
 )
-_INDEXED_TAG = re.compile(r'^(\t*)(\*?)\[\d+\]<([a-zA-Z][\w:-]*)([^>]*)>(.*)$')
+_INDEXED_TAG = re.compile(r'^(\t*)(\*?)\[(\d+)\]<([a-zA-Z][\w:-]*)([^>]*)>(.*)$')
+_PREFIXED_INDEX = re.compile(r'^(\t*(?:\|SHADOW\(\w+\)\|)?\*?)(\|scroll element)?\[(\d+)\](?=<[a-zA-Z])')
 _STRUCTURAL_LINE = re.compile(r'^\t*(?:\*?\[\d+\]|\|scroll|\|SHADOW|\|IFRAME)')
 
 
-def compact_isolated_outline(frame: PageFrame) -> PageFrame:
-	"""Lossless DOM compaction for isolated Planner (never clicks by index): drop empty wrappers, strip numeric [idx], inline single-child text."""
+def compact_isolated_outline(frame: PageFrame, *, keep_indices: set[int] | None = None) -> PageFrame:
+	"""Keep only registered skill targets numbered in the isolated outline."""
 	if _incomplete(frame):
 		return frame
 	head, marker, body = frame.browser_state.partition('\nInteractive elements:\n')
 	if not marker or marker in body:
 		return frame
-	kept = [line for line in body.split('\n') if not _EMPTY_WRAPPER.fullmatch(line)]
+	allowed = {str(i) for i in keep_indices or ()}
+	kept = []
+	for line in body.split('\n'):
+		if keep_indices is not None and '|' in line and (prefix := _PREFIXED_INDEX.match(line)):
+			start, scroll, index = prefix.groups()
+			if (scroll or '|' in start) and index not in allowed:
+				line = start + ('|scroll element|' if scroll else '') + line[prefix.end() :]
+		if _EMPTY_WRAPPER.fullmatch(line):
+			if not allowed or not (match := _INDEXED_TAG.match(line)) or match[3] not in allowed:
+				continue
+		kept.append(line)
 	out: list[str] = []
 	i = 0
 	total = len(kept)
@@ -88,7 +99,8 @@ def compact_isolated_outline(frame: PageFrame) -> PageFrame:
 		line = kept[i]
 		match = _INDEXED_TAG.match(line)
 		if match:
-			tabs, star, tag, attrs, tail = match.groups()
+			tabs, star, index, tag, attrs, tail = match.groups()
+			label = f'[{index}]' if index in allowed else ''
 			attrs = attrs.rstrip()
 			if attrs.endswith('/'):
 				attrs = attrs[:-1].rstrip()
@@ -98,7 +110,7 @@ def compact_isolated_outline(frame: PageFrame) -> PageFrame:
 					tail = ' ' + nxt.strip()
 					i += 1
 			indent = ' ' * min(len(tabs), 4)
-			out.append(f'{indent}{star}-{tag}{attrs}{tail}')
+			out.append(f'{indent}{star}-{tag}{label}{attrs}{tail}')
 		else:
 			stripped = line.lstrip('\t')
 			indent = ' ' * min(len(line) - len(stripped), 4)
@@ -107,7 +119,7 @@ def compact_isolated_outline(frame: PageFrame) -> PageFrame:
 	text = head + '\nInteractive outline (- element, * new, indentation shows nesting):\n' + '\n'.join(out)
 	return (
 		replace(frame, browser_state=text, source_browser_state=frame.browser_state)
-		if len(text) < len(frame.browser_state)
+		if keep_indices is not None or len(text) < len(frame.browser_state)
 		else frame
 	)
 

@@ -7,8 +7,9 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
-from browser_use.agent.jev import decision, state
+from browser_use.agent.jev import decision, skill_dom, state
 from browser_use.agent.jev.views import Candidate, Observation, SubgoalRun
 from browser_use.dom.serializer.serializer import ComponentRendering, DOMTreeSerializer
 from browser_use.dom.views import DEFAULT_INCLUDE_ATTRIBUTES, EnhancedDOMTreeNode, SerializedDOMState, SimplifiedNode
@@ -61,11 +62,292 @@ def _columns(grid: EnhancedDOMTreeNode) -> list[str]:
 	return headers
 
 
-def relations(nodes: dict[int, EnhancedDOMTreeNode], *, controls: Iterable[Candidate] = ()) -> dict[int, dict[str, str]]:
+def skill_indices(nodes: dict[int, EnhancedDOMTreeNode]) -> set[int]:
+	"""Identify actual editor or table roots supported by the indexed skill tools."""
+	result: set[int] = set()
+	for index, node in nodes.items():
+		tag, attrs = node.tag_name, node.attributes
+		if not (
+			tag in {'table', 'textarea'}
+			or _role(node) in {'grid', 'table', 'treegrid'}
+			or (tag == 'input' and attrs.get('type', 'text').lower() in {'text', 'search', 'tel', 'url'})
+			or attrs.get('contenteditable', 'false').strip().lower() in {'', 'true', 'plaintext-only'}
+			or (tag in {'html', 'body'} and state._states(node).get('editable'))
+		):
+			continue
+		if not skill_dom._has_valid_backend_id(node) or skill_dom._is_sensitive_node(node):
+			continue
+		states = state._states(node)
+		if node.is_visible and not (states.get('disabled') or states.get('readonly') or attrs.get('aria-disabled') == 'true'):
+			result.add(index)
+	return result
+
+
+def _icon_context(node: EnhancedDOMTreeNode) -> dict[str, str]:
+	attrs = node.attributes
+	info = {}
+	expanded = attrs.get('aria-expanded', '').lower()
+	if expanded in {'true', 'false'}:
+		info['expanded'] = expanded
+	elif 'expanded' in (states := state._states(node)):
+		info['expanded'] = str(states['expanded']).lower()
+	child = node
+	for parent in state._control_ancestors(node, limit=5):
+		if (
+			parent.tag_name in ('iframe', 'frame')
+			or parent.shadow_root_type
+			or parent.frame_id != node.frame_id
+			or parent.target_id != node.target_id
+		):
+			break
+		if label := parent.attributes.get('aria-label'):
+			info.setdefault('icon_region', state._short(label, 48))
+		siblings = parent.children
+		if len(siblings) > 40:
+			break
+		for other in siblings:
+			if state._heading(other) and (heading := state._scope_text(other)):
+				info.setdefault('icon_region', heading[:48])
+			if other.attributes.get('id') and other.attributes['id'] in attrs.get('aria-controls', '').split():
+				if name := other.attributes.get('aria-label') or state._scope_text(other):
+					info['icon_controls'] = state._short(name, 48)
+		if 'icon_near' not in info:
+			pos = next((n for n, s in enumerate(siblings) if s is child), 0)
+			for sibling in (*reversed(siblings[max(0, pos - 3) : pos]), *siblings[pos + 1 : pos + 3]):
+				if (
+					_role(sibling) in ('li', 'row', 'listitem', 'section', 'article', 'tr', 'frame', 'iframe')
+					or sibling.shadow_root_type
+					or state._heading(sibling)
+				):
+					break
+				if text := state._scope_text(sibling, skip_controls=True):
+					info['icon_near'] = text[:48]
+					break
+		if _role(parent) in ('li', 'row', 'listitem', 'section', 'article', 'tr', 'region'):
+			break
+		child = parent
+	return info
+
+
+_CARD_ROOTS = {'section', 'article', 'listitem', 'li'}
+_ROW_ROLES = {'listitem', 'li', 'row', 'option'}
+_CARD_BOUNDARIES = _CARD_ROOTS | {'nav', 'aside', 'frame', 'iframe', 'list', 'ul', 'ol'}
+_COLLECTION_ITEMS = _CARD_ROOTS | _ROW_ROLES
+_COUNTER = re.compile(r'\d+(?:[,.]\d+)*\s*(?:[万亿千kKmM])?\+?')
+_OPTION = re.compile(rf'[^\d\s][^，。！？\n]{{0,18}}?\s*[(（]?{_COUNTER.pattern}[)）]?')
+
+
+@dataclass
+class _Card:
+	first: int
+	links: dict[int, str]
+	authors: set[int]
+	titled: set[int]
+	has_heading: bool
+	confirmed: bool
+	primary: str | None
+
+
+def _link_shape(href: str) -> tuple[str, str] | None:
+	try:
+		url = urlsplit(href)
+	except ValueError:
+		return None
+	if url.scheme not in ('', 'http', 'https') or url.username is not None:
+		return None
+	segment = url.path.lstrip('/').partition('/')[0]
+	if not re.fullmatch(r'[a-zA-Z][\w-]*', segment):
+		return None
+	return url.netloc.lower(), segment
+
+
+def _card_facts(card: EnhancedDOMTreeNode, indexed: dict[int, int]) -> _Card | None:
+	"""Keep each boundary and its link roles within one item of a repeated group."""
+	pending: list[tuple[EnhancedDOMTreeNode, int | None]] = [(child, None) for child in reversed(card.children)]
+	links: dict[int, str] = {}
+	authors: set[int] = set()
+	titled: set[int] = set()
+	first = None
+	has_heading = has_counter = has_metadata = False
+	while pending:
+		child, owner = pending.pop()
+		attrs = child.attributes
+		if (
+			_role(child) in _CARD_BOUNDARIES
+			or child.shadow_root_type
+			or child.frame_id != card.frame_id
+			or child.target_id != card.target_id
+			or 'hidden' in attrs
+			or attrs.get('aria-hidden') == 'true'
+			or (child.is_visible is False and child.absolute_position is not None)
+		):
+			continue
+		if child.is_visible:
+			if first is None:
+				first = indexed.get(id(child))
+			if state._heading(child):
+				has_heading |= bool(state._scope_text(child))
+			if child.tag_name == 'a' and attrs.get('href'):
+				owner = id(child)
+				links[owner] = attrs['href']
+				if 'author' in attrs.get('rel', '').split() or attrs.get('itemprop') == 'author':
+					authors.add(owner)
+			if child.tag_name == '#text' and (text := child.node_value.strip()):
+				if owner is not None:
+					titled.add(owner)
+				else:
+					has_metadata = True
+					has_counter |= bool(_COUNTER.fullmatch(text))
+		pending.extend((descendant, owner) for descendant in reversed(child.children))
+	if first is None or not (links or has_heading):
+		return None
+	confirmed = bool(authors or has_counter)
+	if not confirmed and not has_metadata and len(set(links.values())) < 2:
+		return None
+	counts = Counter(href for node, href in links.items() if node not in authors)
+	primary = [href for href, count in counts.items() if count > 1 or (authors and len(counts) == 1)]
+	return _Card(first, links, authors, titled, has_heading, confirmed, primary[0] if len(primary) == 1 else None)
+
+
+def _mark_cards(cards: list[_Card], indexed: dict[int, int], facts: dict[int, dict[str, str]]) -> None:
+	if sum(card.confirmed for card in cards) < 2:
+		return
+	seeds = [card for card in cards if card.primary]
+	shapes = {_link_shape(card.primary) for card in seeds if card.primary}
+	shape = next(iter(shapes)) if len(shapes) == 1 and any(card.confirmed for card in seeds) else None
+	if shape and any(
+		_link_shape(href) == shape
+		for card in seeds
+		for node, href in card.links.items()
+		if href != card.primary or node in card.authors
+	):
+		shape = None
+
+	for card in cards:
+		primary = card.primary if card.confirmed else None
+		if shape and not primary:
+			matches = {href for node, href in card.links.items() if node not in card.authors and _link_shape(href) == shape}
+			primary = next(iter(matches)) if len(matches) == 1 else None
+		if not card.confirmed and not primary:
+			continue
+		if not shape and not card.has_heading and not card.authors and len(card.links) == 1:
+			(primary,) = card.links.values()
+		start = facts.setdefault(card.first, {})
+		start['card'] = 'start'
+		if primary:
+			details = {node for node, href in card.links.items() if href == primary and node not in card.authors}
+			if not card.has_heading and details.isdisjoint(card.titled):
+				start['card_title'] = 'missing'
+			for node in details:
+				if node in indexed:
+					facts.setdefault(indexed[node], {})['link_role'] = 'detail'
+		for node in card.authors:
+			if node in indexed:
+				facts.setdefault(indexed[node], {})['link_role'] = 'author'
+
+
+def _row_state(node: EnhancedDOMTreeNode) -> str:
+	attrs = node.attributes
+	if attrs.get('aria-current', '').strip().lower() not in ('', 'false'):
+		return 'current'
+	selected = attrs.get('aria-selected', '').lower()
+	if selected in ('true', 'false'):
+		return 'selected' if selected == 'true' else 'unselected'
+	if attrs.get('aria-current', '').lower() == 'false':
+		return 'not_current'
+	if 'selected' in attrs:
+		return 'selected'
+	if 'selected' in (states := state._states(node)):
+		return 'selected' if states['selected'] else 'unselected'
+	return ''
+
+
+def _row_detail_matches(row: EnhancedDOMTreeNode, siblings: list[tuple[EnhancedDOMTreeNode, int]]) -> bool:
+	"""A reading pane may repeat a stable object key from exactly one sibling row."""
+	parent = row.parent
+	if not parent or not parent.parent:
+		return False
+	for name, value in row.attributes.items():
+		if not value or not re.fullmatch(r'(?:data-)?(?:[a-z]+-?)?id', name) or name == 'id':
+			continue
+		if any(other is not row and other.attributes.get(name) == value for other, _ in siblings):
+			continue
+		for pane in parent.parent.children:
+			if pane is parent or not pane.is_visible or pane.frame_id != row.frame_id or pane.shadow_root_type:
+				continue
+			if _role(pane) in {'article', 'region', 'document', 'tabpanel'} and pane.attributes.get(name) == value:
+				return True
+	return False
+
+
+def _mark_rows(rows: list[tuple[EnhancedDOMTreeNode, int]], facts: dict[int, dict[str, str]]) -> None:
+	explicit = [_row_state(row) for row, _ in rows]
+	if any(explicit):
+		for (_, key), status in zip(rows, explicit, strict=True):
+			if status:
+				facts.setdefault(key, {})['row_state'] = status
+		return
+	classes = [set(row.attributes.get('class', '').split()) for row, _ in rows]
+	common = set.intersection(*classes)
+	if not common and all(classes):
+		return
+	marked = [
+		i
+		for i, tokens in enumerate(classes)
+		if any(re.search(r'(?:^|[-_])(?:current|active|selected|focused)(?:$|[-_])', name, re.I) for name in tokens - common)
+	]
+	if len(marked) == 1:
+		row, key = rows[marked[0]]
+		info = facts.setdefault(key, {})
+		info['row_state'] = 'suspected_current'
+		if _row_detail_matches(row, rows):
+			info['row_evidence'] = 'matching_detail'
+
+
+def _collection_relations(nodes: dict[int, EnhancedDOMTreeNode], facts: dict[int, dict[str, str]]) -> None:
+	indexed = {id(node): key for key, node in nodes.items() if node.is_visible}
+	groups: dict[tuple[int, str], dict[int, tuple[EnhancedDOMTreeNode, int]]] = defaultdict(dict)
+	options: dict[int, dict[int, str]] = defaultdict(dict)
+	for key, node in nodes.items():
+		if id(node) not in indexed:
+			continue
+		parent = node.parent
+		if parent and node.tag_name in ('div', 'span') and len(node.children) <= 6 and len(parent.children) > 1:
+			if _OPTION.fullmatch(label := state._scope_text(node)):
+				options[id(parent)][key] = label
+		for scope in (node, *state._control_ancestors(node)):
+			if (
+				scope.tag_name in {'iframe', 'frame', 'aside', 'nav'}
+				or scope.shadow_root_type
+				or scope.frame_id != node.frame_id
+				or scope.target_id != node.target_id
+			):
+				break
+			role = _role(scope)
+			if scope.parent and role in _COLLECTION_ITEMS:
+				groups[id(scope.parent), role].setdefault(id(scope), (scope, indexed.get(id(scope), key)))
+				break
+	for labels in options.values():
+		if len(labels) >= 2:
+			for key, label in labels.items():
+				facts.setdefault(key, {})['clickable_option'] = label
+	for (_, role), items in groups.items():
+		if len(items) < 2:
+			continue
+		if role in _ROW_ROLES:
+			_mark_rows(list(items.values()), facts)
+		if role in _CARD_ROOTS:
+			cards = [card for node, _ in items.values() if (card := _card_facts(node, indexed))]
+			_mark_cards(cards, indexed, facts)
+
+
+def relations(
+	nodes: dict[int, EnhancedDOMTreeNode], *, controls: Iterable[Candidate] = (), collection: bool = False
+) -> dict[int, dict[str, str]]:
 	"""Resolve facts inside this document, never by joining labels across pages."""
 	columns: dict[int, list[str]] = {}
 	facts: dict[int, dict[str, str]] = {}
-	resolved = {c.index: c for c in controls if c.index is not None and c.kind == 'element'}
+	resolved = {} if collection else {c.index: c for c in controls if c.index is not None and c.kind == 'element'}
 	for key, node in nodes.items():
 		control = resolved.get(key)
 		role = control.role if control else node.attributes.get('role') or state._role(node)
@@ -97,10 +379,12 @@ def relations(nodes: dict[int, EnhancedDOMTreeNode], *, controls: Iterable[Candi
 			if (editable or tag == 'select') and (field_hint := state._field_hint(node, label, placeholder)):
 				facts.setdefault(key, {})['field_hint'] = field_hint
 			elif not label and not editable:
-				descendants = list(state._descendants(node))
-				if state._has_icon_indicator(node, descendants) and (
-					icon_hint := state._extract_semantic_icon_hint(node, descendants)
-				):
+				descendants = list(state._same_tree_descendants(node) if collection else state._descendants(node))
+				icon = state._has_icon_indicator(node, descendants)
+				if collection and (icon or node.tag_name in ('svg', 'i') or any(c.tag_name == 'i' for c in descendants[:4])):
+					if details := _icon_context(node):
+						facts.setdefault(key, {}).update(details)
+				if icon and (icon_hint := state._extract_semantic_icon_hint(node, descendants)):
 					facts.setdefault(key, {})['icon_hint'] = icon_hint
 		if role not in (
 			'radio',
@@ -154,6 +438,8 @@ def relations(nodes: dict[int, EnhancedDOMTreeNode], *, controls: Iterable[Candi
 				info['item'] = title[:70]
 		if info:
 			facts.setdefault(key, {}).update(info)
+	if collection:
+		_collection_relations(nodes, facts)
 	return facts
 
 

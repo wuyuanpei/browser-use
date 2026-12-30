@@ -185,8 +185,8 @@ def test_opening_preserves_browser_tools_rewrites_macros_and_populates_sections(
 	assert '## 热榜 (hot list)' not in text
 	# Original browser_* and agent_* tool names preserved verbatim
 	assert 'browser_fill' in text
-	assert 'browser_read({"page_text": true})' in text
-	assert 'browser_snapshot({"full_page": true})' in text
+	assert '<browser_state>' in text and '<viewport>' in text and 'COLLECT' in text
+	assert 'page_text' not in text and 'full_page' not in text
 	assert 'agent_note' in text
 	assert 'agent_finish' in text
 	# Macro fence replaced with skill_run usage instruction

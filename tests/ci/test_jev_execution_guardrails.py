@@ -7,7 +7,7 @@ from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 from browser_use.agent.jev import decision, prompts, rules, state
-from browser_use.agent.jev.service import JevExecutor, _action_cycle, _intent_target, _repeated_intent
+from browser_use.agent.jev.service import JevExecutor, _action_cycle, _carousel_indicator, _intent_target, _repeated_intent
 from browser_use.agent.jev.views import (
 	ActionRecord,
 	Candidate,
@@ -17,7 +17,7 @@ from browser_use.agent.jev.views import (
 )
 from browser_use.agent.views import ActionResult
 from browser_use.browser.views import BrowserStateSummary
-from browser_use.dom.views import DOMRect, EnhancedDOMTreeNode, EnhancedSnapshotNode, NodeType
+from browser_use.dom.views import DOMRect, EnhancedDOMTreeNode, EnhancedSnapshotNode, NodeType, SimplifiedNode
 from tests.ci.jev_support import FakeJev, browser_eval
 from tests.ci.jev_support import jev_browser as _jev_browser_fixture  # noqa: F401
 from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
@@ -640,21 +640,80 @@ async def test_collect_marks_applied_only_when_new_capture_saved(jev_browser, ht
 		await close_driver(agent)
 
 
-def test_detect_media_stub_flags_video_and_carousel_without_touching_visible_text():
-	vid = _make_node('video', node_id=501, rect=(0, 0, 400, 300))
-	root = _make_node('div', node_id=500, rect=(0, 0, 800, 600), children=[vid])
-	summary = cast(BrowserStateSummary, SimpleNamespace(dom_state=SimpleNamespace(_root=root)))
-	stub = JevExecutor._detect_media_stub(summary, '笔记标题 1/10 #好物')
-	assert stub is not None
-	assert stub['has_video'] is True
-	assert stub['carousel_indicator'] == '1/10'
-	assert (
-		JevExecutor._detect_media_stub(
-			cast(BrowserStateSummary, SimpleNamespace(dom_state=SimpleNamespace(_root=_make_node('div', node_id=502)))),
-			'普通正文',
-		)
-		is None
-	)
+def _media_page(*children: SimplifiedNode) -> BrowserStateSummary:
+	summary = native_summary()
+	summary.dom_state._root = SimplifiedNode(original_node=_make_node('div', node_id=500), children=list(children))
+	return summary
+
+
+def test_visible_media_uses_original_bounds_and_filters_hidden_background_and_small_nodes():
+	video = SimplifiedNode(_make_node('video', node_id=501, rect=(0, 0, 160, 120)), [])
+	summary = _media_page(video)
+	assert JevExecutor._detect_media_stub(summary, '轮播图集 1/10') == {'has_video': True, 'carousel_indicator': '1/10'}
+	video.original_node.absolute_position = None
+	assert JevExecutor._detect_media_stub(summary, '') == {'has_video': True}
+	video.original_node.is_visible = False
+	assert JevExecutor._detect_media_stub(summary, '') is None
+	video.original_node.is_visible = True
+	video.excluded_by_parent = True
+	assert JevExecutor._detect_media_stub(summary, '') is None
+	video.excluded_by_parent = False
+	video.ignored_by_paint_order = True
+	assert JevExecutor._detect_media_stub(summary, '') is None
+	video.ignored_by_paint_order = False
+	video.original_node.snapshot_node = None
+	assert JevExecutor._detect_media_stub(summary, '') is None
+	video.original_node.absolute_position = DOMRect(0, 0, 159, 120)
+	assert JevExecutor._detect_media_stub(summary, '') is None
+
+	images = [SimplifiedNode(_make_node('img', node_id=i, rect=(0, 0, 200, 200)), []) for i in range(3)]
+	assert JevExecutor._detect_media_stub(_media_page(*images), '') == {'large_images': 3}
+	images[0].original_node.is_visible = False
+	assert JevExecutor._detect_media_stub(_media_page(*images), '') is None
+
+
+def test_visible_media_inside_a_suppressed_card_and_compact_gallery_counter():
+	video = SimplifiedNode(_make_node('video', node_id=30, rect=(0, 0, 400, 300)), [])
+	wrapper = SimplifiedNode(_make_node('div', node_id=29), [video], excluded_by_parent=True)
+	assert JevExecutor._detect_media_stub(_media_page(wrapper), '') == {'has_video': True}
+	wrapper.ignored_by_paint_order = True
+	assert JevExecutor._detect_media_stub(_media_page(wrapper), '') is None
+	assert _carousel_indicator('正文\n1/6\n作者', gallery_size=6) == '1/6'
+	for text in ('1/10', '1/3', '1/6日', '2026/1/6', '第 1/6 页'):
+		assert _carousel_indicator(text, gallery_size=6) is None
+	assert _carousel_indicator('1/6') is None
+
+
+def test_carousel_requires_a_label_or_unambiguous_counter():
+	summary = _media_page()
+	assert JevExecutor._detect_media_stub(summary, '相册\n2 / 8\n其他') == {'carousel_indicator': '2 / 8'}
+	assert JevExecutor._detect_media_stub(summary, '轮播图 2/8') == {'carousel_indicator': '2/8'}
+	assert JevExecutor._detect_media_stub(summary, '笔记标题 1/10 #好物', verified=False) == {'carousel_indicator': '1/10'}
+	for text in ('1/10', '2026/1/10', '1/10日', '1/3', '4/5分', '1/3杯', '2/5星', '第 1/5 页', '图片 8/4', '正文'):
+		assert JevExecutor._detect_media_stub(summary, text) is None, text
+
+
+async def test_wave4_media_is_trace_only(tmp_path, monkeypatch):
+	from tests.ci.test_jev_finish_evidence import events, offline_agent
+	from tests.ci.test_jev_research import observation
+
+	agent = offline_agent(tmp_path, monkeypatch)
+	ex = agent._jev
+	assert ex is not None
+	try:
+		page = _media_page(SimplifiedNode(_make_node('video', node_id=501, rect=(0, 0, 400, 300)), []))
+		ex._routed_observation = page
+		ex.last_observation = observation(page.url, '一段正文')
+		ex.last_observation.step = ex.step
+		result = await ex.collect(agent.browser_session)
+		assert not result.is_done
+		(record,) = ex.captures.records
+		assert record.summary == record.text == '一段正文'
+		assert 'media_stub' not in ex.captures.path(record).read_text(encoding='utf-8')
+		assert 'media_stub' not in record.model_dump()
+		assert events(tmp_path, 'capture')[0]['media_stub'] == {'has_video': True}
+	finally:
+		await close_driver(agent)
 
 
 def test_unlocked_prompts_include_exact_count_and_provenance_rules():

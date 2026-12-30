@@ -30,6 +30,7 @@ def _rank_capture_links(
 	limit: int = 10,
 	*,
 	seen_links: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
+	foreground_body: str | None = None,
 ) -> list[dict[str, str]]:
 	"""Prefer substantive content links over boilerplate navbar links while preserving page order."""
 	indexed: list[tuple[str, dict[str, str]]] = []
@@ -44,8 +45,10 @@ def _rank_capture_links(
 		return []
 	if seen_links is None and len(indexed) <= limit:
 		return [link for _, link in indexed]
-	lines = content_lines(record.text)
+	lines = content_lines(foreground_body or record.text)
 	norm_body = ' '.join(' '.join(line.split()) for line in lines)
+	foreground_labels = set(lines) if foreground_body else set()
+	foreground_links: list[dict[str, str]] = []
 	tier_recovered: list[dict[str, str]] = []
 	tier0: list[dict[str, str]] = []
 	tier1: list[dict[str, str]] = []
@@ -61,7 +64,9 @@ def _rank_capture_links(
 		if seen_links is not None and pair in seen_links:
 			continue
 		emitted_pairs.add(pair)
-		if key in record.link_titles:
+		if text in foreground_labels:
+			foreground_links.append(link)
+		elif key in record.link_titles:
 			tier_recovered.append(link)
 		elif len(text) >= 12 and text in norm_body:
 			tier0.append(link)
@@ -71,7 +76,7 @@ def _rank_capture_links(
 			tier2_long.append(link)
 		else:
 			tier2_short.append(link)
-	return [*tier_recovered, *tier0, *tier1, *tier2_long, *tier2_short][:limit]
+	return [*foreground_links, *tier_recovered, *tier0, *tier1, *tier2_long, *tier2_short][:limit]
 
 
 def _json(value: Any) -> str:
@@ -123,6 +128,7 @@ def _frame_url(frame: PageFrame) -> str:
 
 _MAX_CONSECUTIVE_DELTAS = 4
 _MAX_ANCHORS = 6
+_CaptureScope = tuple[str, str | None]
 
 
 @dataclass(frozen=True)
@@ -138,7 +144,7 @@ class _Turn:
 	consecutive_deltas: int = 0
 	evidence_watermark: int = 0
 	seen_capture_links: frozenset[tuple[str, str]] = frozenset()
-	seen_capture_lines: tuple[tuple[str, frozenset[str]], ...] = ()
+	seen_capture_lines: tuple[tuple[_CaptureScope, frozenset[str]], ...] = ()
 
 
 def _reference_new_lines(message: str, original: list[str], fresh: set[str], viewport: str) -> str:
@@ -223,6 +229,7 @@ class PlannerContext:
 		step: int,
 		force_full: bool = False,
 		evidence_ledger: EvidenceLedger | None = None,
+		collection_skills: bool = True,
 	) -> str:
 		previous = self._previous
 		new_handback = handback if handback and (not previous or handback != previous.handback) else None
@@ -311,18 +318,23 @@ class PlannerContext:
 		)
 		seen = previous.summaries if previous else {}
 		cur_seen_links: set[tuple[str, str]] = set(previous.seen_capture_links) if previous else set()
-		cur_seen_lines: dict[str, set[str]] = (
+		cur_seen_lines: dict[_CaptureScope, set[str]] = (
 			{url: set(url_lines) for url, url_lines in previous.seen_capture_lines} if previous else {}
 		)
 		dedup_captures = evidence_ledger is not None
+		summaries: dict[str, str | None] = {}
 		for record in captures:
+			projection = record.foreground_projection if dedup_captures and collection_skills else None
+			summary = record.display_summary if projection else record.summary
+			summaries[record.id] = summary
 			if record.id in seen:
-				if seen[record.id] != record.summary:
-					entries.append(_RawEntry(f'Updated capture summary (untrusted): {_json([record.id, record.summary])}\n'))
+				if seen[record.id] != summary:
+					entries.append(_RawEntry(f'Updated capture summary (untrusted): {_json([record.id, summary])}\n'))
 				continue
 			if not seen and record is captures[0]:
 				entries.append(_RawEntry(f'Saved capture evidence:\n{COLLECTION_EVIDENCE_PROMPT}\n'))
 			data = record.model_dump(include={'id', 'url', 'title', 'summary'})
+			data['summary'] = summary
 			if dedup_captures and data.get('summary') is None:
 				data.pop('summary', None)
 			if record.scroll_start is not None:
@@ -334,6 +346,7 @@ class PlannerContext:
 					record,
 					limit=10,
 					seen_links=cur_seen_links if dedup_captures else None,
+					foreground_body=projection.body if projection else None,
 				)
 				if ranked_links or not dedup_captures:
 					data['links'] = ranked_links
@@ -358,7 +371,6 @@ class PlannerContext:
 					else:
 						data['link_refs'] = record.link_titles
 			text = page_text(record.text)
-			rendered_text = text
 			text_source_step: int | None = None
 			if (
 				previous
@@ -372,7 +384,6 @@ class PlannerContext:
 				)
 				and not previous.frame.unsafe
 			):
-				data['text_source'] = f'viewport of observation step {record.step}'
 				text_source_step = record.step
 			elif (
 				snapshot.mode in ('full', 'compact')
@@ -384,53 +395,48 @@ class PlannerContext:
 				)
 				and not frame.unsafe
 			):
-				data['text_source'] = f'viewport of observation step {step}'
 				text_source_step = step
-			elif dedup_captures and data.get('summary'):
-				# Keep bounded text (<=1200 chars) so Planner can verify collected points without blind re-opens,
-				# while AnswerHelper still reads full originals from CaptureStore.
-				base_text = text
-				if prior_lines := cur_seen_lines.get(record.url):
-					non_empty = [line for line in text.splitlines() if line.strip()]
-					new_only = [line for line in non_empty if line.strip() not in prior_lines]
-					if not new_only:
-						base_text = ''
-						data['text_source'] = 'already captured on earlier view of this url'
-					elif len(new_only) < len(non_empty):
-						base_text = '\n'.join(new_only)
-						data['incremental'] = True
-				if base_text:
-					bounded = base_text if len(base_text) <= 1200 else base_text[:1199].rstrip() + '…'
-					rendered_text = bounded
-					data['text'] = bounded
-					data.pop('summary', None)
-				else:
-					rendered_text = ''
+
+			scope = (record.url, projection.object_identity if projection else None)
+			track_lines = dedup_captures and (not projection or bool(projection.object_identity))
+			rendered_text = projection.body if projection else text
+			clipped = False
+			missing_body = text_source_step is not None and projection is not None and projection.body not in text
+			if missing_body:
+				text_source_step = None
+			if text_source_step is not None:
+				data['text_source'] = f'viewport of observation step {text_source_step}'
 			else:
-				if dedup_captures and (prior_lines := cur_seen_lines.get(record.url)):
-					non_empty = [line for line in text.splitlines() if line.strip()]
+				if track_lines and not missing_body and (prior_lines := cur_seen_lines.get(scope)):
+					non_empty = [line for line in rendered_text.splitlines() if line.strip()]
 					new_only = [line for line in non_empty if line.strip() not in prior_lines]
 					if not new_only:
-						data['text_source'] = 'already captured on earlier view of this url'
 						rendered_text = ''
+						data['text_source'] = 'already captured on earlier view of this url'
 					elif len(new_only) < len(non_empty):
 						rendered_text = '\n'.join(new_only)
-						data['text'] = rendered_text
 						data['incremental'] = True
-					else:
-						data['text'] = text
-				else:
-					data['text'] = text
-			if dedup_captures:
-				url_bucket = cur_seen_lines.setdefault(record.url, set())
-				for line in text.splitlines():
-					if stripped := line.strip():
-						url_bucket.add(stripped)
+				if rendered_text and dedup_captures and (projection or data.get('summary')):
+					data.pop('summary', None)
+					if len(rendered_text) > 1200:
+						clipped = True
+						rendered_text = rendered_text[:1199].rstrip() + '…'
+				if 'text_source' not in data:
+					data['text'] = rendered_text
+			if track_lines:
+				complete = rendered_text if collection_skills else text
+				if collection_skills and clipped:
+					complete = complete.rpartition('\n')[0]
+				elif collection_skills and not projection and text != record.text:
+					complete = complete.removesuffix('\n[truncated]')
+					if not record.text.startswith(text.removesuffix('\n[truncated]') + '\n'):
+						complete = ''
+				cur_seen_lines.setdefault(scope, set()).update(line.strip() for line in complete.splitlines() if line.strip())
 			entries.append(
 				_CaptureEntry(
 					capture_id=record.id,
 					data=data,
-					raw_text=rendered_text,
+					raw_text=text if text_source_step is not None else rendered_text,
 					text_source_step=text_source_step,
 					rendered=_json(data) + '\n',
 				)
@@ -460,7 +466,7 @@ class PlannerContext:
 			frame,
 			agent_state,
 			handback,
-			{r.id: r.summary for r in captures},
+			summaries,
 			trace,
 			consecutive_deltas=next_deltas,
 			evidence_watermark=next_watermark,

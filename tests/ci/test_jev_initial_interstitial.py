@@ -20,8 +20,8 @@ from tests.ci.test_jev_alignment import native_summary, viewport
 from tests.ci.test_jev_execution_guardrails import _make_node
 from tests.ci.test_jev_executor import close_driver
 
-JUMP = 'https://wx.mail.qq.com/list/readtemplate?name=login_jump.html'
-HOME = 'https://wx.mail.qq.com/home/index'
+JUMP = 'https://start.example.test/empty'
+HOME = 'https://app.example.test/dashboard'
 
 
 @pytest.fixture
@@ -35,7 +35,7 @@ async def transition(tmp_path, monkeypatch, request):
 	agent = make_agent('Read inbox', [], settings)
 	browser = agent.browser_session
 	browser.agent_focus_target_id = 'tab'
-	page: dict[str, Any] = dict(viewport(''), url=JUMP, title='QQ邮箱')
+	page: dict[str, Any] = dict(viewport(''), url=JUMP, title='Workspace')
 	summaries = []
 
 	async def sleep(seconds):
@@ -69,9 +69,12 @@ async def transition(tmp_path, monkeypatch, request):
 		await close_driver(agent)
 
 
-@pytest.mark.parametrize('delay', [0, 4.2])
-async def test_recover_before_first_skill_action_models_and_planner(transition, monkeypatch, delay):
+@pytest.mark.parametrize(
+	('delay', 'url'), [(0, 'http://localhost:8080/'), (4.2, JUMP), (0, 'https://another.test/arbitrary?tab=1#page')]
+)
+async def test_recover_before_first_skill_action_models_and_planner(transition, monkeypatch, delay, url):
 	t = transition
+	t.page['url'] = url
 
 	async def probe(**kwargs):
 		if t.clock.elapsed >= delay:
@@ -101,7 +104,7 @@ async def test_recover_before_first_skill_action_models_and_planner(transition, 
 )
 async def test_timeout_respects_task_reserve_and_step_deadline(transition, tmp_path, monkeypatch, budget, step_left, waits):
 	t = transition
-	t.page.update(text='QQ邮箱\n正在加载…')
+	t.page.update(text='Workspace\n正在加载…')
 	t.ex.settings.time_budget_seconds = budget
 	t.ex.settings.wrap_up_seconds = 60
 	t.ex.settings.answer_reserve_seconds = 10
@@ -122,7 +125,14 @@ async def test_timeout_respects_task_reserve_and_step_deadline(transition, tmp_p
 	'changes',
 	[
 		{'url': 'about:blank'},
-		{'url': 'https://example.org/'},
+		{'url': 'https://example.org/', 'text': 'Read this static page.'},
+		{'url': 'chrome://settings/'},
+		{'url': 'data:text/plain,hello'},
+		{'url': 'file:///local.html'},
+		{'url': 'https:///missing'},
+		{'url': 'http://host:invalid/'},
+		{'title': 'Login'},
+		{'title': 'Access denied'},
 		{'text': '纯文本正文'},
 		{'text': '没有找到结果'},
 		{'text': '扫码登录'},
@@ -142,7 +152,7 @@ async def test_stable_page_or_error_is_never_held(transition, changes):
 	t.probe.assert_not_awaited()
 
 
-@pytest.mark.parametrize('change', ['tab', 'login', 'controls', 'content'])
+@pytest.mark.parametrize('change', ['tab', 'login', 'controls', 'content', 'url', 'document'])
 async def test_refresh_on_focus_change_or_same_url_content(transition, change):
 	t = transition
 
@@ -150,6 +160,10 @@ async def test_refresh_on_focus_change_or_same_url_content(transition, change):
 		if change == 'tab':
 			t.agent.browser_session.agent_focus_target_id = 'other'
 			t.page.update(target_id='other')
+		elif change == 'url':
+			t.page.update(url=HOME)
+		elif change == 'document':
+			t.page.update(document=15)
 		elif change == 'controls':
 			t.page.update(controls=True)
 		else:
@@ -201,6 +215,18 @@ async def test_recapture_already_planned_and_disabled_paths_do_not_poll(transiti
 	await t.agent._prepare_context()
 	t.probe.assert_not_awaited()
 	assert not t.clock.waits
+
+
+async def test_blank_page_only_waits_on_the_first_step_of_each_task(transition):
+	t = transition
+	t.agent.state.n_steps = 3
+	await t.agent._prepare_context()
+	t.probe.assert_not_awaited()
+	assert not t.clock.waits
+
+	t.ex.on_new_task()
+	await t.agent._prepare_context()
+	assert t.clock.waits == [1.5] * 4
 
 
 async def test_probe_detects_a_visible_control_even_before_text(jev_browser, httpserver):

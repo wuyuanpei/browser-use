@@ -435,20 +435,43 @@ async def test_scrollable_overlay_sharing_the_center_node_preserves_scope(jev_br
 
 
 async def test_foreground_never_replaces_normal_read_on_failure_or_background_shell(jev_browser, httpserver):
-	url = serve_page(httpserver, '/plain-shell', f'<main style="position:fixed;inset:0">{_DETAIL}</main>') + '?modal_id=289'
+	url = serve_page(httpserver, '/plain-shell', f'<main style="position:fixed;inset:0">{_DETAIL}</main>')
 	await jev_browser.navigate_to(url)
 	plain = await state.read_visible_text(jev_browser)
 	assert plain['url'] == url and 'Confirmed details' in plain['text']
 	assert await state.read_visible_text(jev_browser, include_foreground=True) == plain
-	await browser_eval(jev_browser, """document.querySelector('main').setAttribute('role', 'dialog'); true""")
+	await browser_eval(jev_browser, """document.querySelector('main').setAttribute('data-object-id', '289'); true""")
 	with_detail = await state.read_visible_text(jev_browser, include_foreground=True)
 	assert with_detail['foregroundDiagnostics']['objectIdentity'] == 'id:289'
-	await browser_eval(jev_browser, """document.querySelector('main').setAttribute('data-object-id', 'other'); true""")
+	await browser_eval(jev_browser, """document.querySelector('main').setAttribute('data-item-id', 'other'); true""")
 	assert await state.read_visible_text(jev_browser, include_foreground=True) == plain
 	await browser_eval(
 		jev_browser, """document.querySelector('main').querySelectorAll = () => {throw new Error('no access')}; true"""
 	)
 	assert await state.read_visible_text(jev_browser, include_foreground=True) == plain
+
+
+async def test_foreground_identity_comes_from_the_layer_not_the_location(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/identity',
+		f'<section role="dialog" style="position:fixed;inset:10%"><button>关闭</button>{_DETAIL}</section>',
+	)
+	await jev_browser.navigate_to(url)
+	await browser_eval(
+		jev_browser, """history.replaceState(null, '', '?' + new URLSearchParams({modal_id: 'untrusted'})); true"""
+	)
+	anonymous = await state.read_visible_text(jev_browser, include_foreground=True)
+	assert anonymous['foregroundDiagnostics']['objectIdentity'] is None
+	await browser_eval(
+		jev_browser,
+		"""document.querySelector('section').insertAdjacentHTML('beforeend', '<a rel="canonical" href="/record/72">Details</a>'); true""",
+	)
+	linked = await state.read_visible_text(jev_browser, include_foreground=True)
+	assert linked['foregroundDiagnostics']['objectIdentity'] == 'path:/record/72'
+	await browser_eval(jev_browser, """document.querySelector('a').href = 'https://elsewhere.test/record/72'; true""")
+	foreign = await state.read_visible_text(jev_browser, include_foreground=True)
+	assert foreign['foregroundDiagnostics']['objectIdentity'] is None
 
 
 async def test_incomplete_cdp_overlay_nodes_leave_viewport_and_regions_intact():

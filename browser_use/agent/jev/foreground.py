@@ -41,10 +41,6 @@ OBSERVE_JS = r"""
 		if (Array.from(root.querySelectorAll(modal + ',iframe,frame,[role=alertdialog],input[type=password],input[autocomplete="one-time-code"]')).some(shown)) return;
 		const ids = ['data-object-id','data-item-id','data-note-id','data-post-id','data-detail-id','data-modal-id']
 			.map(key => root.getAttribute(key)).filter(Boolean);
-		const localId = ids.length > 0;
-		const queryIds = new URL(location.href).searchParams.getAll('modal_id');
-		if (queryIds.length > 1) return;
-		ids.push(...queryIds);
 		if (new Set(ids).size > 1 || ids.some(id => !/^[\w.-]{1,128}$/.test(id))) return;
 		const links = new Set();
 		for (const a of root.querySelectorAll('a[rel~=canonical][href],a[rel~=bookmark][href]')) {
@@ -62,7 +58,6 @@ OBSERVE_JS = r"""
 		const close = closeButtons.length === 1 ? closeButtons[0] : null;
 		const scrollable = [centerElement, ...regionNodes].some(n => n && root.contains(n));
 		const heading = Array.from(root.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')).find(shown);
-		if (!root.matches(modal) && !localId && !links.size && !(close && (heading || scrollable))) return;
 		if (!identity && !(root.matches(modal) ? close || scrollable : close && scrollable)) return;
 
 		const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);

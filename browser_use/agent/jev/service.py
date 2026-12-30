@@ -130,7 +130,7 @@ _INTERSTITIAL_VIEW = (
 
 def _loading_only(title: str, text: str) -> bool:
 	if re.search(
-		r'扫码|登录|密码|验证码|访问受限|错误|失败|暂无结果|无结果|未找到|ERR_|sign in|log in|password|captcha|error',
+		r'扫码|登录|密码|验证码|访问受限|错误|失败|暂无结果|无结果|未找到|ERR_|sign[- ]in|log[- ]?in|access denied|password|captcha|error',
 		title + '\n' + text,
 		re.I,
 	):
@@ -1528,12 +1528,13 @@ class JevExecutor:
 			not self.wave4_collection
 			or self.skills is None
 			or self.skills.opening is not None
+			or self.step != (self._task_start_step or 1)
 			or self.active_run is not None
 			or len(self.runs) != self._first_run
 			or summary.state_error
 			or summary.is_pdf_viewer
 			or summary.dom_state.selector_map
-			or not url_filters.is_known_transient_interstitial(summary.url)
+			or not url_filters.is_http_page(summary.url)
 		):
 			return summary
 		view = summary.jev_viewport

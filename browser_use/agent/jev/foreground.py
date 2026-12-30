@@ -28,7 +28,7 @@ OBSERVE_JS = r"""
 			box = rect;
 		}
 		if (!root || root.matches('[role=alertdialog]')) return;
-		const onTop = (e, rect) => {
+		const topHit = (e, rect) => {
 			const x = (Math.max(rect.left, box.left) + Math.min(rect.right, box.right)) / 2;
 			const y = (Math.max(rect.top, box.top) + Math.min(rect.bottom, box.bottom)) / 2;
 			return intersects([rect], box) && e.contains(document.elementFromPoint(x, y));
@@ -37,7 +37,7 @@ OBSERVE_JS = r"""
 			const extra = e.closest('nav,aside,[role=navigation],[role=complementary],[inert],[aria-hidden=true]');
 			return (!extra || extra === root || !root.contains(extra)) && visible(e);
 		};
-		const shown = e => inDetail(e) && onTop(e, e.getBoundingClientRect());
+		const shown = e => inDetail(e) && topHit(e, e.getBoundingClientRect());
 		if (Array.from(root.querySelectorAll(modal + ',iframe,frame,[role=alertdialog],input[type=password],input[autocomplete="one-time-code"]')).some(shown)) return;
 		const ids = ['data-object-id','data-item-id','data-note-id','data-post-id','data-detail-id','data-modal-id']
 			.map(key => root.getAttribute(key)).filter(Boolean);
@@ -68,7 +68,7 @@ OBSERVE_JS = r"""
 			if (!text || !parent || parent.closest('script,style,noscript,template,svg,button,[role=button]')) continue;
 			if (!inDetail(parent)) continue;
 			range.selectNodeContents(node);
-			if (!Array.from(range.getClientRects()).some(r => onTop(parent, r))) continue;
+			if (!Array.from(range.getClientRects()).some(r => topHit(parent, r))) continue;
 			let group = parent;
 			while (group !== root && getComputedStyle(group).display === 'inline') group = group.parentElement;
 			if (group === block) content[content.length - 1] += ' ' + text;

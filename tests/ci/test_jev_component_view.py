@@ -1160,5 +1160,5 @@ async def test_collection_facts_on_real_selectors_and_unsupported_controls(jev_b
 	assert output.count('clickable_option="好评 5万+"') == 1
 	assert 'icon_region="个人资料"' in output and 'icon_near="所在地"' in output
 	assert output.count('suspected_current') == 1
-	(editor,) = [index for index, node in nodes.items() if node.tag_name == 'textarea']
+	(editor,) = (index for index, node in nodes.items() if node.tag_name == 'textarea')
 	assert components.skill_indices(nodes) == {editor} and f'[{editor}]' in output
